@@ -112,6 +112,9 @@ fun main(): int {
     reject("fun byte[].change() { this[0] = 1 }\nfun bad(data: view byte[]) { data.change() }", "writable receiver")
     reject("import std.cryptography\nfun export(data: secret_bytes): byte[] = data", "expected")
     reject("import std.cryptography\nfun key(data: byte[]): secret_bytes = data", "expected")
+    reject("import std.cryptography\nstruct Record(val address: int*)\nfun digest(data: Record): byte[] = sha256.hash_data(data)", "Expected bytes, text or a plain data value")
+    reject("import std.cryptography\nstruct Record(private val id: int)\nfun digest(data: Record): byte[] = sha256.hash_data(data)", "Hash records require public value fields")
+    reject("import std.cryptography\nstruct Record(val name: string)\nfun digest(data: Record): byte[] = sha256.hash_data(data)", "Hash records must be trivially copyable")
     reject("import std.memory\nfun bad(data: view byte[]) { val s = span<byte>(data) }", "matching permissions")
     reject("import std.memory\nfun bad(data: byte[]) { val s = span<uint32>(data) }", "matching permissions")
     reject("import std.memory\nfun bad(): span<byte> { val a = byte[](1); return span<byte>(a) }", "may outlive its local storage")
@@ -411,7 +414,25 @@ private fun check_move(offset: usize, other: usize, rounds: usize): bool {
     return true
 }
 
+private fun check_adjacent(rounds: usize): bool {
+    val storage = byte[](131104)
+    val data = storage.writable
+    for (var pass: usize = 0; pass < rounds; pass += 1) {
+        for (var i: usize = 0; i < 65536; i += 1) data[i + 16] = (i * 13 + i / 137 + pass) as byte
+        unsafe { copy_bytes(data.data + 65552, data.data + 16, 65536) }
+        for (var i: usize = 0; i < 65536; i += 1) {
+            val expected = (i * 13 + i / 137 + pass) as byte
+            if (data[i + 16] != expected || data[i + 65552] != expected) return false
+        }
+        for (var i: usize = 0; i < 16; i += 1) {
+            if (data[i] != 0 || data[i + 131088] != 0) return false
+        }
+    }
+    return true
+}
+
 fun main(): int {
+    if (!check_adjacent(5)) return 7
     val source = byte[](32768)
     val target = byte[](32768)
     for (var i: usize = 0; i < 41; i += 1) {

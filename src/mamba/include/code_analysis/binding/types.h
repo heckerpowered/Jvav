@@ -11,7 +11,14 @@
 namespace mamba {
     // error propagates a failed type lookup. It is never a source-level type.
     enum class type_symbol : std::size_t { integer, boolean, string, real, void_type, register_value, machine_operand, null_pointer, char8, char16, char32,
-        string16, string32, string_view, string16_view, string32_view, single, reflection, byte_type, exception_type, error };
+        string16, string32, string_view, string16_view, string32_view, single, reflection, byte_type, exception_type,
+        reflected_type, reflected_field, reflected_method, reflected_constructor, reflected_parameter, reflected_function, reflected_lifetime, error };
+
+    // Opaque element types of compile-time collections. They have no source
+    // spelling and no conversion to an integer, address or runtime object.
+    constexpr bool is_descriptor(type_symbol type) {
+        return type >= type_symbol::reflected_type && type <= type_symbol::reflected_lifetime;
+    }
 
     constexpr bool is_floating(type_symbol type) {
         return type == type_symbol::single || type == type_symbol::real;
@@ -262,7 +269,7 @@ namespace mamba {
         const auto base = static_cast<type_symbol>(item % optional_unit);
         if (item >= optional_unit && item < optional_tag) return type_symbol::error;
         if (!is_integer(base) && !is_distinct_type(base) && !is_enum_type(base) && !is_floating(base) && !is_native_type(base) &&
-            !is_pointer(base) && !is_function_pointer(base) && !is_text(base) && base != type_symbol::boolean && base != type_symbol::exception_type)
+            !is_pointer(base) && !is_function_pointer(base) && !is_text(base) && !is_descriptor(base) && base != type_symbol::boolean && base != type_symbol::exception_type)
             return type_symbol::error;
         const auto inner = item >= optional_tag ? (item - optional_tag) / optional_unit + 1 : 0;
         constexpr auto capacity = (array_dimension - optional_tag) / optional_unit;
@@ -349,12 +356,15 @@ namespace mamba {
         const auto bits = integer_width(type);
         return is_pointer(type) || is_function_pointer(type) || is_floating(type) || bits == 8 || bits == 16 || bits == 32 || bits == 64;
     }
-    constexpr bool function_value_type(type_symbol type) {
-        type = optional_base(type);
-        return type == type_symbol::boolean || type == type_symbol::exception_type || is_class_type(type) || is_distinct_type(type) || has_native_scalar_layout(type);
-    }
     constexpr bool has_layout(type_symbol type) {
         return is_integer(type) || is_distinct_type(type) || has_native_scalar_layout(type);
+    }
+    // Signature components follow Jvav value semantics. Capture storage and
+    // foreign callback compatibility are checked at their own boundaries.
+    constexpr bool function_value_type(type_symbol type) {
+        type = optional_base(type);
+        return has_layout(type) || is_enum_type(type) || is_native_type(type) || is_text(type) || is_array_type(type) ||
+            is_descriptor(type) || type == type_symbol::boolean || type == type_symbol::exception_type;
     }
     // Match LLVM's i8, i16, i32, i64 and i128 ABI alignments. Larger
     // integers retain i128 alignment even when they span several units.
@@ -425,7 +435,7 @@ namespace mamba {
             id = compact_function_base + (id - first_function_type);
             if (id >= (1u << compact_base_bits)) return type_symbol::error;
         } else if (!has_layout(type) && type != type_symbol::void_type && type != type_symbol::boolean && type != type_symbol::exception_type &&
-                   !owns_handle(type)) return type_symbol::error;
+                   !owns_handle(type) && !is_descriptor(type)) return type_symbol::error;
         const bool wide = id >= wide_pointer_tag || integer_width(type) > 64;
         const auto tag = wide ? wide_pointer_tag : pointer_tag;
         const auto bits = wide ? wide_base_bits : compact_base_bits;

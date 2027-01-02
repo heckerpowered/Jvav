@@ -205,3 +205,23 @@ fun main(): int {
     return 0
 }
 """)
+
+    # The address index stays wide, but the stored sum wraps at 32 bits.
+    # Include a scalar tail and a nonzero seed in the signed reduction.
+    run("""
+import std.collections
+fun main(): int {
+    for (var round = 0; round < 8; round += 1) {
+        val offset: int64 = 2147483640 + round
+        val items = vector<int>()
+        for (var i = 0; i < 257; i += 1) items.push_back((offset + i) as int)
+        var sum = int64.max_value - 1
+        for (item in items) sum += item
+        val wrapped: int64 = 257 - (8 - round)
+        val expected = 257 * (offset + 128) - wrapped * 4294967296
+        if (sum != int64.max_value - 1 + expected) return 1
+        if (items[(8 - round) as usize] != int.min_value) return 2
+    }
+    return 0
+}
+""")

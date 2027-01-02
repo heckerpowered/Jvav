@@ -1,9 +1,10 @@
 namespace std.collections
 
+import std.detail.optimization
 import std.memory.allocator
 import std.runtime
 
-/** Allocation unit for list<T>. Only the list owns nodes. Links borrow their neighbours. */
+/** Allocation unit for list<T>. Only the list owns nodes. Links point to adjacent nodes without owning them. */
 struct list_node<T>(var value: T, var previous: list_node<T>*, var following: list_node<T>*)
 
 /**
@@ -11,6 +12,7 @@ struct list_node<T>(var value: T, var previous: list_node<T>*, var following: li
  * constant time. Indexed operations walk from the nearer end. Structural edits invalidate
  * iterators. Invalid indices and empty pops stop execution.
  */
+[bootstrap_operation("allocate 24")]
 class list<T, A = default_allocator<list_node<T>>>(private var pool: A) : iterable<T>, sized {
     list() : this(A())
 
@@ -27,7 +29,9 @@ class list<T, A = default_allocator<list_node<T>>>(private var pool: A) : iterab
         this.editing = true
     }
 
+    [bootstrap_operation("load 0")]
     fun size(): usize = this.length
+    [bootstrap_operation("empty")]
     fun empty(): bool = this.length == 0
     fun front(): T = this[0]
     fun back(): T = this[this.length - 1]
@@ -46,11 +50,13 @@ class list<T, A = default_allocator<list_node<T>>>(private var pool: A) : iterab
         }
     }
 
+    [bootstrap_operation("indexed_get")]
     operator [](index: usize): T {
         val node = this.locate(index)
         unsafe { return node.value }
     }
 
+    [bootstrap_operation("indexed_set")]
     operator []=(index: usize, move value: T) {
         val node = this.locate(index)
         this.begin_edit()
@@ -104,8 +110,10 @@ class list<T, A = default_allocator<list_node<T>>>(private var pool: A) : iterab
     }
 
     fun push_front(move value: T) { this.insert(0, move value) }
+    [bootstrap_operation("forward push_back")]
     fun push_back(move value: T) { this.insert(this.length, move value) }
     fun pop_front(): T = this.remove_at(0)
+    [bootstrap_operation("forward pop_back")]
     fun pop_back(): T = this.remove_at(this.length - 1)
 
     fun clear() {
@@ -130,8 +138,9 @@ class list<T, A = default_allocator<list_node<T>>>(private var pool: A) : iterab
     ~list() { this.clear() }
 
     fun version(): usize = this.revision
-    /** Borrows the first node for traversal. Never write the links or use a removed node. */
+    /** Returns a pointer to the first node for traversal. Never write the links or use a removed node. */
     unsafe fun first_node(): list_node<T>* = this.head
+    [bootstrap_operation("forward iterator")]
     fun iterator(): list_iterator<T, A> = list_iterator<T, A>(this)
 }
 
@@ -147,11 +156,13 @@ class list_iterator<T, A = default_allocator<list_node<T>>> : iterator<T> {
         this.revision = items.version()
     }
 
+    [bootstrap_operation("forward has_next")]
     fun has_next(): bool {
         if (this.source.version() != this.revision) fastfail()
         return this.position != null
     }
 
+    [bootstrap_operation("forward next")]
     fun next(): T {
         if (!this.has_next()) fastfail()
         val node = this.position

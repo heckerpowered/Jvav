@@ -3,6 +3,21 @@
 
 def verify(run, reject):
     run("""
+private forceinline fun scale<val W: int>(x: int): int {
+    return x * W
+}
+private fun row<val W: int>(x: int): int {
+    return scale<W>(x)
+}
+fun main(): int = row<4>(3) + row<5>(6)
+""", status=42)
+    reject("""
+forceinline fun recursive(n: int): int {
+    if (n == 0) return 0
+    return recursive(n - 1)
+}
+""", "recursive forceinline")
+    run("""
 fun prefix(n: int): int {
     var total = 0
     for constexpr (i in 0..<10) {

@@ -346,8 +346,8 @@ fun main(): int {
 }
 """, "invalid reflection property")
     run("""
-interface Constant<N: int> { fun plus<M: int>(): int = N + M }
-interface Offset<N: int> : Constant<N> { fun plus<U>(v: U): int = N + (v as int) }
+interface Constant<val N: int> { fun plus<val M: int>(): int = N + M }
+interface Offset<val N: int> : Constant<N> { fun plus<U>(v: U): int = N + (v as int) }
 class Two() : Offset<2> {}
 fun main(): int {
     val x: Offset<2> = Two()

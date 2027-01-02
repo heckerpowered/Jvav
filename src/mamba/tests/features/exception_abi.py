@@ -194,3 +194,48 @@ fun main(): int {
     return choose(0).n
 }
 """)
+
+    run(["""
+namespace failures
+enum reason { missing, invalid }
+fun leaf(mode: int) {
+    if (mode < 0) throw reason.invalid
+    if (mode == 0) throw reason.missing
+}
+fun checked(mode: int): int {
+    leaf(mode)
+    return mode + 1
+}
+fun fail(code: uintptr) {
+    throw __system_error(reason.invalid, code)
+}
+fun invoke(action: () -> void) { action() }
+fun forward(mode: int, code: uintptr) {
+    if (mode > 0) fail(code)
+    leaf(mode)
+}
+""", """
+import failures
+import std.concurrency.async
+fun again(mode: int, code: uintptr) try { forward(mode, code) }
+catch (e) { throw e }
+async fun delayed(code: uintptr): awaitable<void> {
+    await sleep(1)
+    again(1, code)
+}
+async fun main(): awaitable<int> {
+    if (checked(40) != 41) return 1
+    val large = uintptr.max_value - 17
+    try { again(1, large); return 2 }
+    catch (e) { if (e != reason.invalid || e.code != large) return 3 }
+    try { again(-1, large); return 4 }
+    catch (e) { if (e != reason.invalid || e.code != 0) return 5 }
+    try { discard checked(0); return 6 }
+    catch (e) { if (e != reason.missing || e.code != 0) return 7 }
+    try { invoke { fail(large) }; return 8 }
+    catch (e) { if (e != reason.invalid || e.code != large) return 9 }
+    try { await delayed(large); return 10 }
+    catch (e) { if (e != reason.invalid || e.code != large) return 11 }
+    return 0
+}
+"""])

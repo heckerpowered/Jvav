@@ -9,17 +9,24 @@ namespace mamba {
     struct namespace_scope;
     struct library_source {
         const char* path;
+        // The active text has the same byte offsets as the source on disk.
         std::string_view text;
+        std::string_view condition{};
+
+        [[nodiscard]] std::string original_text() const;
     };
 
-    // A first-line target selector groups mutually exclusive implementations.
-    // Untagged files participate in every target, including editor snapshots.
-    enum class source_target { linux_arm64, linux_x86_64, darwin_arm64, darwin_x86_64, android_arm64, android_x86_64, ios, uefi, windows, provider, vulkan, wasm };
-    inline constexpr unsigned source_target_count = static_cast<unsigned>(source_target::wasm) + 1;
+    // Targets distinguish mutually exclusive sets of library implementations.
+    enum class source_target { linux_arm64, linux_x86_64, darwin_arm64, darwin_x86_64, android_arm64, android_x86_64, ios, uefi, windows, provider, vulkan, wasm, windows_arm64 };
+    inline constexpr unsigned source_target_count = static_cast<unsigned>(source_target::windows_arm64) + 1;
+    constexpr bool is_windows_target(source_target target) {
+        return target == source_target::windows || target == source_target::windows_arm64;
+    }
     [[nodiscard]] source_target native_source_target();
     [[nodiscard]] source_target source_target_for(std::string_view machine);
+    // Compatibility with first-line selectors in existing projects.
     [[nodiscard]] bool source_enabled(std::string_view text, source_target target);
-    [[nodiscard]] bool library_source_enabled(const library_source& file, source_target target);
+    [[nodiscard]] bool library_source_enabled(const library_source& file, source_target target, bool propagate_allocation_failure = false);
     [[nodiscard]] source_target editing_target(std::string_view text);
 
     // The editor also needs inactive sources when editing a different target.

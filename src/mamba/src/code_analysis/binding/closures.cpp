@@ -1,3 +1,4 @@
+#include <code_analysis/binding/operations.h>
 #include <code_analysis/binding/closures.h>
 #include <code_analysis/binding/namespaces.h>
 #include <code_analysis/flow/lowering.h>
@@ -13,30 +14,25 @@ namespace mamba::detail {
             return error;
         }
 
-        bool can_capture(const declaration_index& declarations, type_symbol type, bool retain_handles = false) {
+        bool can_capture(const compilation_context& context, type_symbol type, bool retain_handles = false) {
+            const auto& declarations = context.declarations;
             type = optional_base(type);
             if (retain_handles && ((is_text(type) && !is_string_view(type)) || is_array_type(type))) return true;
             if (is_class_type(type)) {
                 const auto& record = declarations.native_definition(type);
                 // Synchronization handles retain the same shared state across workers.
-                return !record.opaque_class && (retain_handles || record.name == "std.concurrency.sync.basic_mutex" ||
-                    record.name.starts_with("std.concurrency.sync.protected_value<") ||
-                    record.name == "std.concurrency.sync.condition_variable" || record.name == "std.concurrency.sync.semaphore" ||
-                    record.name == "std.concurrency.sync.barrier" || record.name == "std.concurrency.sync.latch" ||
-                    record.name == "std.concurrency.sync.once_flag" || record.name == "std.concurrency.sync.shared_mutex" ||
-                    record.name == "std.concurrency.sync.recursive_mutex" || record.name.starts_with("std.concurrency.thread.thread_local<") ||
-                    record.name.starts_with("std.concurrency.queue.bounded_queue<"));
+                return !record.opaque_class && (retain_handles || model(context, record, "handle_policy") == "shared");
             }
             if (is_struct_type(type)) {
                 const auto& definition = declarations.native_definition(type);
                 // A local closure can retain class handles through ordinary
-                // record storage. User-defined copying and borrows stay excluded.
-                if (definition.recursive || definition.is_union || declarations.contains_reference(type) || declarations.is_data_enum(type)) return false;
+                // record storage. User-defined copying and reference bindings stay excluded.
+                if (definition.deferred || definition.recursive || definition.is_union || declarations.contains_reference(type) || declarations.is_data_enum(type)) return false;
                 if (declarations.indirect_result(type) && (!retain_handles || definition.hierarchy() || definition.erased() ||
                     definition.has_destructor || definition.copy != special_member::implicit || definition.move != special_member::implicit)) return false;
-                return std::ranges::all_of(definition.fields, [&](const auto& field) { return can_capture(declarations, field.second, retain_handles); });
+                return std::ranges::all_of(definition.fields, [&](const auto& field) { return can_capture(context, field.second, retain_handles); });
             }
-            return type == boolean || is_enum_type(type) || (has_native_scalar_layout(declarations.representation(type)) && !is_pointer(type));
+            return is_descriptor(type) || type == boolean || is_enum_type(type) || (has_native_scalar_layout(declarations.representation(type)) && !is_pointer(type));
         }
 
         void bind_receiver(file_semantics& owner, node_id node, const function_signature* expected) {
@@ -93,10 +89,10 @@ namespace mamba::detail {
                         file.bindings.erase(use.index);
                     }
                     const auto candidate = *call->implicit_receiver;
-                    if (!call->method) call->arguments.insert(call->arguments.begin(), candidate.argument);
+                    if (!call->method) call->arguments.insert(call->arguments.begin(), candidate);
                     call->method = true;
-                    call->instruction = candidate.instruction;
-                    file.bindings.insert_or_assign(candidate.argument.index, id);
+                    call->instruction = instruction_kind::none;
+                    file.bindings.insert_or_assign(candidate.index, id);
                 } else {
                     if (std::holds_alternative<name_expression>(syntax.value) && syntax.span.text(owner.source) != "this")
                         syntax.value = qualified_name_expression{ {}, syntax.span.offset, syntax.span };
@@ -119,6 +115,10 @@ namespace mamba::detail {
             const auto& syntax = file.syntax.tree[use];
             const auto* call = std::get_if<call_expression>(&syntax.value);
             if (call && file.bindings.contains(use.index)) continue;
+            if (call && !call->method && !call->global && !call->arguments.empty() && !call->name.text(owner.source).contains('.')) {
+                owner.pending_adl.insert(use.index);
+                continue;
+            }
             const auto site = call ? call->name : syntax.span;
             file.binding_diagnostics.push_back({ site, file.syntax.language(call ? msg::undeclared_function : msg::undeclared_name, site.text(owner.source)) });
             file.binding_diagnostics.back().detail = call ? binding_diagnostic::unknown_name::function : binding_diagnostic::unknown_name::value;
@@ -165,7 +165,8 @@ namespace mamba::detail {
                 const auto& value = nodes[child.index].value;
                 if (child.index < first || child.index > last.index) return;
                 const auto* name = std::get_if<name_expression>(&value);
-                if ((name && name->declared_argument) || std::holds_alternative<call_expression>(value) || std::holds_alternative<lambda_expression>(value) || overloaded(child) ||
+                const auto* path = std::get_if<qualified_name_expression>(&value);
+                if ((path && path->contextual_enum()) || (name && name->declared_argument) || std::holds_alternative<call_expression>(value) || std::holds_alternative<lambda_expression>(value) || overloaded(child) ||
                     std::holds_alternative<match_statement>(value) || std::holds_alternative<control_expression>(value) ||
                     std::holds_alternative<try_expression>(value) || std::holds_alternative<array_expression>(value)) {
                     // Node IDs are dense within the current body. Allocate only
@@ -227,7 +228,8 @@ namespace mamba::detail {
                 const auto* destination = result.destination(node);
                 for (auto site : block_results(nodes, block->statement)) {
                     yielded.insert(site);
-                    if (destination) record({ site }, *destination);
+                    const auto* lambda = std::get_if<lambda_expression>(&nodes[site].value);
+                    if (destination && !(lambda && lambda->deferred)) record({ site }, *destination);
                 }
             } else if (const auto* found = result.destination(node)) {
                 auto destination = *found;
@@ -273,7 +275,8 @@ namespace mamba::detail {
             if (call.method && argument) {
                 const auto* receiver = file.expression_for(call.arguments.front());
                 if (!receiver) return error;
-                const auto record = is_struct_pointer(receiver->type) ? pointee(receiver->type) : receiver->type;
+                const auto payload = optional_base(receiver->type);
+                const auto record = is_struct_pointer(payload) ? pointee(payload) : payload;
                 if (!is_native_type(record)) return error;
                 for (const auto& [name, type] : context.declarations.native_definition(record).fields)
                     if (name == call.name.text(owner.source)) return parameter_type(context, optional_base(type), argument - 1);
@@ -306,12 +309,6 @@ namespace mamba::detail {
             return error;
         }
         return argument < fn->parameters.size() ? binding_type(context[fn->parameters[argument]]) : error;
-    }
-
-    bool closure_value_type(const declaration_index& declarations, type_symbol type, bool concrete) {
-        // A statically bound closure can pass a plain record directly. Keep
-        // indirect returns and borrowed fields out of the callback ABI.
-        return function_value_type(type) || (concrete && is_struct_type(type) && can_capture(declarations, type));
     }
 
     function_signature bind_lambda_parameters(file_semantics& owner, node_id node, std::optional<function_signature> expected, bool concrete) {
@@ -384,7 +381,7 @@ namespace mamba::detail {
                 required = error;
                 continue;
             }
-            if (type != error && !closure_value_type(declarations, type, concrete)) {
+            if (type != error && !function_value_type(type)) {
                 report(written.type, msg::function_type_invalid, written.type.text(owner.source));
                 type = error;
             }
@@ -403,7 +400,7 @@ namespace mamba::detail {
             const auto* variable = std::get_if<variable_symbol>(&original.value);
             if ((variable && (variable->alias() || variable->restricted_view)) || (param && param->inline_block)) report(syntax.name, msg::address_escape);
             else if (param && (param->by_address() || param->borrow != borrow_kind::none)) report(syntax.name, msg::lambda_borrow, original.name);
-            else if (type != error && !can_capture(declarations, type, signature.receiver || !concrete)) report(syntax.name, msg::lambda_capture, original.name, declarations.spelling(type));
+            else if (type != error && !can_capture(context, type, lambda.deferred || signature.receiver || !concrete)) report(syntax.name, msg::lambda_capture, original.name, declarations.spelling(type));
         }
         return signature;
     }
@@ -421,10 +418,11 @@ namespace mamba::detail {
         native_type record{ name, closure.function.file_index, node.index, {} };
         record.closure_environment = true;
         record.closure_signature = signature;
+        record.deferred = std::get<lambda_expression>(owner.file.syntax.tree[node].value).deferred;
         record.final_ = true;
         auto append = [&](this auto& self, type_symbol type) -> bool {
             if (type == error || is_function_pointer(optional_base(type))) return false;
-            if (is_struct_type(type)) {
+            if (is_struct_type(type) && !declarations.indirect_result(type)) {
                 for (const auto& field : declarations.native_definition(type).fields)
                     if (!self(field.second)) return false;
             } else {
@@ -436,7 +434,22 @@ namespace mamba::detail {
             const auto type = binding_type(context[input.parameter]);
             const auto& parameter = std::get<parameter_symbol>(context[input.parameter].value);
             if (parameter.reference) record.fields.emplace_back("$" + std::to_string(record.fields.size()), pointer_to(type));
-            else if (!can_capture(declarations, type) || !append(type)) return signature;
+            else if (!can_capture(context, type, record.deferred) || !append(type)) return signature;
+        }
+        if (record.deferred) {
+            // Reserve the same handle slot before generic layout is fixed.
+            // Single-use producers leave it empty and need no cache allocation.
+            const auto result = declarations.signature(signature).result;
+            native_type cache{ name + "$cache", record.file_index, node.index, {} };
+            cache.closure_environment = true;
+            cache.final_ = true;
+            cache.fields.emplace_back("state", integer);
+            cache.fields.emplace_back("failure", optional_of(exception_type));
+            if (result != void_type && optional_of(result) != error) cache.fields.emplace_back("value", optional_of(result));
+            cache.access.resize(cache.fields.size(), field_access::var);
+            const auto handle = static_cast<type_symbol>(first_class_type + declarations.native_types.size());
+            declarations.native_types.push_back(std::move(cache));
+            record.fields.emplace_back("$cache", handle);
         }
         if (record.fields.empty()) record.fields.emplace_back("$empty", boolean);
         record.access.resize(record.fields.size(), field_access::val);
@@ -462,7 +475,7 @@ namespace mamba::detail {
                     if (const auto* exit = std::get_if<return_statement>(&statement); exit && exit->expression)
                         statement = expression_statement{ *exit->expression };
                 }
-                lower_function(file, tree.nodes, lambda.declaration);
+                if (!file.flow_for(lambda.declaration)) lower_function(file, tree.nodes, lambda.declaration);
                 effects[id.file_index].collect(context, file, tree.nodes, { lambda.body.index + 1 - lambda.body_nodes, lambda.declaration });
             }
         }

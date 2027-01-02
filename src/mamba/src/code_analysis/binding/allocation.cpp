@@ -1,3 +1,5 @@
+#include <library_roles.h>
+#include <code_analysis/binding/operations.h>
 #include <code_analysis/binding/allocation.h>
 #include <code_analysis/standard_library.h>
 #include <messages.h>
@@ -178,8 +180,6 @@ namespace mamba::detail {
         bool trusted_heap = false;
         std::optional<symbol_id> try_allocate;
         bool custom_pages = false;
-        std::optional<std::size_t> allocator_source;
-        std::optional<std::size_t> bytes_source;
         std::map<std::pair<std::size_t, std::size_t>, allocation_summary> functions;
         std::map<std::pair<std::size_t, std::size_t>, std::vector<alternative>> conditional;
         std::set<std::pair<type_symbol, type_symbol>> default_storage;
@@ -646,29 +646,23 @@ namespace mamba::detail {
     }
 
     std::optional<symbol_id> fallible_heap_allocator(const compilation_context& context) {
-        return context.find_function("std.memory.resource.try_allocate_bytes");
+        return context.find_function(library_roles::try_allocate);
     }
 
     void bind_allocation_roots(compilation_context& context, const std::function<std::string_view(std::size_t)>& source) {
         auto roots = std::make_shared<allocation_summaries>();
         for (const auto& unit : context.files) {
             const auto& scope = unit.scope;
-            if (scope.name == "std.memory.pages") {
+            if (scope.name == library_roles::pages) {
                 const auto text = source(scope.file_index);
                 if (!std::ranges::any_of(all_library_sources(), [&](const auto& item) {
-                    return std::string_view(item.path).starts_with("stdlib/memory/pages_") && text == item.text;
+                    return text == item.text;
                 })) roots->custom_pages = true;
             }
-            if (scope.name != "std.memory.resource" && scope.name != "std.memory.allocator" && scope.name != "std.memory") continue;
-            for (const auto& item : all_library_sources()) {
-                const auto path = std::string_view(item.path);
-                if (path == "stdlib/memory/resource.jvav" && context.heap && context.heap->allocate.file_index == scope.file_index &&
-                    context.heap->deallocate.file_index == scope.file_index && source(scope.file_index) == item.text)
-                    roots->trusted_heap = true;
-                if (path == "stdlib/memory/allocator.jvav" && source(scope.file_index) == item.text)
-                    roots->allocator_source = scope.file_index;
-                if (path == "stdlib/memory/bytes.jvav" && source(scope.file_index) == item.text)
-                    roots->bytes_source = scope.file_index;
+            if (context.heap && context.heap->allocate.file_index == scope.file_index && context.heap->deallocate.file_index == scope.file_index) {
+                roots->trusted_heap = std::ranges::any_of(all_library_sources(), [&](const auto& item) {
+                    return source(scope.file_index) == item.text;
+                });
             }
         }
         if (roots->trusted_heap) {
@@ -684,8 +678,6 @@ namespace mamba::detail {
         results->trusted_heap = context.allocations->trusted_heap;
         results->try_allocate = context.allocations->try_allocate;
         results->custom_pages = context.allocations->custom_pages;
-        results->allocator_source = context.allocations->allocator_source;
-        results->bytes_source = context.allocations->bytes_source;
         // Only an executable heap root can produce a fresh region or a
         // release event. An editor index may contain just its declaration.
         // Returning an input pointer can still prove an alias in that case.
@@ -711,13 +703,14 @@ namespace mamba::detail {
             auto facts = execution(context, *results, id, false).infer(id, *results);
             // Raw allocation facts do not grant permission to invoke an
             // arbitrary unsafe function outside an unsafe region.
-            if (results->allocator_source == id.file_index && context.function_syntax(id).has_receiver()) {
+            const auto primitive = storage_primitive_for(context, id);
+            if (primitive == storage_primitive::allocate || primitive == storage_primitive::deallocate) {
                 const auto type = [&](index i) { return std::get<parameter_symbol>(context[fn.parameters[i]].value).type; };
-                if (facts.elements && !facts.requires_nonnull && fn.is_noexcept()) {
+                if (primitive == storage_primitive::allocate && facts.elements && !facts.requires_nonnull && fn.is_noexcept()) {
                     fn.allocation = allocation_effect::allocate;
                     allocated.emplace(type(0), pointee(fn.return_type));
                 }
-                if (facts.release) {
+                if (primitive == storage_primitive::deallocate && facts.release) {
                     fn.allocation = allocation_effect::deallocate;
                     released.emplace(type(0), pointee(type(facts.release->first)));
                 }
@@ -737,8 +730,36 @@ namespace mamba::detail {
         return it == table.end() ? unknown : it->second;
     }
 
-    bool is_builtin_byte_source(const compilation_context& context, std::size_t file_index) {
-        return context.allocations && context.allocations->bytes_source == file_index;
+    // The constant heap reclaims its own slots. It cannot stand in for
+    // observable cleanup by a user allocator or an unrelated destructor.
+    bool uses_trivial_storage(const compilation_context& context, type_symbol type) {
+        if (!is_class_type(type)) return false;
+        const auto& record = context.declarations.native_definition(type);
+        if (model(context, record) != "contiguous" || record.type_arguments.size() != 2) return false;
+        const auto pool = record.type_arguments.back().type;
+        if (!is_struct_type(pool)) return false;
+        const auto& allocator = context.declarations.native_definition(pool);
+        return model(context, allocator) == "default_storage" && allocator.type_arguments.size() == 1 &&
+            allocator.type_arguments.front().type == record.type_arguments.front().type;
+    }
+
+    storage_primitive storage_primitive_for(const compilation_context& context, symbol_id id) {
+        using enum storage_primitive;
+        const auto memory = operation(context, id, "memory_operation");
+        if (memory == "relocate") return relocate;
+        if (memory == "aligned") return aligned;
+        const auto method = operation(context, id, "storage_operation");
+        if (method.empty()) return none;
+        const auto& fn = std::get<function_symbol>(context[id].value);
+        if (fn.parameters.empty() || !context.function_syntax(id).has_receiver()) return none;
+        const auto owner = std::get<parameter_symbol>(context[fn.parameters.front()].value).type;
+        if (!is_struct_type(owner) || model(context, context.declarations.native_definition(owner)) != "default_storage") return none;
+        if (method == "allocate") return allocate;
+        if (method == "try_allocate") return try_allocate;
+        if (method == "deallocate") return deallocate;
+        if (method == "construct_at") return construct_at;
+        if (method == "destroy_at") return destroy_at;
+        return none;
     }
 
     bool uses_default_heap(const compilation_context& context) {

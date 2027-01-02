@@ -270,7 +270,7 @@ fun f(view x: int): int {
     val s = range(1, 5).map { it + x }
     return 0
 }
-""", "cannot capture borrowed parameter")
+""", "cannot capture parameter")
     run("""
 import std.collections
 import std.collections.sequence
@@ -285,7 +285,7 @@ fun main(): int {
     v.push_back(2)
     v.push_back(3)
     var factor = 3
-    val a = v.filter { it > 1 }.map { x -> scale(x, factor) }
+    val a = v.filter_now { it > 1 }.map_now { x -> scale(x, factor) }
     if (calls != 2 || a.size() != 2 || a[0] != 6) return 1
     val b = v.as_sequence().filter { it > 1 }.map { x -> scale(x, factor) }
     factor = 4
@@ -293,7 +293,7 @@ fun main(): int {
     var total = 0
     b.take(1).for_each { total += it }
     if (calls != 3 || total != 6) return 3
-    val c = b.to_vector().map { it - 1 }
+    val c = b.to_vector().map_now { it - 1 }
     if (calls != 5 || c.size() != 2 || c[1] != 8) return 4
     return 0
 }
@@ -311,11 +311,83 @@ fun main(): int {
     v.push_back(2)
     v.for_each { a -> v.for_each { b -> total += a * b } }
     if (total != 51) return 2
-    val both = v.map { a -> range(1, 3).map { b -> a * b }.to_vector() }
+    val both = v.map_now { a -> range(1, 3).map { b -> a * b }.to_vector() }
     if (both.size() != 2 || both[1][1] != 4) return 3
     return 0
 }
 """)
+    run("""
+import std.collections
+import std.collections.sequence
+noalloc fun main(): int {
+    var numbers: int[3] = {1, -1, 20}
+    val selected = numbers.filter { it > 0 }
+    val first = numbers.as_sequence().take(1)
+    numbers[0] = 2
+    numbers[1] = 20
+    if (selected.sum() != 42 || first.sum() != 2) return 1
+    numbers[0] = 3
+    if (selected.sum() != 43 || first.sum() != 3) return 2
+    return 0
+}
+""")
+    reject("""
+import std.collections
+import std.collections.sequence
+fun leak(): sequence<int, span_iterator<int>> {
+    val storage: int[3] = {1, 2, 3}
+    return storage.sequence_view()
+}
+fun main(): int = 0
+""", "address may outlive")
+    reject("""
+import std.collections
+import std.collections.sequence
+fun leak(): sequence<int, take_cursor<int, span_iterator<int>>> {
+    val storage: int[3] = {1, 2, 3}
+    return storage.take(1)
+}
+fun main(): int = 0
+""", "address may outlive")
+    reject("""
+import std.collections
+import std.collections.sequence
+fun main(): int {
+    val base: int[3] = {1, 2, 3}
+    var cursor = base.filter(positive)
+    if (base[0] != 0) {
+        val extra: int[3] = {4, 5, 6}
+        cursor = extra.filter(positive)
+    }
+    return cursor.sum() - 15
+}
+fun positive(value: int): bool = value > 0
+""", "address may outlive")
+    reject("""
+import std.collections
+import std.collections.sequence
+struct box { val items: int[3] = {1, 2, 3} }
+fun main(): int {
+    val r = box().items.take(2)
+    return r.sum()
+}
+""", "address may outlive")
+    reject("""
+import std.collections
+import std.collections.sequence
+fun make(data: view int[3]): sequence<int, span_iterator<int>> = data.as_sequence()
+fun main(): int = 0
+""", "address may outlive")
+    reject("""
+import std.collections
+import std.collections.sequence
+fun T.alter<T>() where T is sequence_source { this[0] = 0 }
+fun main(): int {
+    val numbers: int[3] = {2, -2, 40}
+    numbers.alter()
+    return numbers[0]
+}
+""", "read-only")
     run("""
 import std.collections
 struct Source(val value: int) {
@@ -350,6 +422,61 @@ fun main(): int {
     if (!s.take(0).to<vector>().empty() || visits != 20) return 5
     val old = s.to_vector()
     if (old[0] != 2 || visits != 25) return 6
+    return 0
+}
+""")
+    run("""
+import std.collections
+import std.collections.sequence
+var visits = 0
+fun observe(x: int): int {
+    visits += 1
+    return x
+}
+fun main(): int {
+    val s = range(2, 12).map { observe(it) }.drop(2).take(4)
+    var cursor = s.iterator()
+    if (cursor.exact_remaining() != 4 || visits != 0) return 1
+    if (cursor.next() != 4 || cursor.exact_remaining() != 3 || visits != 3) return 2
+    val values = s.map_indexed { i, x -> x + (i as int) }.to_vector()
+    if (values.size() != 4 || values.version() != 4 || values[3] != 10 || visits != 9) return 3
+    if (!s.take(0).to_vector().empty() || visits != 9) return 4
+    if (!s.drop(4).to_vector().empty() || visits != 15) return 5
+    val both = range(1, 4).concat(range(7, 9)).zip(range(0, 4))
+    if (both.iterator().exact_remaining() != 4 || both.to_vector()[3].first != 7) return 6
+    return 0
+}
+""")
+    run("""
+import std.collections
+import std.collections.sequence
+var probes = 0
+var hints = 0
+struct cursor(var index: int, val estimate: usize?) {
+    view fun exact_remaining(): usize? {
+        hints += 1
+        return this.estimate
+    }
+    mut fun has_next(): bool {
+        probes += 1
+        return this.index < 5
+    }
+    mut fun next(): int {
+        this.index += 1
+        return this.index
+    }
+}
+fun collect(estimate: usize?): bool {
+    val before = probes
+    val queries = hints
+    val values = sequence<int, cursor>(cursor(0, estimate)).map { it * 2 }.to_vector()
+    return hints == queries + 1 && probes == before + 6 && values.size() == 5 && values.version() == 5 && values[4] == 10
+}
+fun main(): int {
+    if (!collect(5) || !collect(null) || !collect(2) || !collect(6)) return 1
+    val a = sequence<int, cursor>(cursor(0, usize.max_value))
+    val b = a.concat(range(0, 1))
+    if (b.iterator().exact_remaining() != null || b.to_vector().size() != 6) return 2
     return 0
 }
 """)
@@ -764,6 +891,47 @@ fun main(): int {
     effects = 0
     try { discard range(1, 12).map { Item(visit(it)) }.to_vector(); return 3 } catch (Stop.requested) {}
     if (effects != 4 || drops != 3) return 4
+    return 0
+}
+""")
+
+    run("""
+import std.concurrency.coroutine
+
+private fun terms(mask: int): generator<int> {
+    for (var i = 0; i < 257; i += 1) yield mask ^ i
+}
+
+fun signed_sum(mask: int): int64 {
+    var sum: int64 = -7
+    for (item in terms(mask)) sum += item as int64
+    return sum
+}
+
+fun unsigned_sum(mask: int): uint64 {
+    var sum: uint64 = 3
+    for (var i = 0; i < 257; i += 1) sum += (mask ^ i) as uint32 as uint64
+    return sum
+}
+
+fun prefix(mask: int, stop: int): int64 {
+    var sum: int64 = 0
+    for (item in terms(mask)) {
+        if (item == stop) break
+        sum += item as int64
+    }
+    return sum
+}
+
+fun main(): int {
+    // The odd trip count leaves a tail. Neither sum fits in one 32-bit lane.
+    val triangle: int64 = 256 * 257 / 2
+    if (signed_sum(int.min_value) != (int.min_value as int64) * 257 + triangle - 7) return 1
+    if (signed_sum(int.max_value) != (int.max_value as int64) * 257 - triangle - 7) return 2
+    if (unsigned_sum(-1) != (uint32.max_value as uint64) * 257 - (triangle as uint64) + 3) return 3
+    if (unsigned_sum(0) != (triangle as uint64) + 3) return 4
+    if (prefix(int.min_value, int.min_value + 5) != (int.min_value as int64) * 5 + 10) return 5
+    if (prefix(0, 0) != 0 || prefix(0, -1) != triangle) return 6
     return 0
 }
 """)

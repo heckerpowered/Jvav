@@ -111,7 +111,7 @@ namespace mamba {
 
     type_symbol compilation_context::declaring_receiver(type_symbol receiver, symbol_id method) const {
         const auto& fn = function_syntax(method);
-        if (!fn.has_receiver() || fn.extension || fn.interface_default) return receiver;
+        if (!fn.owner.length || fn.extension || fn.interface_default) return receiver;
         for (auto type = receiver; is_native_type(type);) {
             const auto& record = declarations.native_definition(type);
             if (record.object || record.closure_environment) break;

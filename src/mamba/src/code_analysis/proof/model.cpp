@@ -408,6 +408,7 @@ namespace mamba::proof {
         if (math.both(state.active, invert(domain(callee, actual, true, state.active)))) throw incomplete::partial;
         // Never assume a callee's postconditions or purity in place of its body.
         if (scope.depth >= 12) throw incomplete::cycle;
+        if (dependencies && !std::ranges::contains(*dependencies, *id)) dependencies->push_back(*id);
         auto result = execute({ callee, actual, scope.depth + 1 }, state.active);
         if (trace && !scope.depth && result.width() && trace->size() < 6) {
             const auto value = display(result, math.witness(state.active), callee.signature.return_type);
@@ -451,7 +452,7 @@ namespace mamba::proof {
             }
             return finish(value);
         }
-        if (fn.is_literal(node) || std::holds_alternative<layout_expression>(syntax))
+        if (fn.is_literal(node) || std::holds_alternative<layout_expression>(syntax) || std::holds_alternative<unevaluated_expression>(syntax))
             return finish(value_of(*bound));
         if (const auto* name = std::get_if<name_expression>(&syntax)) {
             if (name->contract_result) {
@@ -601,6 +602,80 @@ namespace mamba::proof {
         }
         if (returned != domain) throw incomplete::partial;
         return output;
+    }
+
+    // Replay only the prefix that can reach the question. In particular, an
+    // unsupported operation after it cannot invalidate a proof at the site.
+    proof_result execution::explain_at(const control_flow_graph& graph, const control_flow_graph::query_point& point, binding_diagnostic& diagnostic) {
+        const auto& tree = root.file.syntax.tree;
+        const auto& language = root.language();
+        const auto operand = std::get<unevaluated_expression>(tree[point.expression].value).operand;
+        std::vector<bool> reaches(graph.blocks.size());
+        std::vector<block_id> work{point.block};
+        reaches[point.block.index] = true;
+        while (!work.empty()) {
+            const auto id = work.back();
+            work.pop_back();
+            for (const auto previous : graph.blocks[id.index].predecessors) {
+                // Stopping at the first visit would miss later iterations.
+                if (previous == point.block) throw incomplete::cycle;
+                if (reaches[previous.index]) continue;
+                reaches[previous.index] = true;
+                work.push_back(previous);
+            }
+        }
+        const auto inputs = parameters();
+        const auto admitted = domain(root, inputs);
+        if (!admitted) return {false, language(msg::proof_empty)};
+        const frame scope{root, inputs, 0};
+        path start{graph.entry, admitted, {}};
+        for (std::size_t i = 0; i < inputs.size(); ++i) start.locals.emplace(root.signature.parameters[i].index, inputs[i]);
+        std::vector<path> pending{std::move(start)};
+        bit reached = 0, bad = 0;
+        auto note = [&](node_id node, const char* reason) {
+            const auto span = tree[node].span;
+            if (diagnostic.notes.size() < 12 && std::ranges::none_of(diagnostic.notes, [&](const auto& n) { return n.span.offset == span.offset; }))
+                diagnostic.notes.push_back({span, reason});
+        };
+        while (!pending.empty()) {
+            auto current = std::move(pending.back());
+            pending.pop_back();
+            if (!reaches[current.block.index] || !current.active) continue;
+            if (!remaining_blocks) throw incomplete::cycle;
+            --remaining_blocks;
+            const auto& block = graph.blocks[current.block.index];
+            if (!block.handlers.empty() || !block.release_on_entry.empty() || !block.expression_exits.empty()) throw incomplete::unsupported;
+            const auto count = current.block == point.block ? point.position : block.operations.size();
+            if (count > block.operations.size()) throw incomplete::invalid;
+            for (std::size_t i = 0; i < count && current.active; ++i) {
+                const auto node = block.operations[i];
+                const auto* call = std::get_if<call_expression>(&tree[node].value);
+                if (call && call->instruction == instruction_kind::assume && call->arguments.size() == 1) {
+                    const auto condition = boolean_value(evaluate(scope, current, call->arguments.front(), 0));
+                    current.active = math.both(current.active, condition);
+                    note(node, language(msg::sayswho_assumption));
+                } else evaluate(scope, current, node, 0);
+            }
+            if (!current.active) continue;
+            if (current.block == point.block) {
+                const auto test = boolean_value(evaluate(scope, current, operand, 0));
+                reached = math.either(reached, current.active);
+                bad = math.either(bad, math.both(current.active, invert(test)));
+            } else if (const auto* edge = std::get_if<jump>(&block.terminator)) {
+                current.block = edge->target;
+                pending.push_back(std::move(current));
+            } else if (const auto* branch = std::get_if<conditional_jump>(&block.terminator)) {
+                const auto test = boolean_value(evaluate(scope, current, branch->condition, 0));
+                const auto yes = reaches[branch->if_true.index], no = reaches[branch->if_false.index];
+                if (yes != no) note(branch->condition, language(yes ? msg::sayswho_true_branch : msg::sayswho_false_branch));
+                if (yes) pending.push_back({branch->if_true, math.both(current.active, test), current.locals});
+                if (no) pending.push_back({branch->if_false, math.both(current.active, invert(test)), std::move(current.locals)});
+            } else throw incomplete::unsupported;
+        }
+        if (!reached) return {false, language(msg::sayswho_unreachable)};
+        if (!bad) return {true, language(msg::sayswho_proved)};
+        const auto args = format_arguments(inputs_for(root, inputs, math.witness(bad)));
+        return {false, language(msg::proof_example, root.name(), args)};
     }
 
     word execution::run(const arguments& inputs, bit admitted) {

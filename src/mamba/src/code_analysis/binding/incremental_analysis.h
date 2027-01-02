@@ -58,7 +58,7 @@ namespace mamba::detail {
     };
 
     // Only stable IDs cross the revision boundary. Bind them to the current
-    // parameter and analysis objects before propagating borrow requirements.
+    // parameter and analysis objects before propagating access requirements.
     struct borrow_requirement {
         enum action { copy, replace, whole_value, escape } operation;
         type_symbol base = type_symbol::error;
@@ -111,7 +111,7 @@ namespace mamba::detail {
         std::vector<exception_work> exceptions;
         pass_diagnostics references, transfers, paths, purity, constants, memory, views;
         std::vector<memory_work> memory_files;
-        std::array<effect_failures, 3> unproven;
+        std::array<effect_failures, 4> unproven;
         view_summaries view_results;
         std::vector<borrow_sites> borrows;
         bool has_restricted_copies = false;
@@ -131,7 +131,7 @@ namespace mamba::detail {
         reused_bodies leaves;
 
         // A private specialization may add bodies to several files. Recheck
-        // each provider as a unit so its local loans and diagnostics agree.
+        // each provider as a unit so its local lifetime dependencies and diagnostics agree.
         lifetime_scope lifetime_files(std::optional<std::size_t> changed) const {
             if (extension) return {extension->consumer, &*extension};
             return {changed};

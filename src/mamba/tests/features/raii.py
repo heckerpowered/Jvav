@@ -1074,7 +1074,7 @@ fun leak(): vector<int, Pool> {
     val local = 42
     return vector<int, Pool>(Pool(ref local))
 }
-""", "without borrowed fields")
+""", "cannot contain non-owning reference fields")
     run("""
 var total = 0
 var copies = 0

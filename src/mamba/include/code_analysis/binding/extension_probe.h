@@ -15,7 +15,7 @@ namespace mamba {
         explicit extension_probe(std::span<const std::string_view> sources);
         struct source {
             std::string_view text;
-            // Optional declaration-only parse of these exact bytes. Borrowed
+            // Optional declaration-only parse of these exact bytes. Used
             // only during construction, unlike the underlying source text.
             const parse_result* declarations = nullptr;
         };

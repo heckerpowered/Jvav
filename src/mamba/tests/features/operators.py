@@ -2,6 +2,21 @@
 
 
 def verify(run, reject):
+    run(r"""
+fun index(x: uint32): uint32 = (x * 12 + 11) % 12
+fun main(): int {
+    for (var n: uint32 = 0; n < 257; n += 1) {
+        if ((n * 21 + 52) % 7 != 3) return 1
+        if ((n * 22 + 52) % 7 != (n + 3) % 7) return 2
+        val x = uint32.max_value - n
+        val low = (x as uint64 * 12 + 11) & 0xffffffff
+        if (index(x) != (low % 12) as uint32) return 3
+    }
+    if (index(357913941) != 7) return 4
+    return 0
+}
+""")
+
     run("""
 struct Number { val n: int }
 fun compute(a: Number, b: Number): Number = -a + b * 3
@@ -87,3 +102,42 @@ fun main(): int {
     reject(record + "operator +(a: Item, b: int): int requires b > 0 = a.n + b\n"
            "fun f(a: Item): int = a + 0", "cannot prove precondition")
     reject(record + impl + "constant_time fun f(a: Item): int = a + 1", "constant_time permits")
+
+    run(r"""
+fun sum_small(seed: uint32): uint64 {
+    var result: uint64 = 0
+    for (var i: uint32 = 0; i < 512; i += 1) {
+        val x = (seed + i) & 255
+        var term = x * 3
+        if (x >= 128) term = (x - 128) * 5
+        result += term as uint64
+    }
+    return result
+}
+
+fun sum_large(high: uint32): uint64 {
+    var result: uint64 = 0
+    for (var i: uint32 = 0; i < 512; i += 1) {
+        val term = (i & 1) == 0 ? high : i
+        result += term as uint64
+    }
+    return result
+}
+
+fun sum_until(stop: int): uint64 {
+    var result: uint64 = 1
+    for (var i = 0; i < 512; i += 1) {
+        if (i == stop) break
+        result += i as uint64
+    }
+    return result
+}
+
+fun main(): int {
+    if (sum_small(185) != 130048 || sum_small(uint32.max_value) != 130048) return 1
+    if (sum_large(uint32.max_value) != 1099511693056) return 2
+    if (sum_large(16777216) != 4295032832) return 3
+    if (sum_until(257) != 32897) return 4
+    return 0
+}
+""")

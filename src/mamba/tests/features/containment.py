@@ -1,4 +1,4 @@
-"""A second container must never extend an unprotected loan past its source."""
+"""A second container must not use an unretained reference after its source expires."""
 
 
 def verify(run, reject):

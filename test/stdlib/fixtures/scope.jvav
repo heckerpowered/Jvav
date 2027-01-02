@@ -1,0 +1,44 @@
+import std.scope
+
+class settings(var port: int)
+struct point(val x: int, val y: int)
+enum failure { stopped }
+var calls = 0
+
+fun input(n: int): int {
+    calls += 1
+    return n
+}
+
+fun positive(n: int?): int = n?.take_if { input(it) > 0 }?.let { input(it) * 2 } ?: 0
+fun stop(n: int): int {
+    if (n == 0) throw failure.stopped
+    return n
+}
+
+fun main(): int {
+    val offset = 2
+    val original = settings(0)
+    val configured = original.apply { port = 80 }.also { input(it.port) }
+    if (configured.port != 80 || original.port != 80 || calls != 1) return 1
+    val value = configured.run { port + offset }
+    if (with(configured) { this.port } + 2 != value) return 2
+
+    if (positive(null) != 0 || calls != 1) return 3
+    if (positive(-1) != 0 || calls != 2) return 4
+    if (positive(4) != 8 || calls != 4) return 5
+    if (input(3).take_unless { input(it) == 3 } != null || calls != 6) return 6
+    if (input(7).take_unless { it == 0 } != 7 || calls != 7) return 7
+
+    val p = point(4, 5)
+    if (p.let { q -> q.x + q.y } != 9 || p.run { x * y } != 20) return 8
+    val read: settings.() -> int = { port }
+    if (configured.run(read) != 80) return 9
+    try {
+        val zero = 0
+        discard zero.let { stop(it) }
+        return 10
+    } catch (failure.stopped) {
+        return 0
+    }
+}

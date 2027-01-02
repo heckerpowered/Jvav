@@ -61,7 +61,6 @@ namespace mamba::detail {
     expression_contexts collect_destinations(const file_semantics& owner, std::span<const syntax_node> nodes, std::size_t first, node_id last,
                                              std::optional<node_id> discarded_return);
     type_symbol destination_type(const file_semantics& owner, std::span<const syntax_node> nodes, node_id parent, std::size_t argument, type_symbol result);
-    bool closure_value_type(const declaration_index& declarations, type_symbol type, bool concrete);
     function_signature bind_lambda_parameters(file_semantics& owner, node_id node, std::optional<function_signature> expected, bool concrete);
     type_symbol concrete_lambda_type(file_semantics& owner, node_id node, type_symbol signature);
     void publish_closures(compilation_context& context, std::span<file_effects> effects);

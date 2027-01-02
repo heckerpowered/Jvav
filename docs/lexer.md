@@ -3,6 +3,7 @@
 Mamba reads source files, parses them into syntax trees, resolves names and types, checks control flow and purity, and infers escaping exceptions. The compiler and language server share this analysis.
 
 - To use the front end from C++, start with [the integration guide](#7-integration).
+- For the experimental command-line lowering of `transition`, see [state transitions](transitions.md).
 - To change how Mamba scans source files, see [the lexer core](#2-lexer-core) and [chunk boundaries](#3-safe-chunk-boundaries).
 - To trace a diagnostic, follow [name lookup](#8-declarations-and-name-lookup), [semantic binding](#9-semantic-binding), [control flow](#10-statement-lowering-and-control-flow-graphs), [purity checking](#11-purity-checking) and [exception inference](#111-inferred-exceptions).
 
@@ -42,12 +43,15 @@ Conditions must have type `bool`. Expressions support boolean, signed 64-bit int
 | `target.windows`, `target.linux`, `target.darwin` | Windows, Linux or macOS |
 | `target.android`, `target.ios`, `target.uefi` | Android, iOS/iPadOS device or UEFI firmware |
 | `target.posix` | Linux, macOS, Android or iOS/iPadOS |
+| `target.desktop`, `target.mobile` | Linux, macOS or Windows for desktop. Android or iOS/iPadOS for mobile. Together they cover the hosted targets. |
+| `target.freestanding` | External stream provider or UEFI |
+| `target.allocation_failure` | The string `"terminate"` (default) or `"propagate"` selected for the native product |
 | `target.hosted`, `target.provider` | Native OS services or an external stream provider. UEFI sets neither flag. |
 | `target.aarch64`, `target.x86_64` | Native architecture |
 | `target.jvm`, `target.msil`, `target.wasm`, `target.vulkan` | Managed, WebAssembly or shader output, with native OS and architecture flags cleared |
 | `target.debug`, `target.release` | Build profile, independent of optimization and debug symbols |
 
-The compiler reserves `target` and `defined`. A bare file check uses the host and debug profile by default. Use `--target` and `--release` to select other conditions. The earlier first-line `// jvav:target` selector remains supported. Use `--define` for Jvav conditions and `-D` for the external C/C++ compiler.
+The compiler reserves `target` and `defined`. A bare file check uses the host and debug profile by default. Use `--target` and `--release` to select other conditions. To select a whole file, enclose its namespace, imports and declarations in `#if` and `#endif`. The standard library uses this form. The earlier first-line `// jvav:target` selector remains supported for existing projects. Use `--define` for Jvav conditions and `-D` for the external C/C++ compiler.
 
 ```sh
 mamba --target aarch64_linux --release --define LOGGING --define VERSION=3 --define 'MODE="fast"' main.jvav
@@ -77,7 +81,7 @@ The scheduler queues work at chunk granularity. Individual tokens and SIMD vecto
 
 ## 2. Lexer core
 
-The caller owns the source buffers and keeps them unchanged until scanning finishes. A chunk borrows a view into one buffer. Positions are zero-based byte offsets from the start of the file. Ranges include the start and exclude the end.
+The caller owns the source buffers and keeps them unchanged until scanning finishes. A chunk holds a view into one buffer. Positions are zero-based byte offsets from the start of the file. Ranges include the start and exclude the end.
 
 ```cpp
 struct source_chunk {
@@ -135,7 +139,7 @@ The scanner consumes each mask where it is produced. Short tokens can take the s
 
 ### Binary data
 
-`byte` is a built-in unsigned 8-bit integer for binary data. It occupies one byte and ranges from 0 through 255. Overloads, template arguments and `typeof` distinguish `byte`, `uint8` and `char8`. A value of any of the three types converts losslessly to the others. Use `byte[16]` for sixteen inline bytes and `span<view byte>` to borrow a read-only range.
+`byte` is a built-in unsigned 8-bit integer for binary data. It occupies one byte and ranges from 0 through 255. Overloads, template arguments and `typeof` distinguish `byte`, `uint8` and `char8`. A value of any of the three types converts losslessly to the others. Use `byte[16]` for sixteen inline bytes and `span<view byte>` to read a range without copying it.
 
 ### Character types and literals
 
@@ -171,7 +175,7 @@ For a non-raw string, search for the next special byte after the opening quote. 
 
 A CR, LF, end of file or lone trailing backslash before the closing quote produces one unterminated string diagnostic. The error token covers every byte from the opening quote up to the line break or end of file, including any trailing backslash. The whitespace scanner consumes the line break. A zero-length diagnostic at the end of the file is valid, but the scanner must never read a byte at that position.
 
-An unescaped UTF-8 string borrows the source range between the quotes. The syntax tree owns the decoded bytes for escaped and wide literals. Scanning and decoding follow the same escape rules.
+An unescaped UTF-8 string refers directly to the source range between the quotes. The syntax tree owns the decoded bytes for escaped and wide literals. Scanning and decoding follow the same escape rules.
 
 ### Other lexical conventions
 
@@ -222,7 +226,7 @@ The overall percentage estimates progress through one compiler invocation using 
 | `--progress` or `--progress=full` | Show the detailed front-end timeline below. |
 | `--progress=replay` | Replay the measured front-end timeline. |
 
-Run `build/project --progress a.jvav b.jvav` from a source checkout. The panel covers the front end, including imported library sources. A terminal with cursor control and at least 79 columns and 14 rows refreshes approximately every 80 ms. Short compilations and redirected standard error produce a single summary per analysis. Diagnostics follow the panel. Generated code and analysis reports on standard output remain separate.
+Run `build/mamba --progress a.jvav b.jvav` from a source checkout. The panel covers the front end, including imported library sources. A terminal with cursor control and at least 79 columns and 14 rows refreshes approximately every 80 ms. Short compilations and redirected standard error produce a single summary per analysis. Diagnostics follow the panel. Generated code and analysis reports on standard output remain separate.
 
 The three lanes share one time axis from the start of analysis through binding. Each marked cell indicates some activity during that interval. The durations at the right measure wall time with at least one worker in that stage. Each throughput divides completed work by that stage's active time. The `busy` percentage measures the fraction of pipeline time with activity. The three percentages can add up to more than 100%.
 
@@ -236,7 +240,7 @@ A parser can hand a member to the binder before the file is complete. The worker
 
 The `All 3` lane marks intervals that contained simultaneous activity in all three stages. The `2+ stages` total includes these intervals. Both use measured stage transitions before rounding to display columns. Sequential stages may share a column even when the overlap duration is zero. These measurements describe instrumented work intervals, including scheduling delays. Enabling progress adds timing and synchronization overhead.
 
-For a short compilation, run `build/project --progress=replay a.jvav b.jvav`. After front-end analysis, Mamba replays the pipeline over approximately three seconds. The header shows the time scale and position in the original pipeline. The footer shows the measured front-end and subsequent check times. The three-second playback is excluded from both. Press any key in an interactive terminal to skip to the summary. If standard error is redirected or the terminal cannot redraw the panel, only the summary is printed and there is no playback delay.
+For a short compilation, run `build/mamba --progress=replay a.jvav b.jvav`. After front-end analysis, Mamba replays the pipeline over approximately three seconds. The header shows the time scale and position in the original pipeline. The footer shows the measured front-end and subsequent check times. The three-second playback is excluded from both. Press any key in an interactive terminal to skip to the summary. If standard error is redirected or the terminal cannot redraw the panel, only the summary is printed and there is no playback delay.
 
 During playback, `done` compares each stage's completed bytes, tokens or members with its actual final count. The count can reach 100% while the binder is still resolving dependencies. Worker counts and throughput follow the recorded samples. The timeline uses a fixed horizontal scale so that concurrent intervals line up throughout playback. The final panel switches back to `busy` percentages and peak worker counts. The recorder retains up to 256 evenly spaced samples, reducing the sampling rate for longer compilations. Short bursts may fall between frames, but the duration totals still use the original transitions.
 
@@ -260,7 +264,7 @@ A worker exception stops scheduling and wakes waiting workers. Once all workers 
 
 ## 7. Integration
 
-The [lexer core](../src/mamba/include/code_analysis/lexer/lexer.h) provides the synchronous operation `lex(source_chunk)`. The [pipeline](../src/mamba/include/code_analysis/lexer/pipeline.h) exposes `lex_sources(sources, consume, options)`. It borrows read-only file views and returns line indices and diagnostics in input order. Callers must keep the underlying source storage alive and unchanged until the function returns.
+The [lexer core](../src/mamba/include/code_analysis/lexer/lexer.h) provides the synchronous operation `lex(source_chunk)`. The [pipeline](../src/mamba/include/code_analysis/lexer/pipeline.h) exposes `lex_sources(sources, consume, options)`. It uses read-only file views and returns line indices and diagnostics in input order. Callers must keep the underlying source storage alive and unchanged until the function returns.
 
 Calls to `consume(file_index, cursor)` for one file run sequentially but may move between workers. Callbacks for different files can overlap. The parser keeps its context per file and must never retain a cursor reference. Check `cursor.peek()` first and use `cursor.peek(1)` when lookahead is necessary. Return when input is missing. The scheduler calls the consumer again when the next chunk is ready. A callback may leave at most one token pending for lookahead and must consume through EOF on the final chunk. If the callback violates this contract or throws, the scheduler stops dispatching tasks, waits for the workers to exit and propagates the exception to the caller.
 
@@ -280,9 +284,15 @@ By default, chunks target 64 KiB, each file can have up to 8 chunks in flight an
 
 ## 8. Declarations and name lookup
 
-After parsing a top-level member, the parser invokes [declaration binding](../src/mamba/src/code_analysis/binding/declarations.cpp) on the same worker. The callback borrows existing nodes only for the duration of the call and retains node indices between calls. Each file maintains its own scopes, symbols and unresolved calls. Other files can continue lexing and parsing.
+After parsing a top-level member, the parser invokes [declaration binding](../src/mamba/src/code_analysis/binding/declarations.cpp) on the same worker. The callback accesses existing nodes in place only for the duration of the call and retains node indices between calls. Each file maintains its own scopes, symbols and unresolved calls. Other files can continue lexing and parsing.
 
 The binder registers a function's name and its parameters in source order before looking up names in the body. A recursive call can use an explicit result type or one already established by a base case. The binder groups forward calls within the file by function name and resolves them when the signature becomes available. After parsing all files, the compilation context collects functions in input order and resolves outstanding calls. An overload set can supply several possible signatures for a closure argument. The binder compares the explicit parameter count and types before checking the body with the selected signature.
+
+For an unqualified free call such as `distance(a, b)`, the binder waits for the argument types before completing lookup. Public functions in their associated namespaces join the ordinary candidates. Template bodies and `requires` expressions use the substituted types. Use `geometry.distance(a, b)` or `::distance(a, b)` to suppress argument-dependent lookup. The [overload rules](draft/chapters/profile.tex) apply to the combined set.
+
+A public extension can satisfy a [structural interface](draft/chapters/templates.tex) when the receiver has no member of that name. Lookup uses the interface's scope and the receiver's declaring namespace. An extension imported only at a call site does not change structural matching.
+
+An `extension R : P, Q { ... }` block publishes its methods as ordinary receiver functions. For each applicable receiver, the binder makes the implementations of requirements available across namespaces and checks both structural interfaces. An `override` must be selected for at least one requirement. A generic block evaluates its `where` constraint using the receiver's type arguments. A block without an interface list groups ordinary extensions and leaves their visibility unchanged.
 
 A [receiver closure](draft/chapters/profile.tex) takes its implicit receiver from the expected function type. For example, in a parameter of type `T.(int) -> int` the receiver occupies the first call slot, and the body names only the integer argument. The [closure binder](../src/mamba/src/code_analysis/binding/closures.cpp) resolves remaining unqualified members on `this` after lexical and namespace lookup. The receiver is supplied at invocation. Captures are taken when the closure is created.
 
@@ -321,7 +331,7 @@ fun twice(n: int): int {
 
 ### Read-only extension properties
 
-A file-scope `val` with a receiver declares a computed property. Each read evaluates its receiver once and calls the getter. The receiver is available as `this`. Structure extensions borrow the receiver for the call and follow the same `view` and `mut` access inference as members. A getter has no backing field and adds no storage to the receiver.
+A file-scope `val` with a receiver declares a computed property. Each read evaluates its receiver once and calls the getter. The receiver is available as `this`. Structure extensions access the receiver in place for the call and follow the same `view` and `mut` access inference as members. A getter has no backing field and adds no storage to the receiver.
 
 ```jvav
 struct Size { val width: int, val height: int }
@@ -331,11 +341,11 @@ val Size.square: bool get() = this.width == this.height
 fun pixels(): int64 = Size(640, 480).area
 ```
 
-The expression after `=` is shorthand for a getter. A block getter uses `get() { return expression }`. Ordinary fields and member properties take precedence. Extension lookup uses the static receiver type and the file's visible namespaces. Two equally applicable imported getters make a read ambiguous. A property and a method can share a spelling because `item.value` and `item.value()` request different declarations. Assignment to an extension property is rejected.
+The expression after `=` is shorthand for a getter. A block getter uses `get() { return expression }`. Ordinary fields and member properties take precedence. Extension lookup uses the static receiver type, the file's visible namespaces and the receiver's declaring namespace. Two equally applicable imported getters make a read ambiguous. A property and a method can share a spelling because `item.value` and `item.value()` request different declarations. Assignment to an extension property is rejected.
 
 ### Function templates
 
-The [working draft](draft/chapters/templates.tex) defines deduction, specialization and instantiation. A visible type name such as `int` in a declaration pattern matches that type. A fresh name introduces a type parameter. A parameter such as `N: int` binds a compile-time value.
+The [working draft](draft/chapters/templates.tex) defines deduction, specialization and instantiation. A visible type name such as `int` in a declaration pattern matches that type. A fresh name introduces a type parameter. Declare a compile-time value with `val N: int`. Without `val`, the annotation is a constraint on a type parameter. Supply arguments directly, as in `buffer<int, 16>`.
 
 ```jvav
 fun max<T>(a: T, b: T): T {
@@ -343,11 +353,13 @@ fun max<T>(a: T, b: T): T {
     return b
 }
 
-consteval fun factorial<N: int>(): int = N * factorial<N - 1>()
+consteval fun factorial<val N: int>(): int = N * factorial<N - 1>()
 consteval fun factorial<0>(): int = 1
 ```
 
 `max(1, 2)` and `max<int>(1, 2)` select the same instance. Keep the opening `<` adjacent to the function name. Supply value arguments explicitly. Each step of `factorial<5>()` requests a new instance until the specialization for zero stops the recursion.
+
+A function template can accept another template. In `make<C<class>, T>`, `C` takes one type argument. The caller supplies a template name, as in `make<vector, int>()`. Ordinary nested applications such as `vector<vector<int>>` use the usual type syntax.
 
 The [template registry](../src/mamba/src/code_analysis/binding/templates.cpp) collects definitions across files, selects the unique most specialized match and publishes the concrete signature before binding the body. A partial specialization such as `scale<T, 0>` still binds `T`. A matching `scale<int, 0>` takes precedence for `int`. Only the selected definition and the selected arm of each `if constexpr` undergo semantic binding.
 
@@ -355,7 +367,11 @@ The [template registry](../src/mamba/src/code_analysis/binding/templates.cpp) co
 
 Value arguments, Boolean constraints and `if constexpr` conditions need a value during template selection or binding. The [constant evaluator](../src/mamba/src/code_analysis/binding/evaluation.cpp) runs ordinary `constexpr` and `consteval` calls. For example, after `import std.type_traits`, `is_same<T, U>()` selects the [library template](../src/stdlib/type_traits/type_traits.jvav) or its repeated-parameter specialization. A `requires { expr }` query checks expression validity without evaluating the call.
 
-Use `N: auto` to retain the argument's static type or specify a type to convert the constant before matching. Integer, character, Boolean and enum arguments compare by value. Floating-point arguments compare by bit pattern, strings by encoded contents and constant structs by field values in declaration order. Pointer arguments can be `null` or the address of a named object with static storage. A class instance cannot be a value argument.
+Each constant evaluation has its own [heap](../src/mamba/src/code_analysis/binding/constant_heap.h). Calls within it can share and update dynamic arrays, class instances and typed storage from `allocator<T>`. A successful evaluation preserves the allocations reachable from its result. Later evaluations can read them through any alias. To build a modified result, allocate a fresh destination and copy the elements. The standard `vector<T>` uses typed slots during evaluation so that growth transfers live values without consulting a native heap.
+
+The interpreter rejects uninitialized reads, invalid releases, dangling results and cycles in persistent allocations. Class handles and pointers into this heap are confined to translation. A runtime expression can use a folded element or size, or an array whose elements all have runtime representations.
+
+Use `val N: auto` to retain the argument's static type or specify a type to convert the constant before matching. Integer, character, Boolean and enum arguments compare by value. Floating-point arguments compare by bit pattern, strings by encoded contents and constant structs by field values in declaration order. Pointer arguments can be `null` or the address of a named object with static storage. A class instance cannot be a value argument.
 
 ### Parameter packs
 
@@ -363,7 +379,7 @@ Use `N: auto` to retain the argument's static type or specify a type to convert 
 fun count<T...>(args: T...): int = args.length
 fun forward<T...>(args: T...): int = count<T...>(args...)
 fun sum<T...>(args: T...): int = (0 + ... + args)
-consteval fun product<N: int...>(): int = (1 * ... * N)
+consteval fun product<val N: int...>(): int = (1 * ... * N)
 
 fun total<T...>(args: T...): int {
     var result = 0
@@ -374,11 +390,11 @@ fun total<T...>(args: T...): int {
 
 Put a single pack last in each parameter list. [Expansion](../src/mamba/src/code_analysis/binding/template_expansion.cpp) gives every argument its own parameter and static type. The caller evaluates each argument once. The binder copies the loop body into a fresh scope per element in order. Empty packs omit the body. A return exits the enclosing function. `break` exits the expansion and `continue` advances to the next element. `for constexpr` also supports constant ranges, type packs and reflection sequences such as `typeof(T).fields`. A compile-time transfer skips instantiation only when the transfer is certain to execute.
 
-For `items: view T...`, deduction maps each owning string to the corresponding string view. Other inferred argument types are unchanged. Explicit type arguments still specify their exact types. The normal view lifetime rules apply. The printing functions use this form to borrow text for the duration of a call.
+For `items: view T...`, deduction maps each owning string to the corresponding string view. Other inferred argument types are unchanged. Explicit type arguments still specify their exact types. The normal view lifetime rules apply. The printing functions use this form to access text directly for the duration of a call.
 
-For `items: mut T...`, each element is a mutable borrow. The caller must supply distinct writable locations with the exact types expected after substitution. A loop over the pack or a forwarded expansion can update the original locations.
+For `items: mut T...`, each element gives write access to its argument. The caller must supply distinct writable locations with the exact types expected after substitution. A loop over the pack or a forwarded expansion can update the original locations.
 
-A bare function template parameter `x: T`, an omitted parameter type and each element of `items: T...` automatically forward their arguments. A wrapper can pass `items...` directly to another function. A writable argument needs a mutable borrow only if the instantiated body requires write access, including through another call. Explicit `view`, `mut`, `ref`, `mut ref` and `move` keep their existing meanings. Use `x: value T` or `items: value T...` for ordinary value passing. Concrete types and compound types such as `box<T>` retain their usual behavior.
+A bare function template parameter `x: T`, an omitted parameter type and each element of `items: T...` automatically forward their arguments. A wrapper can pass `items...` directly to another function. An argument must be writable only if the instantiated body requires write access, including through another call. Explicit `view`, `mut`, `ref`, `mut ref` and `move` keep their existing meanings. Use `x: value T` or `items: value T...` for ordinary value passing. Concrete types and compound types such as `box<T>` retain their usual behavior.
 
 `is_literal(x)` is a compile-time Boolean. A literal keeps its origin across forwarding calls and pack expansions. An independent local variable or a computed constant has no literal origin. The [standard library scanner](../src/stdlib/io/scan.jvav) uses this distinction to match `"+"` in `scan(val a: int, "+", val b: int)` and read a field into a writable `string` argument.
 
@@ -387,7 +403,7 @@ For a binary operator `op`, `(... op args)` folds left and `(args op ...)` folds
 ### Struct and class templates
 
 ```jvav
-struct buffer<T, N: int> { val data: T[N] }
+struct buffer<T, val N: int> { val data: T[N] }
 struct pair<T, U> {
     val first: T
     val second: U
@@ -412,7 +428,7 @@ Use `val` for fields initialized once and `var` for replaceable values. A visibl
 
 Supply record arguments explicitly. The selected definition determines the fields and their order. For example, `pair<int, int>(1, 2)` has fields `left` and `right`. A value binding takes an independent value. `ref route = a` aliases the storage of `a`. Initialize a fixed array field with a literal of the declared length, as in `buffer<int, 3>({1, 2, 3})`.
 
-Each successful class construction creates a new object. Assignment and argument passing share its identity. In `shared`, both bindings refer to the same object, so the result is 2. `val` prevents replacing the stored reference. An ordinary parameter grants read-only access and `view` additionally prevents the borrow escaping. A class can derive from one class and a structure from one structure. Both can implement interfaces. Methods use static dispatch by default. Declare `virtual` for dynamic dispatch, `override` for an implementation and `final` to prevent extension. Runtime interfaces use ordinary `interface` declarations. Structural requirements use `concept interface`.
+Each successful class construction creates a new object. Assignment and argument passing share its identity. In `shared`, both bindings refer to the same object, so the result is 2. `val` prevents replacing the stored reference. An ordinary parameter grants read-only access and `view` also prevents the view from escaping. A class can derive from one class and a structure from one structure. Both can implement interfaces. Methods use static dispatch by default. Declare `virtual` for dynamic dispatch, `override` for an implementation and `final` to prevent extension. Runtime interfaces use ordinary `interface` declarations. Structural requirements use `concept interface`.
 
 Type annotations currently accept a narrower set of value arguments than constructor calls. Use a bound value parameter, decimal number, Boolean, enumerator, UTF-8 string literal or null pointer in an annotation. General constant expressions belong in a call.
 
@@ -426,7 +442,7 @@ Once name binding finishes, semantic binding starts immediately for members that
 
 The result of `files[i].expression_for(node)` is the node's [expression information](../src/mamba/include/code_analysis/binding/expressions.h). The fields `type`, `category` and `constant` describe the original expression. The accessors `converted_type()` and `converted_constant()` give the type and value used by the parent. In `val x: double = 1 + 2`, for example, the addition produces the `int` constant 3. Conversion to `double` takes place when initializing `x`. Variables, parameters, string literals and assignment expressions are lvalues. Parentheses preserve the enclosed expression's value category. Assignment also requires a writable target.
 
-[Operator binding](../src/mamba/src/code_analysis/binding/operators.cpp) records operand and result types. Mamba and the language server use the [LLVM integer type range](llvm.md#integer-widths) for type checking and constant evaluation. A target may have additional restrictions on run-time values. See §§5–6 of the [working draft](draft/J0001R1.pdf) for conversions and constant evaluation. Evaluation allows 100,000 steps, a nesting depth of 256 and 4 MiB of string concatenation per request. Specialization is limited to 256 instances per function and 4,096 per compilation. Branch and loop conditions require `bool`. This stage checks the value of each `return`. Control-flow analysis determines whether all paths return.
+[Operator binding](../src/mamba/src/code_analysis/binding/operators.cpp) records operand and result types. Mamba and the language server use the [LLVM integer type range](llvm.md#integer-widths) for type checking and constant evaluation. A target may have additional restrictions on run-time values. See §§5–6 of the [working draft](draft/J0001R1.pdf) for conversions and constant evaluation. Each evaluation allows 100,000 steps, a nesting depth of 256, 4 MiB of string concatenation and 16 MiB of cumulative interpreter storage for dynamic allocation headers and slots. Specialization is limited to 256 instances per function and 4,096 per compilation. Branch and loop conditions require `bool`. This stage checks the value of each `return`. Control-flow analysis determines whether all paths return.
 
 [Constant folding](../src/mamba/src/code_analysis/binding/constant_folding.cpp) propagates known values of read-only variables. It can fold `false && f()` but must preserve the call on the left of `f() && false`. Integer overflow wraps at the result width. Division or remainder by zero and nonfinite floating-point results leave the original operation in place. String constants have storage independent of the source. Expressions referencing the same constant share its contents. Each file's size in bytes sets a cumulative budget for concatenation results. The compiler defers concatenations that exceed the remaining budget until runtime.
 
@@ -493,7 +509,7 @@ For a [suspending function](draft/chapters/profile.tex), the call still contribu
 
 ## 11.2 Function contracts and named scalars
 
-The checker follows reachable calls through unannotated helpers and recursive groups for each of `pure`, `isolated` and `noalloc`. A failure of one property does not imply a failure of the others. An isolated function can write through a `mut` borrow. Raw memory operations, synchronization and access to runtime globals prevent that guarantee. Neither `isolated` nor `noalloc` accepts unverified foreign calls or target instructions.
+The checker follows reachable calls through unannotated helpers and recursive groups for each of `pure`, `isolated` and `noalloc`. A failure of one property does not imply a failure of the others. An isolated function can write through a `mut` parameter. Raw memory operations, synchronization and access to runtime globals prevent that guarantee. Neither `isolated` nor `noalloc` accepts unverified foreign calls or target instructions.
 
 The allocation check is conservative across targets. It accounts for dynamic arrays, copying a dynamic string view to an owning string, runtime string concatenation, optional results from `try?` and calls that may require a managed exception status array. Fixed inline arrays, static string literals and string slices are allowed. The guarantee excludes work the host performs independently, such as JIT compilation.
 
@@ -561,16 +577,16 @@ The language server reads these facts from the bound function symbol. Hover and 
 
 `using octet = byte` gives `byte` another name. Values pass between `octet` and `byte` in both directions without conversion. An alias may refer to a built-in type, a named type or another alias, including a qualified name from a different namespace. Alias chains must resolve to a type without cycling. Aliasing a distinct type preserves its identity. Aliasing a range preserves its bounds.
 
-A distinct value has the size, alignment and representation of its underlying type. `channel_id(7)` constructs an ID and `id as uint64` extracts the number. Fields, arrays, optionals, borrows, pointers and function signatures retain the ID's type. In particular, `&id` points to a `channel_id` slot. Passing it to a function expecting `uint64*` would let that function bypass the explicit constructor and is rejected.
+A distinct value has the size, alignment and representation of its underlying type. `channel_id(7)` constructs an ID and `id as uint64` extracts the number. Fields, arrays, optionals, references, pointers and function signatures retain the ID's type. In particular, `&id` points to a `channel_id` slot. Passing it to a function expecting `uint64*` would let that function bypass the explicit constructor and is rejected.
 
-Range constraints still apply to by-value scalar bindings and function results. A range cannot be borrowed, addressed or used directly in a foreign declaration.
+Range constraints still apply to by-value scalar bindings and function results. A range cannot be bound to a reference, addressed or used directly in a foreign declaration.
 
 Both declarations accept template parameters. A `distinct` specialization includes the arguments in its identity even when they do not change its storage. A `using` specialization resolves to its target in the scope that declared the alias.
 
 ```jvav
 distinct port<T> = uint16
 using io_port<T> = port<T>
-using buffer<T, N: int> = T[N]
+using buffer<T, val N: int> = T[N]
 
 fun width(p: port<uint8>): int = 8
 fun width(p: port<uint32>): int = 32

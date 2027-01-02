@@ -1,4 +1,5 @@
 #include <code_analysis/binding/operators.h>
+#include <code_analysis/binding/namespaces.h>
 
 #include <cmath>
 #include <cstring>
@@ -152,6 +153,15 @@ namespace mamba::detail {
         }
     } // namespace
 
+    constant_value fold_unary(const bound_operator& op, const constant_value& operand, const declaration_index& declarations) {
+        if (op.operation != enum_member_name) return fold_unary(op, operand);
+        if (const auto* ordinal = std::get_if<std::int32_t>(&operand))
+            return std::make_shared<const std::string>(declarations.enumerator_name(op.operand_type, *ordinal));
+        if (declarations.is_variant(op.operand_type) && std::holds_alternative<constant_array>(operand))
+            return std::make_shared<const std::string>(declarations.enumerator_name(op.operand_type, 0));
+        return {};
+    }
+
     constant_value fold_unary(const bound_operator& op, const constant_value& operand) {
         const auto operation = op.operation;
         if (operation == dot) {
@@ -159,10 +169,10 @@ namespace mamba::detail {
                 if (const auto* value = std::get_if<constant_array>(&operand)) return !(*value)->elements.empty();
                 return {};
             }
-            if (is_machine_record(op.operand_type) || is_struct_type(op.operand_type)) {
+            if (is_machine_record(op.operand_type) || is_native_type(op.operand_type)) {
                 const auto* record = std::get_if<constant_array>(&operand);
-                if (!record) return {};
-                const auto* field = &(*record)->elements.at(op.field_index);
+                if (!record || op.field_index >= (*record)->elements.size()) return {};
+                const auto* field = &(*record)->elements[op.field_index];
                 if (op.storage_path) {
                     for (const auto& step : *op.storage_path) {
                         const auto* nested = std::get_if<constant_array>(field);
@@ -174,6 +184,10 @@ namespace mamba::detail {
             }
             if (const auto* reg = std::get_if<register_literal>(&operand); reg && reg->encoding) {
                 return sized_integer{ op.result_type, std::to_string(*reg->encoding) };
+            }
+            if (is_array_type(op.operand_type) && op.result_type == usize_type) {
+                if (const auto* array = std::get_if<constant_array>(&operand)) return sized_integer{usize_type, std::to_string((*array)->elements.size())};
+                return {};
             }
             return fold_length(operand);
         }
@@ -228,7 +242,29 @@ namespace mamba::detail {
             if (std::holds_alternative<std::monostate>(left) || std::holds_alternative<std::monostate>(right)) return {};
             return fold_shift(operation, left, right);
         }
+        if ((operation == double_equals || operation == bang_equals) &&
+            (std::holds_alternative<constant_pointer>(left) || std::holds_alternative<constant_pointer>(right))) {
+            auto address = [](const constant_value& value) {
+                return std::holds_alternative<constant_pointer>(value) || std::holds_alternative<static_address>(value);
+            };
+            if (!address(left) || !address(right)) return {};
+            return (left == right) == (operation == double_equals);
+        }
         if (left.index() != right.index()) return {};
+        if (operation == double_equals || operation == bang_equals) {
+            // Comparable optional constants have zero or one element per layer.
+            if (const auto* a = std::get_if<constant_array>(&left)) {
+                if ((*a)->descriptor || std::get<constant_array>(right)->descriptor) return {};
+                if (is_class_type((*a)->allocation)) return (left == right) == (operation == double_equals);
+                const auto& b = std::get<constant_array>(right)->elements;
+                const auto& items = (*a)->elements;
+                if (items.size() > 1 || b.size() > 1) return {};
+                if (items.empty() || b.empty()) return (items.empty() == b.empty()) == (operation == double_equals);
+                return fold_binary(operation, items.front(), b.front(), remaining_concat_bytes);
+            }
+            if (const auto* a = std::get_if<static_address>(&left))
+                return (*a == std::get<static_address>(right)) == (operation == double_equals);
+        }
         if (const auto* id = std::get_if<operand_reference>(&left)) return compare(operation, id->index, std::get<operand_reference>(right).index);
         if (const auto* reg = std::get_if<register_literal>(&left)) return compare(operation, reg->index, std::get<register_literal>(right).index);
         if (const auto* value = std::get_if<sized_integer>(&left)) return fold_integer(operation, *value, std::get<sized_integer>(right));

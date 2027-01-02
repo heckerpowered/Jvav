@@ -151,7 +151,7 @@ namespace mamba {
 
     inline bool native_field_type(type_symbol type) {
         type = inline_element(type);
-        return (owns_handle(type) && !contains_string_view(type)) || has_layout(type) || type == type_symbol::boolean || type == type_symbol::exception_type || is_enum_type(type) || is_struct_type(type);
+        return is_descriptor(type) || (owns_handle(type) && !contains_string_view(type)) || has_layout(type) || type == type_symbol::boolean || type == type_symbol::exception_type || is_enum_type(type) || is_struct_type(type);
     }
 
     struct enum_variant {
@@ -170,6 +170,25 @@ namespace mamba {
         unsigned bit_offset = 0;
         bool operator==(const mapped_field&) const = default;
     };
+
+    struct float_format {
+        std::int32_t width;
+        std::int32_t exponent;
+        bool operator==(const float_format&) const = default;
+
+        // Software division reserves four words for the shifted numerator.
+        bool supported() const {
+            return width >= 4 && width <= static_cast<int>(max_integer_width / 4) &&
+                   exponent >= 2 && exponent <= 60 && exponent <= width - 2;
+        }
+        type_symbol builtin() const {
+            if (width == 32 && exponent == 8) return type_symbol::single;
+            if (width == 64 && exponent == 11) return type_symbol::real;
+            return type_symbol::error;
+        }
+    };
+
+    enum class frame_kind { none, awaitable, coroutine, generator, async_generator, generator_iterator, async_generator_iterator };
 
     struct native_type {
         std::string name;
@@ -197,6 +216,8 @@ namespace mamba {
         bool object = false;
         std::vector<variance> variances{};
         std::vector<template_argument> type_arguments{};
+        frame_kind frame = frame_kind::none;
+        std::optional<float_format> binary_format{};
         bool hierarchy() const { return base != type_symbol::error || has_derived || polymorphic; }
         bool erased() const { return object || is_interface; }
         bool implicit_copy = false;
@@ -213,19 +234,18 @@ namespace mamba {
         std::vector<std::size_t> enum_parameters{};
         std::vector<member_visibility> visibility{};
         // Only the generated binding may assemble or inspect the owner/address pair.
+        bool cpp_object = false;
         bool reference(std::size_t index) const { return index < access.size() && reference_field(access[index]); }
         type_symbol storage_type(std::size_t index) const {
             return reference(index) ? pointer_to(type_symbol::void_type) : fields.at(index).second;
-        }
-        bool cpp_object() const {
-            return name.starts_with("cpp.") && fields.size() == 2 &&
-                fields[0].first == "_cpp_owner" && fields[1].first == "_cpp_address";
         }
         std::vector<mapped_field> mapped_fields{};
         std::map<std::string, std::size_t, std::less<>> properties{};
         // A concrete lambda has a unique record identity and a separately
         // interned call signature. Its declaration site identifies the body.
         type_symbol closure_signature = type_symbol::error;
+        bool deferred = false;
+        bool memoized = false;
         bool operator==(const native_type&) const = default;
     };
 
@@ -307,6 +327,7 @@ namespace mamba {
 
     struct declaration_index {
         declaration_index();
+        std::optional<float_format> floating_format(type_symbol type) const;
         std::set<token_kind> overloaded_operators;
         std::vector<named_scalar> scalars;
         const named_scalar& distinct_definition(type_symbol type) const { return scalars.at(distinct_index(type)); }
@@ -339,6 +360,10 @@ namespace mamba {
             if (is_function_pointer(type)) return type;
             return is_struct_type(type) ? native_definition(type).closure_signature : type_symbol::error;
         }
+        type_symbol deferred_result(type_symbol type) const {
+            if (!is_struct_type(type) || !native_definition(type).deferred) return type_symbol::error;
+            return signature(native_definition(type).closure_signature).result;
+        }
         bool native_callback_type(type_symbol type) const;
         type_symbol function_type(const function_signature& signature) const;
         type_symbol intern_signature(function_signature signature);
@@ -348,17 +373,17 @@ namespace mamba {
 
         bool operator==(const declaration_index&) const = default;
         void collect(std::size_t index, std::string_view source, const syntax_tree& tree, pending_types& pending);
-        void publish(file_declarations&& file, std::string_view source, const syntax_tree& tree, pending_types& pending);
+        void publish(file_declarations&& file, std::string_view source, const syntax_tree& tree, pending_types& pending, bool cpp_binding = false);
         void resolve_types(pending_types& pending);
         type_symbol resolve(const namespace_scope& scope, std::string_view name, bool& ambiguous) const;
         const enumeration& definition(type_symbol type) const;
         const native_type& native_definition(type_symbol type) const;
-        type_symbol awaited_type(type_symbol type) const { return handle_argument(type, "std.concurrency.async.awaitable<"); }
-        type_symbol coroutine_result(type_symbol type) const { return handle_argument(type, "std.concurrency.coroutine.coroutine<"); }
-        type_symbol async_generator_element(type_symbol type) const { return handle_argument(type, "std.concurrency.async.async_generator<"); }
+        type_symbol awaited_type(type_symbol type) const { return handle_argument(type, frame_kind::awaitable); }
+        type_symbol coroutine_result(type_symbol type) const { return handle_argument(type, frame_kind::coroutine); }
+        type_symbol async_generator_element(type_symbol type) const { return handle_argument(type, frame_kind::async_generator); }
         type_symbol generator_element(type_symbol type) const {
             if (auto value = async_generator_element(type); value != type_symbol::error) return value;
-            return handle_argument(type, "std.concurrency.coroutine.generator<");
+            return handle_argument(type, frame_kind::generator);
         }
 
         type_symbol body_result(type_symbol type) const {
@@ -367,10 +392,10 @@ namespace mamba {
             return coroutine_result(type);
         }
 
-        type_symbol handle_argument(type_symbol type, std::string_view prefix) const {
+        type_symbol handle_argument(type_symbol type, frame_kind kind) const {
             if (!is_class_type(type)) return type_symbol::error;
             const auto& record = native_definition(type);
-            if (!record.name.starts_with(prefix) || record.type_arguments.size() != 1)
+            if (record.frame != kind || record.type_arguments.size() != 1)
                 return type_symbol::error;
             return record.type_arguments.front().type;
         }
@@ -401,6 +426,12 @@ namespace mamba {
         bool is_variant(type_symbol type) const {
             return is_struct_type(type) && !native_definition(type).enum_owner.empty();
         }
+        bool has_enumerator_name(type_symbol type) const {
+            return is_enum_type(type) || is_data_enum(type) || is_variant(type);
+        }
+        bool has_enumerator(type_symbol type, std::string_view member) const;
+        std::size_t enumerator_count(type_symbol type) const;
+        std::string_view enumerator_name(type_symbol type, std::size_t ordinal) const;
         bool accepts_variant(type_symbol parent, type_symbol type) const {
             if (!is_data_enum(parent) || !is_variant(type)) return false;
             const auto index = native_definition(type).variant_index;
@@ -431,13 +462,6 @@ namespace mamba {
         bool incomplete(type_symbol type) const {
             type = inline_element(type);
             return is_struct_type(type) && native_definition(type).incomplete;
-        }
-        type_symbol indexed_element(type_symbol type) const {
-            auto element = type_symbol::error;
-            if (is_array_type(type)) element = element_type(type);
-            else if (is_fixed_array(type)) element = fixed_element(type);
-            else if (const auto p = span_pointer(type); p != type_symbol::error) element = pointee(p);
-            return pointer_to(element) != type_symbol::error && layout_of(element).size ? element : type_symbol::error;
         }
         bool has_mutable_fields(type_symbol type) const;
         bool contains_pointer(type_symbol type) const;

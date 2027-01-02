@@ -6,7 +6,7 @@
 #include <language_pack.h>
 
 namespace mamba {
-    enum class diagnostic_severity { error, warning };
+    enum class diagnostic_severity { error, warning, information };
 
     // Catalog offsets identify a message within this compiler build. They
     // are independent of the selected language and never sent over the wire.
@@ -19,7 +19,7 @@ namespace mamba {
 
     struct syntax_diagnostic {
         source_span span;
-        std::string_view message; // Borrows the language pack or the formatted message below.
+        std::string_view message; // Refers to the language pack or the formatted message below.
         diagnostic_severity severity = diagnostic_severity::error;
         // Recovery usually inserts before trivia preceding the underlined token.
         struct expected_token {
@@ -47,6 +47,15 @@ namespace mamba {
         // Scalar ranges and contracts store evaluated bounds instead of
         // expression nodes. Keep the source names for editor requests.
         std::vector<qualified_name_expression> integer_bound_names;
+
+        // Codes refer to the static warning catalog, never the source buffer.
+        struct warning_suppression { source_span scope; std::string_view code; };
+        std::vector<warning_suppression> suppressed_warnings;
+        bool suppresses(source_span site, std::string_view code) const {
+            return std::ranges::any_of(suppressed_warnings, [&](const auto& rule) {
+                return rule.code == code && site.offset >= rule.scope.offset && site.offset - rule.scope.offset < rule.scope.length;
+            });
+        }
 
         template<std::size_t N, class... Args>
         [[nodiscard]] syntax_diagnostic diagnostic(source_span span, message_id<N> id, const Args&... args) const {

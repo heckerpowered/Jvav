@@ -1,5 +1,8 @@
 #include <code_analysis/binding/inlining.h>
+#include <code_analysis/parser/syntax_children.h>
 #include <messages.h>
+
+#include <unordered_set>
 
 namespace mamba::detail {
     namespace {
@@ -103,16 +106,22 @@ namespace mamba::detail {
                 caller.calls.push_back({ found->second, span });
                 graph[found->second].callers.push_back(index);
             };
-            // Children precede their parent in the syntax tree.
-            for (auto i = body.index; i > 0 && tree.nodes[i - 1].span.offset >= tree[body].span.offset; --i) {
-                if (std::holds_alternative<noexcept_expression>(tree.nodes[i - 1].value) || std::holds_alternative<layout_expression>(tree.nodes[i - 1].value)) {
-                    const auto start = tree.nodes[i - 1].span.offset;
-                    while (i > 1 && tree.nodes[i - 2].span.offset >= start) --i;
-                    continue;
-                }
-                const auto& syntax = tree.nodes[i - 1].value;
+            // Template instances retain source offsets even when appended after
+            // their callers. Only nodes reachable from this body belong to it.
+            std::vector<node_id> pending{body};
+            std::unordered_set<std::size_t> visited;
+            while (!pending.empty()) {
+                const auto node = pending.back();
+                pending.pop_back();
+                if (!visited.insert(node.index).second) continue;
+                const auto& syntax = tree[node].value;
+                if (std::holds_alternative<unevaluated_expression>(syntax) || std::holds_alternative<layout_expression>(syntax) ||
+                    std::holds_alternative<lambda_expression>(syntax)) continue;
+                visit_children(syntax, [&](node_id child) { pending.push_back(child); });
                 if (const auto* expression = std::get_if<call_expression>(&syntax)) {
-                    if (const auto id = file.symbol_for({ i - 1 })) add_call(*id, expression->name);
+                    if (const auto id = file.symbol_for(node)) {
+                        add_call(*id, expression->name);
+                    }
                 } else if (const auto* code = std::get_if<assembly_expression>(&syntax)) {
                     if (code->target != instruction_set::jvm && code->target != instruction_set::msil) continue;
                     for (const auto& ins : code->instructions) {

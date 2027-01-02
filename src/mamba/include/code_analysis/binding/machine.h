@@ -71,8 +71,8 @@ namespace mamba::machine {
         bool selects_instructions = false;
     };
 
-    inline constexpr std::string_view write_mode_type = "std.intrinsic.write_mode";
-    inline constexpr std::string_view operation_type = "std.intrinsic.operation";
+    extern const std::string_view write_mode_type;
+    extern const std::string_view operation_type;
 
     struct binary_hook {
         token_kind operation;

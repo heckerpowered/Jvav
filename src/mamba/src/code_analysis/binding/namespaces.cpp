@@ -26,6 +26,7 @@ namespace mamba {
         std::size_t argument_start = 0;
         char quote = 0;
         bool raw = false;
+        unsigned float_depth = 0;
         for (std::size_t i = 0; i < spelling.size(); ++i) {
             const auto ch = spelling[i];
             if (quote) {
@@ -39,6 +40,23 @@ namespace mamba {
                 raw = ch == '"' && i && spelling[i - 1] == 'r';
             }
             if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
+                // A private template key preserves user-defined bitfloat<T>
+                // while letting the usual splitter handle nested signatures.
+                constexpr std::string_view keyword = "bitfloat";
+                if (ch == '(' && !float_depth && result.ends_with(keyword)) {
+                    const auto first = result.size() - keyword.size();
+                    if (!first || std::string_view("<, (:>").contains(result[first - 1])) {
+                        float_depth = 1;
+                        result += "$<";
+                        argument_start = result.size();
+                        continue;
+                    }
+                }
+                if (float_depth && ch == '(') ++float_depth;
+                if (float_depth && ch == ')' && --float_depth == 0) {
+                    result += '>';
+                    continue;
+                }
                 result += ch;
                 if (ch == '<' || ch == ',') argument_start = result.size();
             } else {
@@ -51,6 +69,13 @@ namespace mamba {
             }
         }
         return result;
+    }
+
+    std::optional<float_format> declaration_index::floating_format(type_symbol type) const {
+        if (type == type_symbol::single) return float_format{32, 8};
+        if (type == type_symbol::real) return float_format{64, 11};
+        if (!is_struct_type(type)) return {};
+        return native_definition(type).binary_format;
     }
 
     std::string qualify(std::string_view space, std::string_view name) {
@@ -142,7 +167,7 @@ namespace mamba {
 
     // Preserve first declarations, forward completions and exception ordinals
     // by assigning IDs only on the caller in source order.
-    void declaration_index::publish(file_declarations&& file, std::string_view source, const syntax_tree& tree, pending_types& pending) {
+    void declaration_index::publish(file_declarations&& file, std::string_view source, const syntax_tree& tree, pending_types& pending, bool cpp_binding) {
         const auto index = file.scope.file_index;
         if (pending.scopes.size() <= index) pending.scopes.resize(index + 1);
         auto& scope = pending.scopes[index];
@@ -192,6 +217,7 @@ namespace mamba {
                 auto& entry = native_types[slot];
                 entry.incomplete = record->forward_declaration();
                 entry.opaque_class = record->is_class && !record->fields;
+                entry.cpp_object = cpp_binding && record->is_class && record->fields;
                 entry.is_interface = record->is_interface;
                 entry.abstract = record->abstract;
                 entry.final_ = record->final_;
@@ -455,6 +481,23 @@ namespace mamba {
             if (base != name && scalar(scope, base)) return type_symbol::error;
             if (name.ends_with(']') && !name.contains('*') && read_only_alias(scope, base)) return type_symbol::error;
             const auto found = scope.lookup_type_path(types, base, ambiguous);
+            // Importing an enum together with a compatibility alias for
+            // that same declaration still identifies one enum. Do not merge
+            // scalar aliases, which may impose different ranges or access.
+            if (ambiguous && !base.contains('.')) {
+                auto shared = type_symbol::error;
+                for (const auto& space : scope.imports) {
+                    const auto candidate = types.find(qualify(space, base));
+                    if (candidate == types.end()) continue;
+                    if (!is_enum_type(candidate->second) || (shared != type_symbol::error && candidate->second != shared))
+                        return type_symbol::error;
+                    shared = candidate->second;
+                }
+                if (shared != type_symbol::error) {
+                    ambiguous = false;
+                    return shared;
+                }
+            }
             // The built-in object record lives in the unnamed namespace.
             // Preserve an explicit local or imported type of the same name.
             if (found == types.end() && !ambiguous && base == "object") return object_type;
@@ -464,6 +507,26 @@ namespace mamba {
 
     const enumeration& declaration_index::definition(type_symbol type) const {
         return enums.at(static_cast<std::size_t>(type) - first_enum_type);
+    }
+
+    bool declaration_index::has_enumerator(type_symbol type, std::string_view member) const {
+        if (is_enum_type(type)) return std::ranges::contains(definition(type).members, member);
+        return is_data_enum(type) && std::ranges::contains(native_definition(type).variants, member, &enum_variant::name);
+    }
+
+    std::size_t declaration_index::enumerator_count(type_symbol type) const {
+        if (is_enum_type(type)) return definition(type).members.size();
+        return is_variant(type) ? 1 : native_definition(type).variants.size();
+    }
+
+    std::string_view declaration_index::enumerator_name(type_symbol type, std::size_t ordinal) const {
+        if (is_enum_type(type)) {
+            const auto& names = definition(type).members;
+            return ordinal < names.size() ? std::string_view(names[ordinal]) : std::string_view{};
+        }
+        const auto& record = native_definition(type);
+        if (is_variant(type)) return short_name(std::string_view(record.name).substr(0, record.name.find('<')));
+        return ordinal < record.variants.size() ? std::string_view(record.variants[ordinal].name) : std::string_view{};
     }
 
     const native_type& declaration_index::native_definition(type_symbol type) const {
@@ -707,6 +770,8 @@ namespace mamba {
     }
 
     storage_layout declaration_index::layout_of(type_symbol type) const {
+        if (is_descriptor(type)) return { sizeof(void*), alignof(void*) };
+        if (type == type_symbol::exception_type) return { 2 * sizeof(void*), alignof(void*) };
         type = representation(type);
         // Keep byte offsets and the corresponding backend bit counts in range.
         constexpr auto max_size = std::numeric_limits<std::size_t>::max() / 8;
@@ -801,7 +866,15 @@ namespace mamba {
             }
             return text + ") -> " + spelling(fn.result);
         }
-        if (is_native_type(type)) return native_definition(type).name;
+        if (is_native_type(type)) {
+            if (const auto format = floating_format(type))
+                return "bitfloat(" + std::to_string(format->width) + ", " + std::to_string(format->exponent) + ")";
+            return native_definition(type).name;
+        }
+        if (is_descriptor(type)) {
+            static constexpr std::string_view names[] = { "type", "field", "method", "constructor", "parameter", "function", "lifetime" };
+            return std::string(names[static_cast<std::size_t>(type) - static_cast<std::size_t>(type_symbol::reflected_type)]) + " descriptor";
+        }
         if (type == type_symbol::reflection) return "compile-time descriptor";
         if (type == type_symbol::null_pointer) return "null";
         if (is_fixed_array(type)) return spelling(fixed_element(type)) + "[" + std::to_string(fixed_length(type)) + "]";

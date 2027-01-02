@@ -1,10 +1,28 @@
 namespace std.collections
 
+import std.detail.optimization
 import std.memory
 import std.memory.allocator
 import std.runtime
 import std.type_traits
 import std.utility
+
+// A typed slot has no numeric address during constant evaluation. Keep the
+// machine address check at the boundary that accepts an allocator's result.
+[memory_operation("aligned")]
+private unsafe inline fun aligned_slot<T>(address: T*): bool = unsafe address as uintptr % alignof(T) == 0
+
+// End the source lifetimes and start the destination lifetimes. Only the
+// part of the destination outside the source must be uninitialized.
+[memory_operation("relocate")]
+private unsafe inline fun relocate_slots<T>(dst: T*, src: T*, count: usize, disjoint: bool) {
+    unsafe {
+        val target = dst as void* as byte*
+        val source = src as void* as byte*
+        if (disjoint) copy_bytes(target, source, count * sizeof(T))
+        else move_bytes(target, source, count * sizeof(T))
+    }
+}
 
 // Called only with the uninitialized slots of a fresh default vector.
 // A callback can reserve new storage or change upcoming elements. Read
@@ -23,7 +41,7 @@ private unsafe fun transform_slots<U, T, A, F: (T) -> U>(data: U*, count: usize,
 
 /**
  * Stores elements contiguously and grows as values are appended. Copies of a vector reference
- * share the same collection. Inserting an element copies its value. For a class, that value
+ * share the same collection. Each element has its own storage. For a class, the stored value
  * is a reference to the same object.
  *
  * **Example** Create an empty collection with `vector<int>()` and append a value with
@@ -32,14 +50,17 @@ private unsafe fun transform_slots<U, T, A, F: (T) -> U>(data: U*, count: usize,
  * The last reference destroys the elements, releases the buffer through the stored allocator
  * and then destroys that allocator. Adding or removing elements invalidates outstanding iterators.
  */
+[storage_model("contiguous")]
+[bootstrap_operation("allocate 24")]
 class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, sized {
     vector() : this(A())
 
     // Only [0, length) contains live elements. For a class, T is a handle.
     private var data: T* = null
+    // Keep the two counters committed by push_back adjacent for paired stores.
     private var length: usize = 0
-    private var reserved: usize = 0
     private var revision: usize = 0
+    private var reserved: usize = 0
     private var resizing: bool = false
 
     private fun check_access() {
@@ -47,24 +68,28 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
     }
 
     /** Returns the live element count. */
+    [storage_operation("size")]
+    [bootstrap_operation("load 0")]
     fun size(): usize {
         this.check_access()
         return this.length
     }
 
     /** Returns the number of elements that fit before the next allocation. */
+    [storage_operation("capacity")]
     fun capacity(): usize {
         this.check_access()
         return this.reserved
     }
 
     /** Changes on insertion and removal, including a nonempty clear. */
+    [storage_operation("version")]
     fun version(): usize {
         this.check_access()
         return this.revision
     }
 
-    // A map may borrow its storage between structural changes.
+    // A map may expose references to its storage between structural changes.
     // Never keep the span across a resize, erase or user callback.
     friend(map, hash_map) private inline fun map_storage(): span<T> {
         this.check_access()
@@ -108,27 +133,32 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
     }
 
     /** Reserves at least count slots without changing the size or iterator positions. */
+    [storage_operation("reserve")]
     inline fun reserve(count: usize) {
         this.check_access()
         if (count <= this.reserved) return
         if (count > usize.max_value / sizeof(T)) this.capacity_overflow()
+        // The edit guard keeps the old allocation stable across allocator callbacks.
+        val old_data = this.data
+        val old_capacity = this.reserved
+        val live = this.length
         val edit = collection_edit(ref this.resizing)
         val next = this.allocate_slots(count)
         unsafe {
-            if (next == null || next as uintptr % alignof(T) != 0) fastfail()
+            if (next == null || !aligned_slot(next)) fastfail()
             if constexpr (is_trivially_relocatable<T>()) {
-                if (this.length != 0) copy_bytes(next as void* as byte*, this.data as void* as byte*, this.length * sizeof(T))
+                if (live != 0) relocate_slots(next, old_data, live, true)
             } else {
                 val slots = allocator<T>()
-                val source = span<T>(this.data, this.length)
+                val source = span<T>(old_data, live)
                 val destination = span<T>(next, count)
-                for (var i: usize = 0; i < this.length; i += 1) {
+                for (var i: usize = 0; i < live; i += 1) {
                     val old = &source[i]
                     slots.construct_at(&destination[i], move old[0])
                 }
             }
         }
-        unsafe { this.release_slots(this.data, this.reserved) }
+        unsafe { this.release_slots(old_data, old_capacity) }
         this.data = next
         this.reserved = count
     }
@@ -209,9 +239,26 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
         this.revision = count
     }
 
+    // Fill only the reserved prefix. Keep the ordinary probes even if a
+    // custom cursor overestimates its length. An exception can abandon
+    // initialized slots here because they require no destruction.
+    friend(std.collections.sequence.sequence) private inline fun collect_prefix<I>(source: mut I, count: usize) where is_trivially_copyable<T>() {
+        if (this.length != 0 || count > this.reserved) fastfail()
+        var written: usize = 0
+        unsafe {
+            val output = span<T>(this.data, count)
+            while (written < count && source.has_next()) {
+                allocator<T>().construct_at(&output[written], source.next())
+                written += 1
+            }
+        }
+        this.length = written
+        this.revision = written
+    }
+
     // Used only on a fresh, private result with a known element count.
     // A partial write needs no cleanup for integers if next throws.
-    friend(std.collections.sequence.sequence, std.collections.sequence.window_cursor, std.concurrency.thread.map_blocks) private inline fun collect_integers<I>(source: mut I, count: usize) where is_integer<T>() {
+    friend(std.collections.sequence.window_cursor, std.concurrency.thread.map_blocks) private inline fun collect_integers<I>(source: mut I, count: usize) where is_integer<T>() {
         if (this.length != 0 || count > this.reserved) fastfail()
         unsafe {
             val output = span<T>(this.data, count)
@@ -247,23 +294,35 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
         else this.reserve(this.reserved * 2)
     }
 
-    /** Appends a value. Growth doubles capacity until the maximum representable size. */
-    fun push_back(move value: T) {
-        // reserve preserves the live range, including across reallocation.
+    /**
+     * Appends one value. Growth doubles capacity until the maximum representable size.
+     * With `items.push_back(defer make_item(x()))`, x() runs before growth and make_item
+     * constructs into the reserved slot. A reused deferred argument shares its
+     * cached result. Failure leaves the size unchanged.
+     */
+    [storage_operation("append")]
+    [bootstrap_operation("forward push_back")]
+    fun push_back(move defer value: T) {
+        // Growth preserves both counters. Commit them only after construction succeeds.
         val start = this.size()
-        if (start == this.reserved) this.grow()
-        // Only a nontrivial move can reenter the vector during construction.
-        if constexpr (!is_trivially_relocatable<T>()) this.resizing = true
+        val version = this.revision
+        if (start >= this.reserved) {
+            this.grow()
+            // Establish the same slot bound on both paths before constructing the value.
+            if (start >= this.reserved) fastfail()
+        }
+        // A deferred producer can reenter or throw even for a scalar element.
+        val edit = collection_edit(ref this.resizing)
         unsafe {
             val slots = span<T>(this.data, this.reserved)
             allocator<T>().construct_at(&slots[start], move value)
         }
         this.length = start + 1
-        this.revision += 1
-        if constexpr (!is_trivially_relocatable<T>()) this.resizing = false
+        this.revision = version + 1
     }
 
     /** Inserts before index, including size() for append. Invalidates iterators. */
+    [storage_operation("insert")]
     fun insert(index: usize, move value: T) {
         if (index > this.size()) fastfail()
         this.push_back(move value)
@@ -277,8 +336,7 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
                 val appended = &slots[last]
                 val inserted = move appended[0]
                 val first = &slots[index]
-                val bytes = first as void* as byte*
-                move_bytes(bytes + sizeof(T), bytes, (last - index) * sizeof(T))
+                relocate_slots(first + 1, first, last - index, false)
                 allocator<T>().construct_at(first, move inserted)
             }
             this.resizing = false
@@ -288,6 +346,7 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
     }
 
     /** Transfers element index to the caller and preserves the order of the remaining elements. */
+    [storage_operation("remove_at")]
     fun remove_at(index: usize): T {
         if (index >= this.size()) fastfail()
         if constexpr (is_trivially_relocatable<T>()) {
@@ -298,8 +357,7 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
                 // The old last slot ceases to be live; never drop it a second time.
                 this.length -= 1
                 if (index < this.length) {
-                    val bytes = first as void* as byte*
-                    move_bytes(bytes, bytes + sizeof(T), (this.length - index) * sizeof(T))
+                    relocate_slots(first, first + 1, this.length - index, false)
                 }
                 this.revision += 1
                 this.resizing = false
@@ -312,6 +370,7 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
     }
 
     /** Removes an element in constant time by moving the last element into its place. */
+    [storage_operation("swap_remove")]
     fun swap_remove(index: usize): T {
         val count = this.size()
         if (index >= count || count > this.reserved) fastfail()
@@ -322,6 +381,7 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
                 val last = count - 1
                 val removed = data[index]
                 data[index] = data[last]
+                allocator<T>().destroy_at(&data[last])
                 this.length = last
                 this.revision += 1
                 __assume(last < this.reserved)
@@ -347,6 +407,8 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
     }
 
     /** Transfers the last element to the caller. An empty vector stops execution. */
+    [storage_operation("pop_back")]
+    [bootstrap_operation("forward pop_back")]
     fun pop_back(): T {
         this.check_access()
         if (this.length == 0) fastfail()
@@ -359,7 +421,8 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
         return result
     }
 
-    /** Borrows a live element. Growth and structural changes invalidate the loan. */
+    /** Returns a reference to a live element. Growth and structural changes invalidate the reference. */
+    [bootstrap_operation("indexed_get")]
     operator [](index: usize): mut ref T {
         this.check_access()
         if (index >= this.length) fastfail()
@@ -367,6 +430,7 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
     }
 
     /** Replaces a live element without invalidating iterators. */
+    [bootstrap_operation("indexed_set")]
     operator []=(index: usize, move value: T) {
         this.check_access()
         if (index >= this.length) fastfail()
@@ -401,6 +465,7 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
     }
 
     /** Destroys elements in reverse order and keeps the reserved storage. */
+    [storage_operation("clear")]
     fun clear() {
         this.check_access()
         if (this.length == 0) return
@@ -424,6 +489,7 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
      * Returns a fresh iterator positioned before the first element. Calling this method again
      * starts an independent traversal.
      */
+    [bootstrap_operation("forward iterator")]
     fun iterator(): vector_iterator<T, A> = vector_iterator<T, A>(this, 0, this.version())
 
     /** Hold the storage stable until the last reference to the cursor is released. */
@@ -450,8 +516,7 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
                 if constexpr (is_trivially_relocatable<T>()) {
                     // The two ranges overlap when a short prefix is consumed.
                     if (this.length != 0) {
-                        val bytes = this.data as void* as byte*
-                        move_bytes(bytes, bytes + consumed * sizeof(T), this.length * sizeof(T))
+                        relocate_slots(this.data, this.data + consumed, this.length, false)
                     }
                 } else {
                     val slots = allocator<T>()
@@ -477,6 +542,7 @@ class vector_ref_cursor<T, A> {
         this.data = data
         this.length = length
     }
+    [bootstrap_operation("forward has_next")]
     fun has_next(): bool = this.index < this.length
     fun next_ref(): ref T {
         if (!this.has_next()) fastfail()
@@ -504,7 +570,9 @@ class vector_move_cursor<T, A> {
         this.data = data
         this.length = length
     }
+    [bootstrap_operation("forward has_next")]
     fun has_next(): bool = this.index < this.length
+    [bootstrap_operation("forward next")]
     fun next(): T {
         if (!this.has_next()) fastfail()
         val i = this.index

@@ -123,6 +123,9 @@ namespace mamba {
         namespace_keyword,
         import_keyword,
 
+        // Bound value projection. The source syntax is still a member access.
+        enum_member_name,
+
         // Storage tag. The parser sees string_literal and the has_escapes flag.
         escaped_string
     };
@@ -197,7 +200,7 @@ namespace mamba {
             return file.substr(offset, length);
         }
 
-        // For a valid string_literal. The result borrows file or, for escaped
+        // For a valid string_literal. The result refers to file or, for escaped
         // strings, scratch until its next modification. Keep the two disjoint.
         // Invalid escapes yield nullopt. string_value throws invalid_argument instead.
         [[nodiscard]] std::optional<std::string_view> try_string_value(std::string_view file, std::string& scratch) const;

@@ -52,10 +52,10 @@ namespace mamba::detail {
         };
 
         // Evaluate an expression in its consumer's context. Projections and
-        // borrowed arguments read the original location. A value destination
+        // arguments passed by reference read the original location. A value destination
         // takes ownership and may need a user-defined constructor.
-        enum class use { read, value, explicit_copy, result, initialize, reference, replace, begin_binding, bind_handle, invalidate, bind_argument, check_argument, finish, branch, merge, loop_exit };
-        using handler = std::function<void(exception_value, const lifetime_state&)>;
+        enum class use { read, value, demand, explicit_copy, result, initialize, reference, replace, begin_binding, bind_handle, invalidate, bind_argument, check_argument, finish, branch, merge, loop_exit };
+        using handler = std::function<void(exception_domain, const lifetime_state&)>;
 
         class lifetime_analysis {
             compilation_context& context;
@@ -188,7 +188,7 @@ namespace mamba::detail {
                 }
             }
 
-            // Resolve the actual sources of a returned borrow at this call.
+            // Resolve the actual sources of a returned reference or view at this call.
             // A statically known selector can eliminate one lifetime.
             void record_loan(std::size_t dependent, node_id root, bool slot) {
                 std::set<std::pair<std::size_t, bool>> seen;
@@ -220,6 +220,12 @@ namespace mamba::detail {
                                 if (owns_indirect_storage(param.type))
                                     if (auto owner = handle(arg)) indirect_loans[*owner].insert(dependent);
                             }
+                        } else if (const auto it = file.indirect_calls.find(node.index); it != file.indirect_calls.end()) {
+                            visit_indirect_sources(context.declarations, it->second, *call, [&](node_id arg, type_symbol type) {
+                                pending.emplace_back(arg, is_class_type(type));
+                                if (owns_indirect_storage(type))
+                                    if (auto owner = handle(arg)) indirect_loans[*owner].insert(dependent);
+                            });
                         } else if (is_struct_type(value->type)) {
                             const auto& record = context.declarations.native_definition(value->type);
                             for (std::size_t i = 0; i < call->arguments.size(); ++i) {
@@ -259,6 +265,24 @@ namespace mamba::detail {
                 return false;
             }
 
+            std::optional<symbol_id> returned_owner(node_id input, type_symbol result) const {
+                for (;;) {
+                    const auto& syntax = tree[input];
+                    const auto* value = file.expression_for(input);
+                    if (!value || value->type != result || value->conversion != implicit_conversion::identity ||
+                        value->operation || value->narrowed_from != type_symbol::error || syntax.move_prefix) return {};
+                    if (const auto* group = std::get_if<parenthesized_expression>(&syntax.value)) {
+                        input = group->expression;
+                        continue;
+                    }
+                    if (!std::holds_alternative<name_expression>(syntax.value)) return {};
+                    const auto id = file.binding_for(input);
+                    if (!id || !owner(*id)) return {};
+                    const auto* var = std::get_if<variable_symbol>(&context[*id].value);
+                    return var && var->type == result ? id : std::nullopt;
+                }
+            }
+
             // Every normal return must designate the same local. Different
             // expressions could overwrite it while it is still observable,
             // e.g. while unwinding a failed return into a local catch.
@@ -276,14 +300,8 @@ namespace mamba::detail {
                     if (!exit) continue;
                     const auto input = std::get<return_statement>(tree[exit->statement].value).expression;
                     if (!input) return;
-                    const auto& syntax = tree[*input];
-                    const auto* value = file.expression_for(*input);
-                    if (!value || value->type != result || value->operation || value->narrowed_from != type_symbol::error ||
-                        syntax.move_prefix || !std::holds_alternative<name_expression>(syntax.value)) return;
-                    const auto id = file.binding_for(*input);
-                    if (!id || !owner(*id) || (selected && selected != id)) return;
-                    const auto* var = std::get_if<variable_symbol>(&context[*id].value);
-                    if (!var || var->type != result) return;
+                    const auto id = returned_owner(*input, result);
+                    if (!id || (selected && selected != id)) return;
                     selected = id;
                 }
                 if (!selected) return;
@@ -292,7 +310,7 @@ namespace mamba::detail {
                 // from the enclosing function.
                 for (auto i = variable.declaration.index; i < declaration.index; ++i) {
                     if (const auto* jump = std::get_if<return_statement>(&tree[node_id{ i }].value);
-                        jump && (!jump->expression || file.binding_for(*jump->expression) != selected)) return;
+                        jump && (!jump->expression || returned_owner(*jump->expression, result) != selected)) return;
                 }
                 variable.return_slot = true;
             }
@@ -310,13 +328,13 @@ namespace mamba::detail {
                 const bool erase = value.conversion == implicit_conversion::interface_wrap;
                 const auto* op = std::get_if<unary_expression>(&syntax);
                 const bool awaited = op && op->operation == token_kind::await_expression && is_struct_type(value.type);
-                std::string_view method;
+                frame_contract frame;
                 if (call && is_struct_type(value.type)) {
                     if (const auto id = file.symbol_for(node))
-                        if (const auto* fn = std::get_if<function_symbol>(&context[*id].value)) method = fn->coroutine_method;
+                        if (const auto* fn = std::get_if<function_symbol>(&context[*id].value)) frame = fn->frame;
                 }
-                const bool copy = base_copy || value.transfer == value_transfer::copy || awaited || method == "result";
-                const bool move = value.transfer == value_transfer::move || method == "next";
+                const bool copy = base_copy || value.transfer == value_transfer::copy || awaited || frame.copies_value();
+                const bool move = value.transfer == value_transfer::move || frame.moves_value();
                 if (value.transfer == value_transfer::copy_payload) check_access(node, element_type(value.type), lifetime_operation::copy);
                 else if (copy || erase) check_access(node, value.type, lifetime_operation::copy);
                 else if (is_struct_type(value.type) && (value.conversion == implicit_conversion::borrow_erased ||
@@ -335,6 +353,15 @@ namespace mamba::detail {
                 const auto payload = types.erased(to) || types.accepts_variant(to, from) ? from : to;
                 check_access(node, payload, lifetime_operation::copy);
                 check_access(node, payload, lifetime_operation::destroy);
+            }
+
+            bool deferred(node_id node) const {
+                const auto* value = file.expression_for(node);
+                return value && context.declarations.deferred_result(value->type) != type_symbol::error;
+            }
+
+            static bool takes_ownership(use mode) {
+                return mode == use::value || mode == use::initialize || mode == use::result;
             }
 
             void check_live(node_id node, lifetime_state& moved) {
@@ -379,7 +406,25 @@ namespace mamba::detail {
 
                 const auto type = value.type;
                 if (type == type_symbol::error || value.noreturn) return;
-                if (syntax.move_prefix) {
+                const bool pending = deferred(node);
+                if (pending && (kind == use::demand || takes_ownership(kind))) {
+                    const bool global = binding && binding->file_index == file.scope.file_index && globals.contains(file, binding->index);
+                    if ((name || value.designates_storage()) && (!name || !binding || (!global && !owner(*binding)) || value.operation || value.narrowed_from != type_symbol::error)) {
+                        report(node, language(msg::defer_owner));
+                        return;
+                    }
+                    if (kind == use::demand) {
+                        const auto result = declarations.deferred_result(type);
+                        if (declarations.native_definition(type).memoized && result != type_symbol::void_type) {
+                            if (optional_of(result) == type_symbol::error) report(node, language(msg::lambda_result, declarations.spelling(result)));
+                            else if (!declarations.can_copy(result)) report(node, language(msg::defer_copy, declarations.spelling(result)));
+                            else if (copies) copies->insert(result);
+                            else check_access(node, result, lifetime_operation::copy);
+                        }
+                        return;
+                    }
+                }
+                if (syntax.move_prefix || (pending && name && kind == use::value && !declarations.native_definition(type).memoized)) {
                     // The unsafe caller must own the live slot and prevent
                     // further reads or destruction until it is reinitialized.
                     if (kind != use::reference && kind != use::read && value.narrowed_from == type_symbol::error &&
@@ -394,7 +439,7 @@ namespace mamba::detail {
                     }
                     if (!declarations.can_move(type)) report(node, language(msg::move_unavailable, declarations.spelling(type)), transfer::cannot_move);
                     // Class parameters receive a reference by value. When the ABI
-                    // borrows its handle, the caller still owns the original count.
+                    // uses its handle without retaining it, the caller still owns the original count.
                     const auto* parameter = std::get_if<parameter_symbol>(&context[*binding].value);
                     if (!copies && (!parameter || !parameter->borrowed_handle())) value.transfer = value_transfer::move;
                     return;
@@ -412,13 +457,12 @@ namespace mamba::detail {
                 const bool unwrap = unary && (unary->operation == token_kind::unwrap || unary->operation == token_kind::safe_unwrap);
                 if (fallback || (unwrap && kind != use::read && kind != use::reference)) {
                     // Taking a payload by value transfers its resources just
-                    // as a direct binding would. A checked borrow merely
+                    // as a direct binding would. A checked reference merely
                     // projects a location and never disarms its owner.
                     auto origin = fallback ? binary->left : unary->operand;
                     while (const auto* group = std::get_if<parenthesized_expression>(&tree[origin].value)) origin = group->expression;
                     const auto* source = file.expression_for(origin);
-                    const bool temporary = source && source->category != value_category::lvalue &&
-                        (!source->operation || source->operation->operation != token_kind::dot) &&
+                    const bool temporary = source && !source->designates_storage() &&
                         !std::holds_alternative<name_expression>(tree[origin].value);
                     if ((temporary || tree[origin].move_prefix) && declarations.can_move(type)) {
                         if (!copies) value.transfer = value_transfer::move;
@@ -429,9 +473,7 @@ namespace mamba::detail {
                     return;
                 }
                 if (kind == use::read || kind == use::reference) return;
-                const bool is_location = name || value.category == value_category::lvalue ||
-                    (value.operation && value.operation->operation == token_kind::dot);
-                if (!is_location) return;
+                if (!name && !value.designates_storage()) return;
                 if (name && binding && owner(*binding) && !value.operation && value.narrowed_from == type_symbol::error) {
                     if (kind == use::result) {
                         const auto* var = std::get_if<variable_symbol>(&context[*binding].value);
@@ -488,7 +530,7 @@ namespace mamba::detail {
                 const auto initial = checking_paths() ? lifetime_state::unreachable() : moved;
                 std::vector<lifetime_state> caught(attempt.handlers.size(), initial);
                 auto failed = initial;
-                visit(attempt.body, use::value, moved, [&](exception_value e, const lifetime_state& path) {
+                visit(attempt.body, use::value, moved, [&](exception_domain e, const lifetime_state& path) {
                     if (attempt.kind == try_kind::forced) return;
                     if (attempt.kind == try_kind::optional) {
                         failed.merge(path);
@@ -496,11 +538,12 @@ namespace mamba::detail {
                     }
                     for (std::size_t i = 0; i < caught.size(); ++i) {
                         const auto& arm = attempt.handlers[i];
-                        bool hit = false;
-                        arm.for_each_pattern([&](auto pattern) { hit |= exception_pattern(context, file, pattern).contains(exception_code(context, e)); });
-                        if (!hit) continue;
+                        exception_domain filter;
+                        arm.for_each_pattern([&](auto pattern) { filter.unite(exception_filter(context, file, pattern)); });
+                        if (e.intersect(filter).empty()) continue;
                         caught[i].merge(path);
-                        if (!arm.guard) return;
+                        if (!arm.guard) e = e.without(filter);
+                        if (e.empty()) return;
                     }
                     if (unwind) unwind(e, path);
                 }, absent);
@@ -560,9 +603,9 @@ namespace mamba::detail {
                     }
                     if (mode == use::finish) {
                         if (unwind) {
-                            for (auto e : operation_exceptions(context, file, node, false)) unwind(e, moved);
+                            if (auto raised_set = operation_exceptions(context, file, node, false); !raised_set.empty()) unwind(std::move(raised_set), moved);
                             if (const auto* raised = std::get_if<throw_statement>(&tree[node].value))
-                                for (auto e : operation_exceptions(context, file, raised->expression, true)) unwind(e, moved);
+                                if (auto raised_set = operation_exceptions(context, file, raised->expression, true); !raised_set.empty()) unwind(std::move(raised_set), moved);
                         }
                         const auto* op = std::get_if<unary_expression>(&tree[node].value);
                         if (absent && op && op->operation == token_kind::safe_unwrap) {
@@ -604,8 +647,8 @@ namespace mamba::detail {
                     const auto& syntax = tree[node].value;
                     if (const auto* decl = std::get_if<variable_declaration>(&syntax)) {
                         if (decl->ignored_binding) continue;
-                        // A mutating initializer can invalidate earlier loans, including
-                        // the previous iteration's binding. Its result is a fresh loan.
+                        // A mutating initializer can invalidate earlier references, including
+                        // the previous iteration's binding. Its result is a new reference.
                         pending.emplace_back(node, use::begin_binding);
                         if (!indirect_loans.empty() && !decl->explicit_alias) pending.emplace_back(node, use::bind_handle);
                         pending.emplace_back(decl->initializer, decl->explicit_alias ? use::reference : use::value);
@@ -667,9 +710,10 @@ namespace mamba::detail {
                         for (std::size_t step = call->arguments.size(); step; --step) {
                             const auto i = call->parameter_at(step - 1);
                             auto arg = use::value;
-                            if (call->base_copy) arg = use::read;
+                            if (i == 0 && call->invoke_value && deferred(call->arguments[i])) arg = use::demand;
+                            else if (call->base_copy) arg = use::read;
                             else if (call->copy_construction) arg = use::explicit_copy;
-                            else if (!fn && is_struct_type(file.expression_for(node)->type) &&
+                            else if (!fn && !file.indirect_calls.contains(node.index) && is_struct_type(file.expression_for(node)->type) &&
                                      context.declarations.native_definition(file.expression_for(node)->type).reference(i)) arg = use::reference;
                             else if (fn && i < fn->parameters.size()) {
                                 const auto& param = std::get<parameter_symbol>(context[fn->parameters[i]].value);
@@ -683,12 +727,10 @@ namespace mamba::detail {
                             pending.emplace_back(call->arguments[i], arg);
                         }
                     } else if (const auto* assignment = std::get_if<assignment_expression>(&syntax)) {
-                        const bool primary = function && (function->constructor == constructor_kind::primary || function->constructor == constructor_kind::inherited_fields) &&
-                            file.expression_for(assignment->target) && file.expression_for(assignment->target)->initializes_field();
                         const auto* target = file.expression_for(assignment->target);
-                        const bool reference = target && target->initializes_field() && target->operation &&
-                            is_struct_type(target->operation->operand_type) &&
-                            context.declarations.native_definition(target->operation->operand_type).reference(target->operation->field_index);
+                        const bool primary = function && (function->constructor == constructor_kind::primary || function->constructor == constructor_kind::inherited_fields) &&
+                            target && target->initializes_field();
+                        const bool reference = initializes_reference_field(context, target);
                         if (restrictions && target && target->write != field_write::initialization && is_struct_type(optional_base(target->type)) &&
                             !context.declarations.can_move(target->type) && !context.declarations.can_copy(target->type))
                             report(node, file.syntax.language(msg::move_unavailable, context.declarations.spelling(target->type)));
@@ -727,7 +769,7 @@ namespace mamba::detail {
                         else pending.emplace_back(control->statement, use::read);
                     } else if (const auto* items = std::get_if<array_expression>(&syntax)) {
                         for (auto it = items->elements.rbegin(); it != items->elements.rend(); ++it) pending.emplace_back(*it, use::value);
-                    } else if (!std::holds_alternative<lambda_expression>(syntax) && !std::holds_alternative<noexcept_expression>(syntax) &&
+                    } else if (!std::holds_alternative<lambda_expression>(syntax) && !std::holds_alternative<unevaluated_expression>(syntax) &&
                                !std::holds_alternative<layout_expression>(syntax)) {
                         const auto previous = pending.size();
                         visit_children(syntax, [&](node_id child) { pending.emplace_back(child, use::read); });
@@ -756,11 +798,13 @@ namespace mamba::detail {
                     handler unwind = outer;
                     if (!block.handlers.empty()) {
                         if (!checking_paths()) for (const auto& arm : block.handlers) merge(arm.target, state);
-                        else unwind = [&](exception_value e, const lifetime_state& path) {
+                        else unwind = [&](exception_domain e, const lifetime_state& path) {
                             for (const auto& arm : block.handlers) {
-                                if (exception_pattern(context, file, arm.pattern).contains(exception_code(context, e))) {
+                                const auto filter = exception_filter(context, file, arm.pattern);
+                                if (!e.intersect(filter).empty()) {
                                     merge(arm.target, path);
-                                    return;
+                                    e = e.without(filter);
+                                    if (e.empty()) return;
                                 }
                             }
                             if (outer) outer(e, path);
@@ -783,7 +827,7 @@ namespace mamba::detail {
                     else if (const auto* raised = std::get_if<throw_terminator>(&term)) {
                         visit(raised->expression, use::read, state, unwind);
                         if (unwind && state.reachable)
-                            for (auto e : operation_exceptions(context, file, raised->expression, true)) unwind(e, state);
+                            if (auto raised_set = operation_exceptions(context, file, raised->expression, true); !raised_set.empty()) unwind(std::move(raised_set), state);
                     }
                 }
                 frame = current.outer;
@@ -835,7 +879,7 @@ namespace mamba::detail {
     }
 
     // Dynamic conversions materialize a value only on a successful match.
-    // Tests and borrowed projections leave the source in its original slot.
+    // Tests and projections by reference leave the source in its original slot.
     static type_symbol copied_payload(const declaration_index& types, const bound_expression& value, const syntax_value& syntax) {
         const auto* cast = std::get_if<unary_expression>(&syntax);
         if (!cast || !value.operation || value.operation->dynamic_target == type_symbol::error ||
@@ -845,7 +889,7 @@ namespace mamba::detail {
         return types.erased(to) || types.accepts_variant(to, from) ? from : to;
     }
 
-    // Include unchanged files when rebinding. A borrow through a polymorphic
+    // Include unchanged files when rebinding. A reference through a polymorphic
     // base needs the descriptor of whichever concrete record supplies the slot.
     static void collect_erased_types(compilation_context& context, incremental_analysis* cache = nullptr, lifetime_scope scope = {}) {
         const auto& types = context.declarations;
@@ -974,15 +1018,65 @@ namespace mamba::detail {
         return result;
     }
 
+    // A concrete producer type follows a deferred expression through generic
+    // parameters and returns. A second read anywhere along this chain needs
+    // shared storage. A single syntactic read in a loop may also be repeated.
+    static bool plan_deferred_results(compilation_context& context) {
+        auto& types = context.declarations;
+        if (std::ranges::none_of(types.native_types, &native_type::deferred)) return false;
+        std::set<type_symbol> shared;
+        for (const auto& file : context.files) {
+            const auto& tree = file.syntax.tree;
+            global_variables globals;
+            std::set<std::size_t> seen;
+            for (std::size_t i = 0; i < file.expressions.size(); ++i) {
+                const node_id node{ i };
+                const auto* value = file.expression_for(node);
+                if (!value || types.deferred_result(value->type) == type_symbol::error ||
+                    !std::holds_alternative<name_expression>(tree[node].value)) continue;
+                const auto id = file.symbol_for(node);
+                if (!id || id->file_index != file.scope.file_index || globals.contains(file, id->index) || !seen.insert(id->index).second)
+                    shared.insert(value->type);
+            }
+            if (seen.empty()) continue;
+            std::vector<node_id> repeated;
+            for (const auto& [index, graph] : file.control_flow)
+                for (const auto& loop : graph.loops) repeated.push_back(loop.owner);
+            std::set<std::size_t> in_loop;
+            while (!repeated.empty()) {
+                const auto node = repeated.back();
+                repeated.pop_back();
+                if (!in_loop.insert(node.index).second) continue;
+                const auto& syntax = tree[node].value;
+                if (std::holds_alternative<lambda_expression>(syntax)) continue;
+                if (std::holds_alternative<name_expression>(syntax)) {
+                    const auto* value = file.expression_for(node);
+                    if (value && types.deferred_result(value->type) != type_symbol::error) shared.insert(value->type);
+                }
+                visit_children(syntax, [&](node_id child) { repeated.push_back(child); });
+            }
+        }
+        bool changed = false;
+        for (std::size_t i = 0; i < types.native_types.size(); ++i) {
+            auto& record = types.native_types[i];
+            if (!record.deferred) continue;
+            const bool cache = shared.contains(static_cast<type_symbol>(first_struct_type + i));
+            changed |= record.memoized != cache;
+            record.memoized = cache;
+        }
+        return changed;
+    }
+
     std::set<type_symbol> required_copies(compilation_context& context) {
         // Reuse the destination rules before instantiating copy bodies.
         // A move-only specialization can be stored and moved without ever
         // requiring its generic copy operation to be well formed.
+        plan_deferred_results(context);
         collect_erased_types(context);
         auto types = context.erased_types;
         for (const auto& [name, id] : context.functions) {
             const auto& fn = std::get<function_symbol>(context[id].value);
-            if (fn.coroutine_method == "result" && is_struct_type(fn.return_type)) types.insert(fn.return_type);
+            if (fn.frame.copies_value() && is_struct_type(fn.return_type)) types.insert(fn.return_type);
         }
         for (auto& file : context.files) {
             lifetime_analysis(context, file).collect_copies(types);
@@ -1029,7 +1123,7 @@ namespace mamba::detail {
             return;
         }
         // Transfer flags and return slots belong to the defining file. Merge
-        // deferred access checks before connecting loans across files.
+        // deferred access checks before tracking references across files.
         std::vector<restricted_copies> deferred(context.files.size());
         for_each_file(context, worker_count, [&](std::size_t i) {
             lifetime_analysis(context, context.files[i], source(i)).bind_transfers(deferred[i]);
@@ -1038,6 +1132,7 @@ namespace mamba::detail {
     }
 
     void bind_lifetimes(compilation_context& context, const source_lookup& source, std::size_t worker_count) {
+        plan_deferred_results(context);
         check_references(context);
         restricted_copies restrictions;
         bind_transfers(context, source, restrictions, {}, worker_count);
@@ -1046,6 +1141,11 @@ namespace mamba::detail {
     }
 
     void bind_lifetimes(compilation_context& context, const source_lookup& source, incremental_analysis& cache, std::optional<std::size_t>& changed) {
+        // Reuse in a consumer can change transfers in the producer's file.
+        if (plan_deferred_results(context)) {
+            changed.reset();
+            cache.extension.reset();
+        }
         cache.update_lifetimes(cache.references, context, changed, [&](auto local) { check_references(context, local); });
         restricted_copies restrictions;
         // Access restrictions use expression addresses. Reconstruct them

@@ -1,5 +1,6 @@
 #include <code_analysis/binding/operators.h>
 #include <code_analysis/binding/purity.h>
+#include <code_analysis/binding/operations.h>
 #include <messages.h>
 
 #include <algorithm>
@@ -406,7 +407,7 @@ namespace mamba::detail {
                             const auto& target = context.function_syntax(*callee);
                             if (target.contracts.constant_time) {
                                 calls.push_back({ { callee->file_index, callee->index }, call->name });
-                            } else if (!context.files[callee->file_index].crypto_primitives) {
+                            } else if (!public_length_primitive(context, *callee)) {
                                 return reject(call->name, msg::constant_time_call);
                             }
                             if (target.parameters.size() != call->arguments.size()) return reject(call->name, msg::constant_time_call);

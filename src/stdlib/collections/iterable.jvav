@@ -1,5 +1,7 @@
 namespace std.collections
 
+import std.detail.optimization
+import std.collections.sequence
 import std.memory
 import std.memory.allocator
 import std.runtime
@@ -12,8 +14,10 @@ import std.utility
  */
 concept interface sized {
     /** Returns the number of elements in the collection. */
+    [bootstrap_operation("load 0")]
     fun size(): usize
     /** Returns `true` when the collection has no elements. */
+    [bootstrap_operation("empty")]
     fun empty(): bool = this.size() == 0
 }
 
@@ -28,7 +32,7 @@ concept interface iterator<T> {
     fun next(): T
 }
 
-// A short-circuit search already borrows the vector. Check the revision
+// A short-circuit search already has direct access to the vector. Check the revision
 // before each read, just like vector_iterator. A predicate may reserve more
 // storage or change an upcoming element, so never cache the buffer here.
 private inline fun search_has_next<T>(items: vector<T>, revision: usize, index: usize): bool {
@@ -39,7 +43,8 @@ private inline fun search_has_next<T>(items: vector<T>, revision: usize, index: 
 /**
  * Supplies an iterator for each traversal and supports `for` loops, mapping and filtering.
  *
- * Each call to `iterator()` must start a new traversal of the collection.
+ * Each call to `iterator()` must start a new traversal of the collection. Transformations keep
+ * their source and callbacks for traversal. Keep the underlying storage alive until traversal ends.
  */
 concept interface iterable<T> {
     /** Names the iterator type used to visit elements of type `T`. */
@@ -50,14 +55,71 @@ concept interface iterable<T> {
      */
     fun iterator(): Iterator
 
+    /** Collects the current traversal in order, including a compile-time reflection sequence. */
+    fun to_vector(): vector<T> = this.sequence_view().to_vector()
+
+    /** Returns a `transforming_sequence`. Each call to `next()` runs the stored transform. */
+    nodiscard fun map<U, F: (T) -> U>(transform: F) = this.sequence_view().map<U, F>(transform)
+    /** Supplies the result type U and a concrete callable F, without function erasure. */
+    nodiscard fun map_by<U, F>(transform: F) = this.sequence_view().map_by<U, F>(transform)
+    /** Passes the zero-based index before the item. */
+    nodiscard fun map_indexed<U, F: (usize, T) -> U>(transform: F) = this.sequence_view().map_indexed<U, F>(transform)
+    /** Drops absent results and evaluates the transform once per input. */
+    nodiscard fun map_not_null<R, F: (T) -> R>(transform: F) = this.sequence_view().map_not_null<R, F>(transform)
+    /** Traverses each returned sequence or vector before transforming the next input. */
+    nodiscard fun flat_map<R, F: (T) -> R>(transform: F) = this.sequence_view().flat_map<R, F>(transform)
+    /** Joins successive inner traversals, exhausting each before requesting the next. */
+    nodiscard fun flatten() = this.sequence_view().flatten()
+
+    /** Returns a `filtering_sequence`. Repeated calls to `has_next()` reuse the same match. */
+    nodiscard fun filter<P: (T) -> bool>(predicate: P) = this.sequence_view().filter<P>(predicate)
+    /** Stores a callable struct by value and calls it once per examined item. */
+    nodiscard fun filter_by<P>(predicate: P) = this.sequence_view().filter_by<P>(predicate)
+
+    /** Yields at most count items. Zero never probes the source. */
+    nodiscard fun take(count: usize) = this.sequence_view().take(count)
+    /** Stops permanently at the first failed test, consuming that item. */
+    nodiscard fun take_while<P: (T) -> bool>(predicate: P) = this.sequence_view().take_while<P>(predicate)
+    /** Skips items only when the result is traversed. */
+    nodiscard fun drop(count: usize) = this.sequence_view().drop(count)
+    /** Skips the longest matching prefix. The first nonmatch is yielded. */
+    nodiscard fun drop_while<P: (T) -> bool>(predicate: P) = this.sequence_view().drop_while<P>(predicate)
+
+    /** Ends with the shorter input. Probes the left iterator first. */
+    nodiscard fun zip<S>(other: S) where S is iterable = this.sequence_view().zip(other.sequence_view())
+    /** Emits adjacent pairs, retaining at most one previous element. */
+    nodiscard fun zip_with_next() = this.sequence_view().zip_with_next()
+    /** Does not probe the second input until the first is exhausted. */
+    nodiscard fun concat<S>(other: S) where S is iterable<T> = this.sequence_view().concat(other.sequence_view())
+    /** Accumulates values lazily. Each traversal starts by emitting initial. */
+    nodiscard fun running_fold<U, F: (U, T) -> U>(initial: U, combine: F) = this.sequence_view().running_fold<U, F>(initial, combine)
+
+    /** Returns independent chunks, including any final short chunk. */
+    nodiscard fun chunked(size: usize) = this.sequence_view().chunked(size)
+    /** Returns complete sliding windows with stride one. */
+    nodiscard fun windowed(size: usize) = this.sequence_view().windowed(size)
+    nodiscard fun windowed(size: usize, step: usize) = this.sequence_view().windowed(size, step)
+    /** Emits a snapshot at each start less than the input length when partial is true.
+     * A zero size or step stops execution. */
+    nodiscard fun windowed(size: usize, step: usize, partial: bool) = this.sequence_view().windowed(size, step, partial)
+
+    /** Keeps the first occurrence of each hashable value. */
+    nodiscard fun distinct() = this.sequence_view().distinct()
+    /** Remembers one key per distinct value encountered on this traversal. */
+    nodiscard fun distinct_by<K, F: (T) -> K>(key: F) = this.sequence_view().distinct_by<K, F>(key)
+
+    /** Defers the full stable sort until the first probe of each traversal. */
+    nodiscard fun sorted() = this.sequence_view().sorted()
+    /** Stable order with one key evaluation per input item on each traversal. */
+    nodiscard fun sorted_by<K, F: (T) -> K>(key: F) = this.sequence_view().sorted_by<K, F>(key)
+    /** Reads the entire source on the first probe and visits it backwards. */
+    nodiscard fun reversed() = this.sequence_view().reversed()
+
     /**
-     * Applies `transform` to each element and returns a new vector of the results in traversal
-     * order.
-     *
-     * **Example** `values.map { it * 2 }` doubles each value. If the source provides a size, the
-     * result reserves space in advance.
+     * Uses `transform` only during this call and collects its results in a new vector immediately.
+     * A sized source lets the vector reserve space in advance.
      */
-    inline fun map<U>(inline transform: (T) -> U): vector<U> {
+    inline fun map_now<U>(inline transform: (T) -> U): vector<U> {
         val result = vector<U>()
         if constexpr (is_integer<T>() && is_integer<U>() && is_same<Self, vector<T>>()) {
             result.reserve(this.size())
@@ -88,12 +150,10 @@ concept interface iterable<T> {
     }
 
     /**
-     * Returns a new vector containing the elements for which `predicate` returns `true`, in their
-     * original order.
-     *
-     * **Example** `values.filter { it > 0 }` keeps only positive values.
+     * Uses `predicate` only during this call and immediately collects matching elements in a new
+     * vector in traversal order.
      */
-    inline fun filter(inline predicate: (T) -> bool): vector<T> {
+    inline fun filter_now(inline predicate: (T) -> bool): vector<T> {
         val result = vector<T>()
         if constexpr (is_integer<T>() && is_same<Self, vector<T>>()) {
             val revision = this.version()
@@ -148,7 +208,7 @@ concept interface iterable<T> {
     }
 
     /**
-     * Calls `action` once per element in traversal order. The action borrows its captures for the
+     * Calls `action` once per element in traversal order. The action accesses captured variables by reference for the
      * duration of the call.
      */
     inline fun for_each(inline action: (T) -> void) {
@@ -249,6 +309,7 @@ concept interface iterable<T> {
         return true
     }
 
+    [bootstrap_operation("forward map_contains")]
     fun contains(value: T): bool {
         if constexpr (is_integer<T>() && is_same<Self, vector<T>>()) {
             val revision = this.version()
@@ -368,11 +429,18 @@ class array_iterator<S, T> {
      * Returns `true` if `next()` can read another element without reaching the end. The position
      * does not change.
      */
+    [bootstrap_operation("forward has_next")]
     fun has_next(): bool = this.position < this.source.length
+    view fun exact_remaining(): usize? {
+        if (this.position < 0) return null
+        if (this.position >= this.source.length) return 0
+        return (this.source.length - this.position) as usize
+    }
     /**
      * Returns the next element and advances the iterator. Calling after the last element stops
      * execution.
      */
+    [bootstrap_operation("forward next")]
     fun next(): T {
         val items = this.source
         val index = this.position
@@ -384,7 +452,7 @@ class array_iterator<S, T> {
 }
 
 /**
- * Visits a borrowed range of elements in order. Keep the underlying storage alive until traversal
+ * Visits elements in order without taking ownership of the range. Keep the underlying storage alive until traversal
  * ends.
  */
 struct span_iterator<T> {
@@ -397,11 +465,14 @@ struct span_iterator<T> {
      * Returns `true` if `next()` can read another element without reaching the end. The position
      * does not change.
      */
+    [bootstrap_operation("forward has_next")]
     view fun has_next(): bool = this.position < this.source.length
+    view fun exact_remaining(): usize? = this.position < this.source.length ? this.source.length - this.position : 0
     /**
      * Returns the next element and advances the iterator. Calling after the last element stops
      * execution.
      */
+    [bootstrap_operation("forward next")]
     mut fun next(): T {
         if (!this.has_next()) fastfail()
         val item = this.source[this.position]
@@ -409,6 +480,20 @@ struct span_iterator<T> {
         return item
     }
 }
+
+/** Keeps the dynamic array alive while its elements are visited. */
+[bootstrap_operation("forward iterator")]
+inline fun S.iterator<S>(): array_iterator<S, element_type<S>> where is_array<S>() && !is_fixed_array<S>() =
+    array_iterator<S, element_type<S>>(this, 0)
+
+/** Borrows the original fixed array. Keep it alive until traversal ends. */
+[bootstrap_operation("forward iterator")]
+inline view fun S.iterator<S>(): span_iterator<element_type<S>> where is_fixed_array<S>() =
+    span_iterator<element_type<S>>(span<view element_type<S>>(this), 0)
+
+/** Visits a span without changing the underlying elements. */
+[bootstrap_operation("forward iterator")]
+inline view fun span<T>.iterator<T>(): span_iterator<T> = span_iterator<T>(this, 0)
 
 // Keep the reentrancy check active during allocator callbacks and relocation.
 // A failed allocation unwinds the guard before the caller can retry.
@@ -444,6 +529,7 @@ class vector_iterator<T, A> : iterator<T> {
      * Returns `true` if `next()` can read another element without reaching the end. The position
      * does not change.
      */
+    [bootstrap_operation("forward has_next")]
     fun has_next(): bool {
         if (this.source.version() != this.revision) fastfail()
         return this.position < this.source.size()
@@ -453,6 +539,7 @@ class vector_iterator<T, A> : iterator<T> {
      * Returns the next element and advances the iterator. Calling after the last element stops
      * execution.
      */
+    [bootstrap_operation("forward next")]
     fun next(): T {
         if (!this.has_next()) fastfail()
         val value = this.source[this.position]

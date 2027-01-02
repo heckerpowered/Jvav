@@ -16,7 +16,21 @@ namespace mamba::detail {
         return declarations.has_mutable_fields(type);
     }
 
-    // A returned span or record of spans can borrow its input storage.
+    // An indirect call has no single declaration describing which input
+    // supplies a returned reference field. Account for every possible source.
+    inline void visit_indirect_sources(const declaration_index& declarations, const indirect_call& target, const call_expression& call, auto visit) {
+        const auto type = declarations.callable_type(target.type);
+        if (type == type_symbol::error) return;
+        const auto& signature = declarations.signature(type);
+        const auto offset = target.binding ? 0u : 1u;
+        for (std::size_t i = 0; i < signature.parameters.size() && i + offset < call.arguments.size(); ++i) {
+            const auto input = signature.parameters[i];
+            if (is_class_type(input) || declarations.contains_reference(input))
+                visit(call.arguments[i + offset], input);
+        }
+    }
+
+    // A returned span or record of spans can refer to its input storage.
     inline bool span_view(const declaration_index& declarations, type_symbol type) {
         if (!is_struct_type(type) || !declarations.contains_pointer(type)) return false;
         if (declarations.span_pointer(type) != type_symbol::error) return true;
@@ -44,7 +58,7 @@ namespace mamba::detail {
             if (std::holds_alternative<name_expression>(syntax)) {
                 const auto id = file.symbol_for(node);
                 if (!id) return {};
-                // A view of a materialized constant borrows a temporary, even for a global name.
+                // A view of a materialized constant refers to a temporary, even for a global name.
                 const auto& binding = context[*id].value;
                 if (const auto* param = std::get_if<parameter_symbol>(&binding); param && param->requires_constant) return {};
                 if (const auto* var = std::get_if<variable_symbol>(&binding)) {
@@ -70,7 +84,7 @@ namespace mamba::detail {
         }
     }
 
-    // Only a loan or a transfer involving local storage needs to distinguish
+    // Only a reference or a transfer involving local storage needs to distinguish
     // global variables. Symbol indices are dense and stable during these passes.
     class global_variables {
         mutable std::vector<bool> members;

@@ -143,7 +143,7 @@ fun main(): int {
         fifo.push(item)
         lifo.push(item)
     }
-    val doubled = fifo.map { it * 2 }
+    val doubled = fifo.map_now { it * 2 }
     if (doubled.size() != 18 || doubled[0] != 30 || doubled[17] != 64) return 5
     for (var i = 0; i < 18; i += 1) {
         if (fifo.pop() != i + 15 || lifo.pop() != 32 - i) return 6
@@ -659,10 +659,10 @@ fun checked_stamp(value: int): int {
 
 fun main(): int {
     val v = vector<int>()
-    val empty = v.map { it + 1 }
+    val empty = v.map_now { it + 1 }
     if (!empty.empty() || empty.capacity() != 0) return 1
     for (var i = 0; i < 17; i += 1) v.push_back(i)
-    val mapped = v.map { n ->
+    val mapped = v.map_now { n ->
         if (n == 0) {
             v.reserve(81)
             v[1] = 23
@@ -670,7 +670,7 @@ fun main(): int {
         (n as int64) + 2
     }
     if (mapped.size() != 17 || mapped.capacity() != 17 || mapped[1] != 25 || mapped[16] != 18) return 2
-    val filtered = v.filter { n ->
+    val filtered = v.filter_now { n ->
         if (n == 0) {
             v.reserve(160)
             v[3] = 94
@@ -679,18 +679,18 @@ fun main(): int {
     }
     if (filtered.size() != 10 || filtered.capacity() != 16 || filtered[2] != 94 || filtered[9] != 16) return 3
     try {
-        discard v.map { checked_stamp(it) }
+        discard v.map_now { checked_stamp(it) }
         return 4
     } catch {}
     if (calls != 3 || v.size() != 17 || v[3] != 94) return 5
     try {
-        discard v.filter { checked_stamp(it) != 0 }
+        discard v.filter_now { checked_stamp(it) != 0 }
         return 6
     } catch {}
     if (calls != 6 || v[1] != 23 || v[16] != 16) return 7
     for (var i = 17; i < 259; i += 1) v.push_back(i)
     calls = 0
-    val sparse = v.filter { n ->
+    val sparse = v.filter_now { n ->
         calls += 1
         n < 3 || n == 256 || n == 258
     }
@@ -1309,6 +1309,38 @@ fun main(): int {
 }
 """)
 
+    # Reload the backing storage after a reserve through a second handle.
+    # The edit pair restores the length but must advance the version twice.
+    run(r"""
+import std.collections
+
+fun replace(data: mut vector<int>, other: mut vector<int>): int {
+    var expected: int[33] = {}
+    val version = data.version()
+    for (var i: usize = 0; i < 513; i += 1) {
+        val index = i * 7 % 33
+        if (i % 41 == 17) {
+            other.reserve(other.capacity() + 3)
+            other[index] = -1
+            expected[index] = -1
+        }
+        val old = data.swap_remove(index)
+        data.push_back(i as int)
+        if (old != expected[index]) return 1
+        expected[index] = expected[32]
+        expected[32] = i as int
+    }
+    if (other.size() != 33 || data.version() != version + 1026) return 2
+    for (var i: usize = 0; i < 33; i += 1) if (other[i] != expected[i]) return 3
+    return 0
+}
+fun main(): int {
+    val items = vector<int>()
+    for (var i = 0; i < 33; i += 1) items.push_back(0)
+    return replace(items, items)
+}
+""")
+
     run(r"""
 import std.collections
 
@@ -1477,6 +1509,23 @@ fun main(): int {
     table.clear()
     var original = 67
     if (table.try_get("", original) || original != 67) return 6
+    // Fill to a growth boundary, remove keys away from the tail, and
+    // rebuild with tombstones before the next round of insertions.
+    for (var round: usize = 0; round < 4; round += 1) {
+        for (var i: usize = 0; i < 384; i += 1) {
+            if (table.get_or_put(label(i)) { i as int } != i as int) return 7
+        }
+        for (var i: usize = 0; i < 384; i += 3) if (!table.remove(label(i))) return 8
+        table.reserve(round == 2 ? 4096 : 384)
+        for (var i: usize = 0; i < 384; i += 1) {
+            val key = label(i)
+            if (table.contains(key) != (i % 3 != 0)) return 9
+            if (table.put(key, i as int) != (i % 3 == 0)) return 10
+            if (table[key] != i as int) return 11
+        }
+        if (table.size() != 384) return 12
+        table.clear()
+    }
     return 0
 }
 """)

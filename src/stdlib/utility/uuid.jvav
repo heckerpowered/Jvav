@@ -1,9 +1,11 @@
 namespace std.utility.uuid
 
+import std.detail.optimization
 import std.memory
 import std.detail.string_storage
 import std.text.ascii
 
+[bootstrap_status("uuid")]
 enum uuid_error { invalid_text, random_failed }
 
 // The length and separator positions are fixed. Each group contains at
@@ -23,7 +25,7 @@ private inline fun read_group(bytes: span<view byte>): uint64 {
 private inline fun write_group(out: span<byte>, word: uint64) {
     for (var i: usize = 0; i < out.length; i += 1) {
         val digit = ((word >> ((out.length - 1 - i) * 4)) & 15) as int
-        out[i] = (48 + digit + (digit >= 10 ? 39 : 0)) as byte
+        out[i] = (digit < 10 ? '0' + digit : 'a' + (digit - 10)) as byte
     }
 }
 
@@ -36,7 +38,7 @@ struct uuid(val high: uint64, val low: uint64) {
     static fun parse(text: string_view): uuid {
         val bytes = text.as_bytes()
         if (bytes.length != 36) throw uuid_error.invalid_text
-        if (bytes[8] != 45 || bytes[13] != 45 || bytes[18] != 45 || bytes[23] != 45) throw uuid_error.invalid_text
+        if (bytes[8] != '-' || bytes[13] != '-' || bytes[18] != '-' || bytes[23] != '-') throw uuid_error.invalid_text
         val a = read_group(bytes.subspan(0, 8))
         val b = read_group(bytes.subspan(9, 4))
         val c = read_group(bytes.subspan(14, 4))
@@ -45,18 +47,19 @@ struct uuid(val high: uint64, val low: uint64) {
         return uuid((a << 32) | (b << 16) | c, (d << 48) | e)
     }
 
+    [bootstrap_operation("identity")]
     fun to_string(): string {
         var result = ""
         unsafe {
             val out = span<byte>(allocate_string_storage(36, &result), 36)
             write_group(out.subspan(0, 8), this.high >> 32)
-            out[8] = 45
+            out[8] = '-'
             write_group(out.subspan(9, 4), this.high >> 16)
-            out[13] = 45
+            out[13] = '-'
             write_group(out.subspan(14, 4), this.high)
-            out[18] = 45
+            out[18] = '-'
             write_group(out.subspan(19, 4), this.low >> 48)
-            out[23] = 45
+            out[23] = '-'
             write_group(out.subspan(24, 12), this.low)
         }
         return result

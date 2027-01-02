@@ -2,7 +2,7 @@ namespace std.type_traits
 import std.detail.type_traits
 
 /** Selects one of two types at compile time. Both arguments must denote valid types. */
-using conditional<Condition: bool, Yes, No> = No
+using conditional<val Condition: bool, Yes, No> = No
 using conditional<true, Yes, No> = Yes
 
 /** The representation of a distinct type or the integer type of an enum. */
@@ -45,7 +45,10 @@ consteval fun is_same<T, T>(): bool = true
 /** Returns `true` if any type after `T` is identical to `T`. An empty list returns `false`. */
 consteval fun is_one_of<T, Types...>(): bool {
     for (Item in Types) {
-        if (is_same<T, Item>()) return true
+        // Avoid instantiating is_same for every unrelated pair in a large pack.
+        if constexpr (typeof(T) == typeof(Item)) {
+            if (is_same<T, Item>()) return true
+        }
     }
     return false
 }
@@ -94,7 +97,7 @@ consteval fun is_trivially_destructible<T>(): bool = typeof(T).is_trivially_dest
 
 /**
  * An independent copy can be made from the representation without running user code,
- * extending a borrow or duplicating a resource owner. Padding is permitted.
+ * extending the lifetime of a reference or duplicating a resource owner. Padding is permitted.
  */
 consteval fun is_trivially_copyable<T>(): bool {
     return is_trivially_copy_constructible<T>() && is_trivially_destructible<T>() && !typeof(T).contains_reference
@@ -126,7 +129,7 @@ consteval fun has_padding<T>(): bool {
     constexpr val t = typeof(T)
     if constexpr (!t.has_storage) return false
     else if constexpr (t.is_distinct) return has_padding<t.underlying_type>()
-    else if constexpr (t.kind == "integer") return t.bit_width != t.size * 8
+    else if constexpr (t.kind == "integer" || t.kind == "float") return t.bit_width != t.size * 8
     else if constexpr (t.kind == "fixed_array") return has_padding<t.element_type>()
     else if constexpr (t.kind == "optional") {
         return t.size > t.element_type.size + 1 || has_padding<t.element_type>()
@@ -210,7 +213,7 @@ consteval fun is_zero_initializable<T>(): bool {
 // A source need only supply initialized bits. A destination must admit every
 // bit pattern. In particular, a valid enum can be read as an integer, but the
 // reverse operation would need to check that the enumerator exists.
-private consteval fun bit_cast_fields<T, Destination: bool>(): bool {
+private consteval fun bit_cast_fields<T, val Destination: bool>(): bool {
     constexpr val t = typeof(T)
     if constexpr (t.kind == "fixed_array") return bit_cast_fields<t.element_type, Destination>()
     else if constexpr (t.is_struct && t.is_complete) {

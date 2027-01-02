@@ -40,11 +40,23 @@ namespace mamba::detail {
         bool implicit_constructor = false;
         constant_value constant{};
         lifetime_operation operation = lifetime_operation::copy;
+        type_symbol element = type_symbol::error;
+
+        compilation_unit_result::reflection_query::identity identity() const {
+            return {category, owner, index, function.file_index, function.index, implicit_constructor, operation};
+        }
+
+        bool sequence() const { return category == kind::sequence || category == kind::annotations; }
     };
+
+    // Includes the element of an empty optional and the source carried by
+    // a cursor even after map has changed the visible element type.
+    bool contains_descriptor(const declaration_index& declarations, type_symbol type);
 
     inline const native_type_declaration* annotation_definition(const compilation_context& context, type_symbol type) {
         if (!is_struct_type(type)) return nullptr;
         const auto& record = context.declarations.native_definition(type);
+        if (record.file_index >= context.files.size() || record.node_index >= context.files[record.file_index].syntax.tree.nodes.size()) return nullptr;
         const auto& node = context.files[record.file_index].syntax.tree[node_id{ record.node_index }];
         const auto* declaration = std::get_if<native_type_declaration>(&node.value);
         return declaration && declaration->is_annotation ? declaration : nullptr;
@@ -65,6 +77,12 @@ namespace mamba::detail {
         template_registry* templates = nullptr;
         enum class binding_mode { normal, requirement, constraint, alias };
         binding_mode mode = binding_mode::normal;
+        // A bare receiver argument can name a type imported by the declaring file.
+        bool fixed_extension_argument(source_span name) const {
+            bool ambiguous = false;
+            return context.declarations.resolve(file.scope, name.text(source), ambiguous) != type_symbol::error;
+        }
+
         bool probing() const { return mode == binding_mode::requirement; }
         // A constexpr branch can bind a prefix of a function before the
         // rest of its body is available. Retain only selected return sites.
@@ -73,6 +91,9 @@ namespace mamba::detail {
         std::unordered_map<std::size_t, std::size_t> layout_type_ranges{};
         // A local with inferred type might be a receiver function at a dot call.
         std::unordered_map<std::size_t, symbol_id> receiver_candidates{};
+        // A bare function name can remain unresolved until its arguments have types.
+        std::set<std::size_t> pending_adl{};
+        std::set<std::string> associated_lookups{};
         // Include failed lookups so a newly visible overload invalidates its callers.
         std::set<std::string> operator_lookups{};
         std::unordered_map<std::size_t, reflection_value> reflections{};

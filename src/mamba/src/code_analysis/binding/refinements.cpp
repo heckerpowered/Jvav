@@ -41,6 +41,21 @@ namespace mamba::detail {
                 return id;
             }
 
+            // This pass precedes binding. Only use operands already known to
+            // supply a value and incapable of changing the slot being tested.
+            bool plain_value(node_id node) const {
+                node = ungroup(node);
+                if (std::holds_alternative<literal_expression>(nodes[node.index].value)) return true;
+                if (!std::holds_alternative<name_expression>(nodes[node.index].value)) return false;
+                const auto id = file.symbol_for(node);
+                if (!id) return false;
+                const auto& symbol = context[*id].value;
+                auto type = type_symbol::error;
+                if (const auto* param = std::get_if<parameter_symbol>(&symbol)) type = param->type;
+                if (const auto* var = std::get_if<variable_symbol>(&symbol)) type = var->type.value_or(type_symbol::error);
+                return type != type_symbol::error && type != type_symbol::null_pointer && !is_optional(type);
+            }
+
             bool presence_test(node_id node) const {
                 const auto* path = std::get_if<qualified_name_expression>(&nodes[node.index].value);
                 return path && path->qualifier.length && path->member.text(source) == "has_value";
@@ -128,6 +143,15 @@ namespace mamba::detail {
                 if (op->operation == (truth ? double_ampersand : double_pipe)) {
                     assume(op->left, truth, begin, end, last);
                     assume(op->right, truth, begin, end, last);
+                } else if (op->operation == (truth ? double_equals : bang_equals)) {
+                    // Only a comparison of the slot itself proves presence.
+                    // Comparing x.has_value with false proves the opposite.
+                    auto check = [&](node_id slot, node_id other) {
+                        if (std::holds_alternative<name_expression>(nodes[ungroup(slot).index].value) && plain_value(other))
+                            mark(slot, witness, last, begin, end);
+                    };
+                    check(op->left, op->right);
+                    check(op->right, op->left);
                 } else if (op->operation == (truth ? bang_equals : double_equals)) {
                     if (std::holds_alternative<null_expression>(nodes[ungroup(op->right).index].value)) mark(op->left, witness, last, begin, end);
                     if (std::holds_alternative<null_expression>(nodes[ungroup(op->left).index].value)) mark(op->right, witness, last, begin, end);

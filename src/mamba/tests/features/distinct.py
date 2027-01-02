@@ -75,7 +75,7 @@ constexpr fun project(x: serial): uint16 = x as uint16
 """, """
 import hardware
 fun load<T>(r: registers<T>): port<T> = r.data
-fun select<N: serial>(): serial = N
+fun select<val N: serial>(): serial = N
 fun main(): int {
     constexpr val n = project(make(41))
     val r = registers<uint8>(select<serial(41)>())

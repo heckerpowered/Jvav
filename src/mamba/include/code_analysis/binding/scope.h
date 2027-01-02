@@ -6,7 +6,7 @@
 #include <unordered_map>
 
 namespace mamba::detail {
-    // A scope borrows spellings from the input file. The parent outlives its
+    // A scope reads spellings from the input file. The parent outlives its
     // children, and only symbol IDs escape into the completed compilation.
     class scope {
     public:

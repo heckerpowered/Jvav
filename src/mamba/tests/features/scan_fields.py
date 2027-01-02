@@ -4,6 +4,61 @@
 def verify(run, reject):
     run(r"""
 import std.io
+import std.io.buffer
+import std.memory
+import std.format.integer
+
+fun main(): int {
+    val input = memory_buffer(256)
+    input.write("-80000000:+101:-77:ffFFffFFffFFffFF ")
+    input.scan(hex(val h: int), ':', bin(val b: int), ':', oct(val o: int), ':', hex(val w: uint64))
+    if (h != int.min_value || b != 5 || o != -63 || w != uint64.max_value) return 1
+
+    var big: uint64 = 7
+    input.write("10000000000000000:ff 788:71 102:11 ")
+    if (input.scan_checked(hex(ref big), ':') != -4 || big != 7) return 2
+    if (!input.try_scan(hex(ref big)) || big != 255) return 3
+    if (input.scan_checked(oct(ref big), ':') != -3 || big != 255) return 4
+    if (!input.try_scan(oct(ref big)) || big != 57) return 5
+    if (input.scan_checked(bin(ref big), ':') != -3 || big != 57) return 6
+    if (!input.try_scan(bin(ref big)) || big != 3) return 7
+
+    // Include punctuation between the digit ranges and every high byte.
+    for (var code = 0; code < 256; code += 1) {
+        input.clear()
+        val field: byte[4] = {49, code as byte, 32, 55}
+        input.write(span<view byte>(field))
+        var digit = -1
+        if (code >= 48 && code <= 57) digit = code - 48
+        if (code >= 65 && code <= 70) digit = code - 55
+        if (code >= 97 && code <= 102) digit = code - 87
+        var value = 42
+        val status = input.scan_checked(hex(ref value))
+        if (digit >= 0) {
+            if (status != 0 || value != 16 + digit) return 8
+        } else if (code == 32 || (code >= 9 && code <= 13)) {
+            if (status != 0 || value != 1) return 9
+        } else if (status != -3 || value != 42) return 10
+        if (!input.try_scan(value) || value != 7 || input.cursor != input.size) return 11
+    }
+
+    input.clear()
+    input.write(" \t- 12:+ AB:100000000:9")
+    var number = 37
+    if (input.scan_checked(hex(ref number), ':') != -3 || number != 37 || input.cursor != 4) return 12
+    input.scan(hex(ref number), ':')
+    if (number != 18 || input.cursor != 7) return 13
+    if (input.scan_checked(hex(ref number), ':') != -3 || number != 18 || input.cursor != 9) return 14
+    input.scan(hex(ref number), ':')
+    if (number != 171 || input.cursor != 12) return 15
+    if (input.scan_checked(hex(ref number), ':') != -4 || number != 171 || input.cursor != 22) return 16
+    if (!input.try_scan(number) || number != 9 || input.cursor != input.size) return 17
+    return 0
+}
+""")
+
+    run(r"""
+import std.io
 import std.concurrency.async
 import std.format.integer
 async fun main(): awaitable<int> {
@@ -387,6 +442,85 @@ fun main(): int {
         }
         input.scan(val rest: string)
         if (rest != "rest") return 11
+    }
+    return 0
+}
+""")
+
+    run(r"""
+import std.io
+import std.io.buffer
+import std.memory
+
+fun main(): int {
+    val input = memory_buffer(384)
+    input.write("1.000000059604644775390625 1.000000059604644775390626 123456789012345678901e-20 -.0e+2 .125 1.e2 3e-4000 1e+ 9:7 1e999 31.25")
+    input.scan(val even: float, val above: float, val long_value: double, val zero: float, val fraction: double, val positive: float, val tiny: double)
+    if (bit_cast<uint32>(even) != 0x3f800000 || bit_cast<uint32>(above) != 0x3f800001) return 1
+    if (long_value != 1.2345678901234567 || bit_cast<uint32>(zero) != 0x80000000 as uint32) return 2
+    if (fraction != 0.125 || positive != 100.0F || tiny != 0.0) return 3
+    var preserved = 123.0
+    if (input.scan_checked(preserved) != -3 || preserved != 123.0) return 4
+    input.scan(val left: double, ':', val right: double)
+    if (left != 9.0 || right != 7.0) return 5
+    if (input.scan_checked(preserved) != -4 || preserved != 123.0) return 6
+    input.scan(val last: float)
+    if (last != 31.25F || input.cursor != input.size) return 7
+    return 0
+}
+""")
+
+    run("""
+import std.io
+import std.memory
+fun main(): int {
+    scan(val a: float, val b: double, val c: double)
+    if (bit_cast<uint32>(a) != 0x80000000 as uint32 || b != -0.125 || c != 1234567890123456.0) return 1
+    scan(val rounded: float, val tiny: double)
+    if (bit_cast<uint32>(rounded) != 0x3f800000 || bit_cast<uint64>(tiny) != 1) return 2
+    var v = 91.0
+    if (scan_checked(v) != -3 || v != 91.0) return 3
+    if (scan_checked(v) != -4 || v != 91.0) return 4
+    scan(val left: double, ':', val right: float)
+    if (left != 12.5 || right != 15.0F || scan_checked(v) != -2) return 5
+    return 0
+}
+""", stdin="-0 -1.25e-1 1234567890123456 1.000000059604644775390625 5e-324 1234567890123456x 9e400 12.5:15")
+
+    run(r"""
+import std.io
+import std.io.buffer
+import std.memory
+
+fun main(): int {
+    val input = memory_buffer(192)
+    val invalid: byte[24] = {
+        0xc2, 0x80, 0xc1, 0xbf, 0xc0, 0xa0, 0xc2, 0xbf,
+        0xf0, 0x8f, 0xbf, 0xbf, 0xf4, 0x90, 0x80, 0x80,
+        0xe0, 0x9f, 0x80, 0x61, 0xed, 0xa0, 0x80, 0x62
+    }
+    var saved = "kept"
+    for (var i: usize = 0; i < invalid.length; i += 4) {
+        input.clear()
+        input.write("猫猫éé🔨")
+        input.write(span<view byte>(invalid).subspan(i, 4))
+        input.write(" ok")
+        if (input.scan_checked(saved) != -3 || saved != "kept" || input.cursor != 19) return 1
+        input.scan(val tail: string)
+        if (tail != "ok" || input.cursor != input.size) return 2
+    }
+    val limits: byte[14] = {0xe0, 0xa0, 0x80, 0xed, 0x9f, 0xbf, 0xf0, 0x90, 0x80, 0x80, 0xf4, 0x8f, 0xbf, 0xbf}
+    input.clear()
+    input.write("éé日")
+    input.write(span<view byte>(limits))
+    input.write(":灯灯→猫猫")
+    input.scan(val first: string, ':', val left: string, "→", val right: string)
+    if (first.size() != 21 || left != "灯灯" || right != "猫猫" || input.cursor != input.size) return 3
+    input.clear()
+    input.write("replacement replacement replacement")
+    if (first.size() != 21 || left != "灯灯" || right != "猫猫") return 4
+    for (var i: usize = 0; i < limits.length; i += 1) {
+        if (i + 7 >= first.size() || first[i + 7] != limits[i]) return 5
     }
     return 0
 }

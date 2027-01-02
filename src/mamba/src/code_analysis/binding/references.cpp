@@ -67,14 +67,13 @@ namespace mamba::detail {
                     const auto& syntax = tree[node].value;
                     const auto* bound = file.expression_for(node);
                     if (!bound || bound->type == type_symbol::error || bound->noreturn) continue;
-                    // A borrowed wrapper occupies a temporary in this frame,
+                    // A wrapper passed by reference occupies a temporary in this frame,
                     // even if its payload originated in the caller's storage.
-                    if (enclosing && slot && (bound->conversion == implicit_conversion::borrow_erased ||
-                        bound->conversion == implicit_conversion::optional_wrap || bound->conversion == implicit_conversion::variant_wrap)) {
+                    if (enclosing && slot && (bound->conversion == implicit_conversion::borrow_erased || bound->constructs_wrapper())) {
                         local = true;
                         continue;
                     }
-                    // An empty optional carries no embedded loan.
+                    // An empty optional carries no embedded reference.
                     if (!slot && std::holds_alternative<null_expression>(syntax)) continue;
                     if (projection(node, *bound)) continue;
                     const auto id = file.symbol_for(node);
@@ -86,7 +85,7 @@ namespace mamba::detail {
                             context.declarations.native_definition(field->operand_type).reference(field->field_index);
                         work.emplace_back(op->operand, !indirect && slot);
                     } else if (const auto* item = std::get_if<subscript_expression>(&syntax)) {
-                        // A temporary span borrows its elements from its source.
+                        // A temporary span refers to its source elements.
                         // The address of an element is not in the span descriptor.
                         const auto* base = file.expression_for(item->array);
                         const auto* span = std::get_if<call_expression>(&tree[item->array].value);
@@ -105,7 +104,7 @@ namespace mamba::detail {
                             }
                             if (slot && decl.external() && decl.contracts.result_sources.parameters.empty()) {
                                 // unsafe permits the call. It cannot prove that a
-                                // borrowed result outlives the current frame.
+                                // non-owning result outlives the current frame.
                                 local = true;
                                 continue;
                             }
@@ -119,6 +118,11 @@ namespace mamba::detail {
                                 const auto& param = std::get<parameter_symbol>(context[target.parameters[source]].value);
                                 work.emplace_back(call->arguments[source], !handle && (param.by_address() || param.borrowed_handle()));
                             }
+                        } else if (const auto it = file.indirect_calls.find(node.index); it != file.indirect_calls.end()) {
+                            if (slot) local = true;
+                            else visit_indirect_sources(context.declarations, it->second, *call, [&](node_id arg, type_symbol type) {
+                                work.emplace_back(arg, !handle && is_class_type(type));
+                            });
                         } else if (!slot && is_struct_type(bound->type)) {
                             const auto& record = context.declarations.native_definition(bound->type);
                             for (std::size_t i = 0; i < call->arguments.size() && i < record.fields.size(); ++i)
@@ -213,7 +217,7 @@ namespace mamba::detail {
                         pending.pop_back();
                         const auto& syntax = file.syntax.tree[node].value;
                         if (std::holds_alternative<lambda_expression>(syntax) || std::holds_alternative<function_declaration>(syntax) ||
-                            std::holds_alternative<layout_expression>(syntax) || std::holds_alternative<noexcept_expression>(syntax)) continue;
+                            std::holds_alternative<layout_expression>(syntax) || std::holds_alternative<unevaluated_expression>(syntax)) continue;
                         if (std::holds_alternative<break_statement>(syntax) || std::holds_alternative<continue_statement>(syntax)) {
                             if (const auto* exit = std::get_if<break_statement>(&syntax); exit && exit->expression)
                                 mask = visit(*exit->expression, mask);
@@ -312,12 +316,16 @@ namespace mamba::detail {
                         const auto* input = file.expression_for(value);
                         if (input && carries_handle(input->type)) escape(value);
                     };
-                    // Array spans borrow element storage. No array handle is
+                    // Array spans refer to element storage. No array handle is
                     // passed by value, and the memory checker tracks the span.
                     if (const auto* call = std::get_if<call_expression>(&syntax); call && call->instruction != instruction_kind::span_array) {
                         const auto id = file.symbol_for(node);
                         const auto* target = id ? std::get_if<function_symbol>(&context[*id].value) : nullptr;
+                        const auto* result = file.expression_for(node);
+                        const auto* record = !target && !file.indirect_calls.contains(node.index) && result && is_struct_type(result->type)
+                            ? &context.declarations.native_definition(result->type) : nullptr;
                         for (std::size_t i = 0; i < call->arguments.size(); ++i) {
+                            if (record && record->reference(i) && tree[call->arguments[i]].ref_prefix) continue;
                             if (target && i < target->parameters.size()) {
                                 const auto& param = std::get<parameter_symbol>(context[target->parameters[i]].value);
                                 if (param.borrow != borrow_kind::none || (i == 0 && call->method)) continue;
@@ -327,7 +335,9 @@ namespace mamba::detail {
                     } else if (const auto* array = std::get_if<array_expression>(&syntax)) {
                         for (auto item : array->elements) escaping(item);
                     } else if (const auto* write = std::get_if<assignment_expression>(&syntax)) {
-                        escaping(write->value);
+                        // Binding a ref field stores an alias. Its lifetime follows
+                        // the enclosing struct, and a later handle copy is checked at use.
+                        if (!initializes_reference_field(context, file.expression_for(write->target))) escaping(write->value);
                     } else if (const auto* end = std::get_if<return_statement>(&syntax); end && end->expression && !tree[*end->expression].ref_prefix)
                         escaping(*end->expression);
                     else if (const auto* thrown = std::get_if<throw_statement>(&syntax)) escaping(thrown->expression);
@@ -338,7 +348,7 @@ namespace mamba::detail {
         public:
             reference_analysis(compilation_context& context, compilation_unit_result& file) : context(context), file(file), tree(file.syntax.tree) {}
 
-            // A borrowed `object` can designate an uncopyable value. An
+            // A non-owning `object` can designate an uncopyable value. An
             // operation on it imposes a requirement on the actual argument,
             // including through aliases, returned references and overrides.
             using requirement = borrow_requirement;
@@ -539,7 +549,7 @@ namespace mamba::detail {
                             report(fn->declaration, msg::invalid_source_contract);
                     } else if (decl.external() && bearing) {
                         // No proof is available for an unsafe foreign result.
-                        // Keep all possible input loans alive while it is used.
+                        // Keep all possible input sources alive while it is used.
                         for (std::size_t i = 0; i < fn->parameters.size(); ++i)
                             if (std::get<parameter_symbol>(context[fn->parameters[i]].value).reference)
                                 contract.parameters.push_back(i);
@@ -622,7 +632,7 @@ namespace mamba::detail {
     }
 
     void check_references(compilation_context& context, lifetime_scope scope) {
-        // A struct nested in a heap object must not extend a scoped loan.
+        // A struct nested in a heap object must not extend a reference beyond its scope.
         // Check after specialization, when inferred field types are available.
         for (const auto& record : context.declarations.native_types) {
             if (!scope.includes(record.file_index)) continue;

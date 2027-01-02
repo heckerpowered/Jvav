@@ -15,7 +15,12 @@ namespace mamba::detail {
                 for (auto& condition : node.contracts.conditions)
                     for (auto* term : { &condition.left, &condition.right })
                         if (auto* call = std::get_if<contract_call>(term)) move(call->expression);
-                move(std::get<node_id>(node.implementation));
+                if constexpr (std::is_const_v<Node>) {
+                    // An external declaration may have a read-only fallback body.
+                    if (const auto* body = node.body()) move(*body);
+                } else {
+                    move(std::get<node_id>(node.implementation));
+                }
             } else if constexpr (std::is_same_v<T, scalar_declaration>) {
                 for (auto& id : node.reflected_operands) move(id);
             } else if constexpr (std::is_same_v<T, lambda_expression>) {
@@ -75,8 +80,9 @@ namespace mamba::detail {
                     optional(handler.resume);
                     move(handler.body);
                 }
-            } else if constexpr (std::is_same_v<T, noexcept_expression>) {
+            } else if constexpr (std::is_same_v<T, unevaluated_expression>) {
                 move(node.operand);
+                optional(node.message);
             } else if constexpr (std::is_same_v<T, layout_expression>) {
                 optional(node.operand);
             } else if constexpr (std::is_same_v<T, array_expression>) {
@@ -87,7 +93,7 @@ namespace mamba::detail {
                 for (auto& index : node.additional) move(index);
             } else if constexpr (std::is_same_v<T, call_expression>) {
                 for (auto& id : node.template_arguments) move(id);
-                if (node.implicit_receiver) move(node.implicit_receiver->argument);
+                if (node.implicit_receiver) move(*node.implicit_receiver);
                 for (auto& id : node.arguments) move(id);
             } else if constexpr (std::is_same_v<T, unary_expression>) {
                 move(node.operand);

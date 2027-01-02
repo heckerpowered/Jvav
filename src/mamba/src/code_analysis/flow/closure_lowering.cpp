@@ -1,5 +1,7 @@
 #include <code_analysis/flow/closures.h>
 #include <code_analysis/flow/lowering.h>
+#include <code_analysis/binding/construction.h>
+#include <code_analysis/binding/native_faults.h>
 
 #include <algorithm>
 
@@ -103,13 +105,78 @@ namespace mamba::detail {
                 return append(binary_expression{ tag, op.operation, number(index) }, bound_expression{ boolean, value_category::prvalue, {}, op });
             }
 
-            node_id invoke(symbol_id target, std::vector<node_id> args, type_symbol result) {
+            node_id call_body(symbol_id target, std::vector<node_id> args, type_symbol result) {
                 const auto call = append(call_expression{ site, std::move(args) }, bound_expression{ result });
                 file.bindings.emplace(call.index, target);
+                return call;
+            }
+
+            node_id invoke(symbol_id target, std::vector<node_id> args, type_symbol result) {
+                const auto call = call_body(target, std::move(args), result);
                 if (result != void_type) return append(return_statement{ call });
                 const auto statement = append(expression_statement{ call });
                 const auto done = append(return_statement{ {} });
                 return append(block_statement{ { statement, done } });
+            }
+
+            node_id new_cache(type_symbol cache) {
+                std::vector<node_id> values{ number(0) };
+                for (const auto& part : context.declarations.native_definition(cache).fields)
+                    if (is_optional(part.second)) values.push_back(append(null_expression{}, bound_expression{ part.second }));
+                return append(call_expression{ site, std::move(values) }, bound_expression{ cache });
+            }
+
+            // Each forwarding copy holds the same cache handle. The state
+            // distinguishes an unevaluated operation from a cached null or
+            // void result. Publish success only after construction finishes.
+            node_id invoke_cached(symbol_id record, type_symbol storage, symbol_id target, std::vector<node_id> args, type_symbol result) {
+                enum state { pending, evaluating, ready, failed };
+                enum member : unsigned { status, failure, value };
+                const auto& fields = context.declarations.native_definition(storage).fields;
+                const auto cache = fields.back().second;
+                const auto& parts = context.declarations.native_definition(cache).fields;
+                auto read = [&](member slot) {
+                    const auto receiver = field(name(record, storage), storage, static_cast<unsigned>(fields.size() - 1));
+                    return field(receiver, cache, slot);
+                };
+                auto store = [&](member slot, node_id input) {
+                    const auto type = parts[slot].second;
+                    if (is_optional(type)) file.expressions[input.index]->apply_conversion(implicit_conversion::optional_wrap, type);
+                    const auto destination = read(slot);
+                    // The cache starts empty. Construct an owning payload
+                    // directly in it, publishing its optional tag on success.
+                    if (slot == value && context.declarations.indirect_result(type))
+                        file.expressions[destination.index]->write = field_write::initialization;
+                    const auto write = append(assignment_expression{ destination, token_kind::equals, input }, bound_expression{ type });
+                    return append(expression_statement{ write });
+                };
+                auto payload = [&](member slot) {
+                    const auto type = parts[slot].second;
+                    const auto item = element_type(type);
+                    bound_expression output{ item, value_category::prvalue, {}, bound_operator{ token_kind::unwrap, type, item } };
+                    if (context.declarations.indirect_result(item)) output.transfer = value_transfer::copy;
+                    return append(unary_expression{ token_kind::unwrap, read(slot) }, output);
+                };
+                std::vector<node_id> statements;
+                call_expression trap{ site, {} };
+                trap.instruction = instruction_kind::fastfail;
+                const auto stop = append(expression_statement{ append(std::move(trap), bound_expression{ .type = void_type, .noreturn = true }) });
+                statements.push_back(append(if_statement{ matches(read(status), evaluating), stop, {} }));
+
+                std::vector<node_id> initial{ store(status, number(evaluating)) };
+                const auto call = call_body(target, std::move(args), result);
+                const auto evaluate = result == void_type ? append(expression_statement{ call }) : store(value, call);
+                const bool fallible = !std::get<function_symbol>(context[target].value).is_noexcept();
+                if (fallible) {
+                    const auto caught = append(caught_value{ site }, bound_expression{ exception_type });
+                    const auto handler = append(block_statement{ { store(failure, caught), store(status, number(failed)), append(throw_statement{ payload(failure) }) } });
+                    initial.push_back(append(try_expression{ try_kind::statement, evaluate, { exception_handler{ {}, {}, handler } } }));
+                } else initial.push_back(evaluate);
+                initial.push_back(store(status, number(ready)));
+                statements.push_back(append(if_statement{ matches(read(status), pending), append(block_statement{ std::move(initial) }), {} }));
+                if (fallible) statements.push_back(append(if_statement{ matches(read(status), failed), append(throw_statement{ payload(failure) }), {} }));
+                statements.push_back(result == void_type ? append(return_statement{ {} }) : append(return_statement{ payload(value) }));
+                return append(block_statement{ std::move(statements) });
             }
 
             // Keep managed records intact so their ordinary copy and drop
@@ -255,7 +322,7 @@ namespace mamba::detail {
                     const auto original = value.type;
                     value.type = lowered_type(slot, value.type);
                     // Lifetime binding saw a function pointer. After specialization
-                    // a by-value read must copy the owning environment. Borrowed
+                    // a by-value read must copy the owning environment. Direct
                     // invocations still use the original address.
                     if (original != value.type && value.transfer == value_transfer::none && context.declarations.indirect_result(value.type) &&
                         std::holds_alternative<name_expression>(file.syntax.tree.nodes[i].value))
@@ -302,6 +369,8 @@ namespace mamba::detail {
                         } else build.unpack(value, type, args, next, body);
                     }
                 }
+                if (context.declarations.native_definition(storage.type).memoized)
+                    args.back() = build.new_cache(fields.back().second);
                 for (unsigned i = 0; i < args.size(); ++i)
                     if (args[i].index == unused.index) args[i] = build.zero(fields[i].second);
                 file.function_addresses.erase(node);
@@ -334,10 +403,13 @@ namespace mamba::detail {
                 // copy would release handles still owned by the closure.
                 if (context.declarations.indirect_result(storage.type))
                     std::get<parameter_symbol>(file.symbols[parameters.front().index].value).borrow = borrow_kind::view;
-                for (key i = 0; i < type.parameters.size(); ++i)
-                    parameter("arg" + std::to_string(i), component(slot, i + 1, type.parameters[i]));
+                for (key i = 0; i < type.parameters.size(); ++i) {
+                    const auto input = component(slot, i + 1, type.parameters[i]);
+                    parameter("arg" + std::to_string(i), input);
+                    std::get<parameter_symbol>(file.symbols[parameters.back().index].value).implicit_borrow = is_class_type(input);
+                }
 
-                // A concrete closure can borrow an argument for this call.
+                // A concrete closure can access an argument in place for this call.
                 // Preserve the reference ABI through the synthesized thunk.
                 if (storage.cases.size() == 1) {
                     const auto& fn = std::get<function_symbol>(context[storage.cases.front().producer.function].value);
@@ -345,6 +417,7 @@ namespace mamba::detail {
                         const auto& input = std::get<parameter_symbol>(context[fn.parameters[i]].value);
                         if (!input.reference) continue;
                         auto& forwarded = std::get<parameter_symbol>(file.symbols[parameters[i + 1].index].value);
+                        forwarded.implicit_borrow = input.implicit_borrow;
                         forwarded.reference = true;
                         forwarded.borrow = input.borrow;
                     }
@@ -361,8 +434,15 @@ namespace mamba::detail {
                     if (i + 1 != storage.cases.size())
                         test = build.matches(build.field(build.name(record, storage.type), storage.type, 0), i);
                     std::vector<node_id> args;
-                    for (auto param : std::span(parameters).subspan(1))
-                        args.push_back(build.name(param, std::get<parameter_symbol>(context[param].value).type));
+                    for (auto param : std::span(parameters).subspan(1)) {
+                        const auto& input = std::get<parameter_symbol>(context[param].value);
+                        const auto arg = build.name(param, input.type);
+                        // The caller already initialized the value parameter.
+                        // Transfer its storage to the selected body exactly once.
+                        if (!input.by_address() && context.declarations.indirect_result(input.type))
+                            file.expressions[arg.index]->transfer = value_transfer::relocate;
+                        args.push_back(arg);
+                    }
                     unsigned next = 0;
                     for (const auto& input : captures(body)) {
                         const auto type = capture_type(input);
@@ -372,7 +452,9 @@ namespace mamba::detail {
                             args.push_back(build.append(unary_expression{ token_kind::star, address }, bound_expression{ type, value_category::lvalue, {}, bound_operator{ token_kind::star, pointer, type } }));
                         } else args.push_back(build.pack(record, storage.type, type, next, body));
                     }
-                    const auto exit = build.invoke(body.producer.function, std::move(args), result);
+                    const auto exit = context.declarations.native_definition(storage.type).memoized
+                        ? build.invoke_cached(record, storage.type, body.producer.function, std::move(args), result)
+                        : build.invoke(body.producer.function, std::move(args), result);
                     statements.push_back(test ? build.append(if_statement{ *test, exit, {} }) : exit);
                 }
                 const auto block = build.append(block_statement{ std::move(statements) });
@@ -384,7 +466,15 @@ namespace mamba::detail {
                 fn.declaration = member;
                 for (const auto& body : storage.cases) {
                     const auto& errors = std::get<function_symbol>(context[body.producer.function].value).exceptions;
-                    fn.exceptions.insert(errors.begin(), errors.end());
+                    fn.exceptions.fixed.unite(errors.upper_bound());
+                }
+                if (context.declarations.native_definition(storage.type).memoized && is_struct_type(result)) {
+                    const auto effects = transfer_operations(context, bound_expression{ .type = result, .transfer = value_transfer::copy }, name_expression{});
+                    if (effects.allocates && context.allocation_error) fn.exceptions.insert({ *context.allocation_error, 0 });
+                    for (const auto callee : effects.calls) {
+                        const auto& errors = std::get<function_symbol>(context[callee].value).exceptions;
+                        fn.exceptions.fixed.unite(errors.upper_bound());
+                    }
                 }
                 fn.parameters = std::move(parameters);
                 file.bindings.emplace(member.index, id);
@@ -420,11 +510,20 @@ namespace mamba::detail {
                 // The managed hosts do not accept raw code addresses. Give
                 // ordinary functions a selector before packing larger values.
                 std::vector<key> order;
+                std::set<key> guarded;
+                if (target == closure_target::native) {
+                    for (key i = 0; i < context.files.size(); ++i) {
+                        const auto& file = context.files[i];
+                        if (!file.fault_accesses) continue;
+                        for (auto [node, slot] : plan.units[i].calls)
+                            if (!plan.families[slot].native_use && file.protects_call({node}, true)) guarded.insert(slot);
+                    }
+                }
                 for (auto slot : plan.captureless) {
                     const auto& family = plan.families[slot];
                     // Preserve raw addresses for ordinary nonthrowing functions.
                     // Throwing lambdas need the dispatcher even without captures.
-                    if (target == closure_target::managed || std::ranges::any_of(family.producers, [&](const auto& producer) {
+                    if (target == closure_target::managed || guarded.contains(slot) || std::ranges::any_of(family.producers, [&](const auto& producer) {
                         return !std::get<function_symbol>(context[producer.function].value).is_noexcept();
                     })) order.push_back(slot);
                 }
@@ -445,6 +544,9 @@ namespace mamba::detail {
         if (!source.closure_layouts) return {};
         auto result = std::make_unique<compilation_context>(source);
         closure_lowering(*result).run(target);
+        // Include the synthesized dispatcher and its concrete call sites.
+        if (target == closure_target::native && std::ranges::any_of(source.files, [](const auto& f) { return f.fault_accesses.has_value(); }))
+            plan_fault_accesses(*result);
         return result;
     }
 } // namespace mamba::detail

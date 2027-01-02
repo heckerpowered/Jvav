@@ -1,3 +1,4 @@
+#include <library_roles.h>
 #include <code_analysis/assembly.h>
 #include <code_analysis/compilation.h>
 #include <messages.h>
@@ -17,9 +18,7 @@ namespace mamba {
 
 #include <opcodes.inc>
 
-        constexpr std::array<std::string_view, 4> namespaces = {
-            "std.intrinsic.aarch64", "std.intrinsic.x86_64", "std.intrinsic.jvm", "std.intrinsic.msil"
-        };
+        constexpr auto namespaces = std::to_array(library_roles::instruction_namespaces);
     } // namespace
 
     std::span<const assembly_register> assembly_registers(instruction_set target) {
@@ -64,13 +63,14 @@ namespace mamba {
         if (!native_instructions(target)) return 0;
         if (mnemonic == "mov") return 2;
         const bool arm = target == instruction_set::aarch64;
+        if (arm ? mnemonic == "fsqrt" : mnemonic == "sqrtsd" || mnemonic == "sqrtss") return 2;
         if (mnemonic == "add" || mnemonic == "sub" || mnemonic == "and" ||
             (arm ? mnemonic == "orr" || mnemonic == "eor" : mnemonic == "or" || mnemonic == "xor"))
             return arm ? 3 : 2;
         return 0;
     }
 
-    unsigned register_operand_width(const symbol& value) {
+    unsigned register_operand_width(const symbol& value, std::string_view mnemonic) {
         if (value.scalar) return 0;
         type_symbol type;
         if (const auto* param = std::get_if<parameter_symbol>(&value.value)) {
@@ -79,6 +79,11 @@ namespace mamba {
         } else if (const auto* var = std::get_if<variable_symbol>(&value.value)) {
             type = var->type.value_or(type_symbol::error);
         } else return 0;
+        if (mnemonic == "fsqrt" || mnemonic == "sqrtsd" || mnemonic == "sqrtss") {
+            if (type == type_symbol::real && mnemonic != "sqrtss") return 64;
+            if (type == type_symbol::single && mnemonic != "sqrtsd") return 32;
+            return 0;
+        }
         if (!is_integer(type) || is_character(type)) return 0;
         const auto bits = integer_width(type);
         return bits == 32 || bits == 64 ? bits : 0;

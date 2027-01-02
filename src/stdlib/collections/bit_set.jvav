@@ -1,5 +1,6 @@
 namespace std.collections
 
+import std.detail.optimization
 import std.math.bit
 import std.memory.allocator
 import std.runtime
@@ -13,6 +14,7 @@ using bit_iterator = basic_bit_iterator<default_allocator<uint32>>
  * Indices run from zero to size() exclusive. Invalid indices stop execution.
  * Iteration visits every bit in ascending index order, including clear bits.
  */
+[bootstrap_operation("allocate 24")]
 class basic_bit_set<A = default_allocator<uint32>> : iterable<bool>, sized {
     private val length: usize
     private val words: vector<uint32, A>
@@ -27,9 +29,12 @@ class basic_bit_set<A = default_allocator<uint32>> : iterable<bool>, sized {
         }
     }
 
+    [bootstrap_operation("load 0")]
     fun size(): usize = this.length
     /** True for zero length. Use none() to check for all clear bits. */
+    [bootstrap_operation("empty")]
     fun empty(): bool = this.length == 0
+    [bootstrap_operation("forward iterator")]
     fun iterator(): basic_bit_iterator<A> = basic_bit_iterator<A>(this)
 
     private fun mask(index: usize): uint32 {
@@ -46,7 +51,9 @@ class basic_bit_set<A = default_allocator<uint32>> : iterable<bool>, sized {
             return (words[index / 32] & bit) != 0
         }
     }
+    [bootstrap_operation("indexed_get")]
     operator [](index: usize): bool = this.test(index)
+    [bootstrap_operation("indexed_set")]
     operator []=(index: usize, value: bool) {
         if (value) this.set(index)
         else this.reset(index)
@@ -103,7 +110,9 @@ class basic_bit_set<A = default_allocator<uint32>> : iterable<bool>, sized {
 class basic_bit_iterator<A = default_allocator<uint32>>(private val source: basic_bit_set<A>) : iterator<bool> {
     private var position: usize = 0
 
+    [bootstrap_operation("forward has_next")]
     fun has_next(): bool = this.position < this.source.size()
+    [bootstrap_operation("forward next")]
     fun next(): bool {
         if (!this.has_next()) fastfail()
         val value = this.source[this.position]

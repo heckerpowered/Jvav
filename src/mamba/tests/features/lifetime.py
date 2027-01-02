@@ -75,7 +75,75 @@ class Resource { ~Resource() { released = true } }
 pure fun use() { Resource() }
 """, "pure function")
 
-    # A nonescaping object can pass through borrowed calls and be finalized
+    # The extracted element outlives a replaced optional container, even on unwind.
+    run("""
+import std.collections
+import std.runtime
+
+enum Fault { interrupted }
+var drops = 0
+class Child(val id: int) { ~Child() { drops += this.id } }
+class Box(mut var children: vector<Child>?) {
+    inline fun child(index: usize): Child = (children ?: fastfail())[index]
+}
+
+fun exercise(fail: bool): int {
+    val box = Box(vector<Child>())
+    (box.children ?: fastfail()).push_back(Child(1))
+    (box.children ?: fastfail()).push_back(Child(2))
+    val selected = box.child(1)
+    box.children = null
+    if (drops != 1 || selected.id != 2) return 1
+    if (fail) throw Fault.interrupted
+    return 0
+}
+fun main(): int {
+    if (exercise(false) != 0 || drops != 3) return 1
+    drops = 0
+    try { discard exercise(true); return 2 } catch (Fault.interrupted) {}
+    if (drops != 3) return 3
+    return 0
+}
+""")
+
+    # A text view keeps the selected bytes when a later argument replaces
+    # the owner or a mutable field. Temporary receivers live through the call.
+    run("""
+import std.text
+
+class Caption(val label: string, mut var other: string) {
+    fun same(expected: string_view): bool = equals_label(label, expected)
+}
+
+fun equals_label(left: string_view, right: string_view): bool = left == right
+fun check(first: string_view, other: string_view, expected: string_view, state: int): bool {
+    return first == expected && other == expected && state == 1
+}
+
+fun change(caption: Caption): int {
+    caption.other = "b".repeat(79)
+    return 1
+}
+class Window(mut var current: Caption)
+fun swap(window: Window): int {
+    window.current = Caption("d".repeat(79), "d".repeat(79))
+    return 1
+}
+
+fun main(): int {
+    val expected = "a".repeat(79)
+    val fixed = Caption("a".repeat(79), "a".repeat(79))
+    if (!fixed.same(expected) || !check(fixed.label, fixed.other, expected, change(fixed))) return 1
+    if (fixed.other != "b".repeat(79)) return 2
+    val window = Window(Caption("a".repeat(79), "a".repeat(79)))
+    if (!check(window.current.label, window.current.other, expected, swap(window))) return 3
+    if (!window.current.same("d".repeat(79))) return 4
+    if (!equals_label(Caption("a".repeat(79), "").label, expected)) return 5
+    return 0
+}
+""")
+
+    # A nonescaping object can pass through calls that do not retain it and be finalized
     # during unwinding. A published object still needs its ordinary lifetime.
     run("""
 var drops = 0
@@ -232,6 +300,51 @@ fun main(): int {
 """)
 
     run("""
+import std.io
+import std.collections
+
+struct Label(val name: string, val suffix: string, val id: int)
+var drops = 0
+class Order(val id: int) { ~Order() { drops += this.id } }
+struct Shipment(val order: Order, val text: string)
+enum Fault { stopped }
+
+fun label(n: int): Label {
+    val text = format("item-", n)
+    return Label(text, text, n)
+}
+
+fun shipment(n: int): Shipment {
+    val text = label(n)
+    return Shipment(Order(n), text.name)
+}
+
+fun consume(value: Shipment) {
+    if (value.order.id == 4 && value.text == "item-4") throw Fault.stopped
+}
+
+fun keep(): int {
+    val first = shipment(1)
+    val copy = first
+    val second = shipment(2)
+    try { consume(shipment(4)); return 1 } catch (Fault.stopped) {}
+    if (drops != 4 || first.text != "item-1" || second.text != "item-2" || copy.order.id != 1) return 2
+    return 0
+}
+
+fun main(): int {
+    val labels = vector<Label>()
+    for (var i = 0; i < 129; i += 1) labels.push_back(label(i))
+    for (var i: usize = 0; i < labels.size(); i += 1) {
+        val v = labels[i]
+        if (v.name != format("item-", i) || v.suffix != v.name || v.id != i as int) return 3
+    }
+    if (keep() != 0 || drops != 7) return 4
+    return 0
+}
+""")
+
+    run("""
 import std.io.buffer
 import std.memory
 
@@ -302,6 +415,49 @@ fun main(): int {
     if (!direct() || drops != 7) return 2
     if (!via_field() || drops != 9) return 3
     if (!interrupted() || drops != 11) return 4
+    return 0
+}
+""")
+    run("""
+import std.memory
+import std.memory.buffer
+
+enum Stop { requested }
+var drops = 0
+class Owner(val id: int) { ~Owner() { drops = drops * 10 + this.id } }
+class Cursor(val owner: Owner, val data: byte[]) {
+    mut var offset: usize = 0
+    inline fun next(): int {
+        val src = this.data.bytes
+        val i = this.offset
+        if (i >= src.length) return -1
+        val value = src[i] as int
+        this.offset = i + 1
+        return value + this.owner.id
+    }
+}
+
+fun sum_until(limit: int): int {
+    var total = 0
+    for (var i = 1; i <= limit; i += 1) {
+        val reader = Cursor(Owner(i), byte[](4))
+        val bytes = reader.data.writable
+        for (var j: usize = 0; j < bytes.length; j += 1) bytes[j] = j as byte
+        if (i == 2) continue
+        for (var n = 0; n < 4; n += 1) {
+            val v = reader.next()
+            if (i == 4 && n == 1) throw Stop.requested
+            if (i == 3 && n == 2) break
+            total += v
+        }
+    }
+    return total
+}
+fun main(): int {
+    if (sum_until(3) != 17 || drops != 123) return 1
+    drops = 0
+    try { discard sum_until(4); return 2 } catch (Stop.requested) {}
+    if (drops != 1234) return 3
     return 0
 }
 """)

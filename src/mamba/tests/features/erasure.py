@@ -256,7 +256,7 @@ fun main(): int = invalid(A())
     reject("""
 fun replace(mut ref x: object) { x = 42 }
 fun invalid() { var x = 17; replace(ref x) }
-""", "borrow")
+""", "direct binding requires")
     run("""
 var drops = 0
 var copies = 0
@@ -367,7 +367,7 @@ fun main(): int {
 }
 """, "copyable")
     run("""
-struct Token<V: double>(val n: int)
+struct Token<val V: double>(val n: int)
 fun main(): int {
     val t = Token<1.0000001>(42)
     val o: object = t
@@ -377,7 +377,7 @@ fun main(): int {
 }
 """, status=42)
     run("""
-struct Token<V: float>(val n: int)
+struct Token<val V: float>(val n: int)
 fun main(): int {
     val t = Token<1.0000001f>(42)
     val o: object = t
@@ -387,7 +387,7 @@ fun main(): int {
 }
 """, status=42)
     run("""
-struct Token<V: double>(val n: int)
+struct Token<val V: double>(val n: int)
 fun main(): int {
     val t = Token<0.0>(42)
     val o: object = t
@@ -397,7 +397,7 @@ fun main(): int {
 }
 """, status=42)
     run("""
-struct Token<V: string>(val n: int)
+struct Token<val V: string>(val n: int)
 fun main(): int {
     val t = Token<"str\\0abc">(42)
     val o: object = t
@@ -416,7 +416,7 @@ fun main(): int {
 }
 """, status=42)
     run("""
-struct Token<S: string, T: string>(val n: int)
+struct Token<val S: string, val T: string>(val n: int)
 fun main(): int {
     val token: object = Token<"x\\", \\"y", "z">(42)
     if (token is Token<"x", "y\\", \\"z">) return 1
@@ -424,7 +424,7 @@ fun main(): int {
 }
 """, status=42)
     run("""
-struct X<N: int>(val x: int)
+struct X<val N: int>(val x: int)
 fun main(): int {
     val values = {X<1>(42)}
     val storage: object = values

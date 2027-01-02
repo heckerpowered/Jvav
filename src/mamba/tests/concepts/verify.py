@@ -1,4 +1,4 @@
-"""Run with python3 verify.py /path/to/project /path/to/lsp."""
+"""Run with python3 verify.py /path/to/mamba /path/to/lsp."""
 
 import json
 from pathlib import Path
@@ -48,7 +48,7 @@ val item = Box<Empty>(Empty(1))
 """, "C<Empty>", "x + x: T")
 compile_source(examples + "val bad = max(Parcel(1), Parcel(2))", "Comparable<Parcel>", "a > b: bool",
                "max<T: Comparable<T>>")
-compile_source(examples + "val bad = checked<0>(1)", "N > 0", "checked<N: int>")
+compile_source(examples + "val bad = checked<0>(1)", "N > 0", "checked<val N: int>")
 compile_source(examples + "val bad = checked<1>(0)", "precondition")
 compile_source("""fun f<T>(x:T):int = 0
 fun f<T>(x:T):int where requires { x + x } = x.missing
@@ -59,9 +59,9 @@ fun f<T: C<T>>(x:T):int = 1
 fun f<T>(x:T):int where requires { x - x } = 2
 val bad = f(2)
 """, "ambiguous constrained overload", "f<T: C<T>>", "where requires")
-compile_source("""constexpr fun sign<N: int>(): int where N > 0 = 1
-constexpr fun sign<N: int>(): int where N < 0 = -1
-constexpr fun sign<N: int>(): int = 0
+compile_source("""constexpr fun sign<val N: int>(): int where N > 0 = 1
+constexpr fun sign<val N: int>(): int where N < 0 = -1
+constexpr fun sign<val N: int>(): int = 0
 constexpr { assert(sign<1>() == 1); assert(sign<-1>() == -1); assert(sign<0>() == 0) }
 """)
 

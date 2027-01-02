@@ -37,7 +37,7 @@ consteval fun type_index<T, Types...>(): int {
  * Adds integer template arguments at compile time. An empty pack returns `0`. Overflow wraps to
  * 32 bits.
  */
-consteval fun value_sum<Values: int...>(): int = (0 + ... + Values)
+consteval fun value_sum<val Values: int...>(): int = (0 + ... + Values)
 
 /**
  * Multiplies integer template arguments at compile time. An empty pack returns `1`. Overflow
@@ -45,4 +45,4 @@ consteval fun value_sum<Values: int...>(): int = (0 + ... + Values)
  *
  * **Example** `value_product<2, 3, 4>()` returns `24`.
  */
-consteval fun value_product<Values: int...>(): int = (1 * ... * Values)
+consteval fun value_product<val Values: int...>(): int = (1 * ... * Values)

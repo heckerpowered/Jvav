@@ -4,6 +4,19 @@
 
 #include <algorithm>
 
+namespace mamba {
+    type_symbol reflection_element(std::string_view property) {
+        using enum type_symbol;
+        if (property == "functions") return reflected_function;
+        if (property == "fields" || property == "all_fields") return reflected_field;
+        if (property == "methods" || property == "all_methods") return reflected_method;
+        if (property == "constructors" || property == "all_constructors") return reflected_constructor;
+        if (property == "parameters") return reflected_parameter;
+        if (property == "interfaces" || property == "variants" || property == "template_arguments" || property == "annotations") return reflected_type;
+        return error;
+    }
+}
+
 namespace mamba::detail {
     namespace {
         using kind = reflection_value::kind;
@@ -22,7 +35,7 @@ namespace mamba::detail {
             if (type == boolean) return "bool";
             if (is_character(type)) return "character";
             if (is_integer(type)) return "integer";
-            if (is_floating(type)) return "float";
+            if (types.floating_format(type)) return "float";
             if (is_distinct_type(type)) return "distinct";
             if (is_enum_type(type)) return "enum";
             if (is_pointer(type)) return "pointer";
@@ -51,14 +64,144 @@ namespace mamba::detail {
         }
     }
 
-    bound_expression template_registry::reflect(file_semantics& caller, node_id site, const reflection_value& descriptor, std::string_view property, const std::function<bool(const reflection_value&)>& visible) {
+    bool contains_descriptor(const declaration_index& declarations, type_symbol type) {
+        std::set<type_symbol> visited;
+        auto contains = [&](this auto&& visit, type_symbol input) -> bool {
+            while (is_array_type(input) || is_optional(input)) input = element_type(input);
+            if (is_descriptor(input)) return true;
+            if (!is_native_type(input) || !visited.insert(input).second) return false;
+            const auto& record = declarations.native_definition(input);
+            for (const auto& argument : record.type_arguments)
+                if (visit(argument.type)) return true;
+            return false;
+        };
+        return contains(type);
+    }
+
+    constant_array template_registry::descriptor_handle(const reflection_value& item) {
+        const auto key = item.identity();
+        const auto existing = descriptors.find(key);
+        // An annotation or a non-type argument retains its own payload for
+        // for constexpr. Its declaration properties depend only on identity.
+        if (existing != descriptors.end() && std::holds_alternative<std::monostate>(item.constant) &&
+            std::holds_alternative<std::monostate>(existing->second->descriptor->constant)) return existing->second;
+        auto handle = std::make_shared<array_value>();
+        handle->descriptor = std::make_shared<reflection_value>(item);
+        if (descriptors.emplace(key, handle).second) descriptor_inputs[descriptor_type(item.category)].push_back(handle);
+        return handle;
+    }
+
+    bound_expression template_registry::sequence_constant(const reflection_value& value) {
+        auto array = std::make_shared<array_value>();
+        array->reflection_sequence = true;
+        array->elements.reserve(value.items.size());
+        for (const auto& item : value.items) {
+            if (is_descriptor(value.element)) array->elements.emplace_back(descriptor_handle(item));
+            else array->elements.push_back(item.constant);
+        }
+        return {array_of(value.element), value_category::prvalue, constant_array{std::move(array)}};
+    }
+
+    bound_expression template_registry::reflection_sequence(file_semantics& caller, node_id site, reflection_value value) {
+        auto result = sequence_constant(value);
+        caller.record_reflection(site, std::move(value));
+        return result;
+    }
+
+    bound_expression template_registry::project_descriptor(file_semantics& caller, node_id site, type_symbol receiver, std::string_view name, std::optional<symbol_id> function, source_span access_owner) {
+        // A callback is type-checked even when its source is empty. Resolve
+        // declaration-dependent properties only for an actual descriptor.
+        const auto element = reflection_element(name);
+        const bool callable = receiver == reflected_function || receiver == reflected_method || receiver == reflected_constructor;
+        type_symbol result = error;
+        if (name == "annotations" && receiver != reflected_lifetime) result = array_of(element);
+        else if (name == "name" && receiver != reflected_lifetime) result = string;
+        else if (name == "declaring_type" && (receiver == reflected_field || receiver == reflected_lifetime || receiver == reflected_method || receiver == reflected_constructor)) result = reflected_type;
+        else if (name == "visibility" && (callable || receiver == reflected_field)) result = string;
+        else if (name == "parameters" && callable) result = array_of(element);
+        else if (name == "return_type" && callable) result = reflected_type;
+        else if (name == "is_virtual" && receiver == reflected_method) result = boolean;
+        else if (name == "is_static" && (receiver == reflected_method || receiver == reflected_field)) result = boolean;
+        else if (name == "type" && (receiver == reflected_field || receiver == reflected_parameter)) result = reflected_type;
+        else if (name == "index" && (receiver == reflected_field || receiver == reflected_parameter)) result = usize_type;
+        else if (name == "offset" && receiver == reflected_field) result = usize_type;
+        else if ((name == "is_mutable" || name == "is_reference") && receiver == reflected_field) result = boolean;
+        else if (name == "has_default" && receiver == reflected_parameter) result = boolean;
+        else if (receiver == reflected_lifetime) {
+            if (name == "is_implicit" || name == "is_defaulted" || name == "is_explicit" || name == "is_deleted" || name == "is_trivial") result = boolean;
+        } else if (receiver == reflected_type) {
+            if (element != error && element != reflected_function && element != reflected_parameter) result = array_of(element);
+            else if (name == "kind" || name == "variant_name") result = string;
+            else if (name == "base" || name == "element_type" || name == "underlying_type") result = reflected_type;
+            else if (name == "copy_constructor" || name == "move_constructor" || name == "destructor") result = reflected_lifetime;
+            else if (name == "size" || name == "alignment" || name == "extent" || name == "bit_width" || name == "exponent_width") result = usize_type;
+            else if (name == "is_scalar" || name == "is_struct" || name == "is_distinct" || name == "is_unsigned" || name == "is_polymorphic" ||
+                name == "is_trivially_destructible" || name == "is_complete" || name == "has_base" || name == "has_storage" ||
+                name == "has_fieldwise_constructor" || name == "contains_reference") result = boolean;
+        }
+        if (result == error) {
+            caller.file.binding_diagnostics.push_back({caller.file.syntax.tree[site].span, caller.file.syntax.language(msg::reflection_operation)});
+            return {};
+        }
+        if (const auto category = descriptor_kind(result)) caller.file.reflection_kinds.insert_or_assign(site.index, *category);
+        if (is_array_type(result)) caller.file.reflection_kinds.insert_or_assign(site.index, name == "annotations" ? kind::annotations : kind::sequence);
+        if (caller.probing() || !owners.contains(caller.file.scope.file_index) || &caller.file != &context.files[caller.file.scope.file_index]) return {result};
+        // Operand rewriting can relocate this query. Keep the table with
+        // the bound expression and drop the work when the file is rebound.
+        auto results = std::make_shared<compilation_unit_result::reflection_query::table>();
+        caller.file.reflection_queries[site.index].projections = results;
+        projection_sites.push_back({caller.file.scope.file_index, site, receiver, std::string(name), function, access_owner, results});
+        return {result};
+    }
+
+    void template_registry::bind_projections() {
+        // A projection may introduce another descriptor, e.g. parameter.type.
+        // Each site sees each declaration once, including later instantiations.
+        if (projection_sites.empty() || binding_projections) return;
+        binding_projections = true;
+        struct reset {
+            bool& active;
+            ~reset() { active = false; }
+        } guard{binding_projections};
+        bool changed;
+        do {
+            changed = false;
+            for (std::size_t i = 0; i < projection_sites.size(); ++i) {
+                auto& site = projection_sites[i];
+                const auto results = site.results.lock();
+                if (!results) continue;
+                auto& inputs = descriptor_inputs[site.receiver];
+                auto& caller = owners.at(site.file)->semantics;
+                auto& file = caller.file;
+                const member_access_scope access{context, file, caller.source, site.function, site.access_owner};
+                while (site.processed < inputs.size()) {
+                    const auto descriptor = inputs[site.processed++]->descriptor;
+                    auto visible = [&](const reflection_value& item) {
+                        if (item.category == kind::field) return access.allows(context.declarations.native_definition(item.owner), item.index, descriptor->owner);
+                        return access.allows(item.function, descriptor->owner);
+                    };
+                    const auto member = reflect(caller, site.node, *descriptor, site.property, visible, true);
+                    if (member.type != error) results->emplace(descriptor->identity(), member.constant);
+                    changed = true;
+                }
+            }
+        } while (changed);
+    }
+
+    bound_expression template_registry::reflect(file_semantics& caller, node_id site, const reflection_value& descriptor, std::string_view property, const std::function<bool(const reflection_value&)>& visible, bool projecting) {
         const auto span = caller.file.syntax.tree[site].span;
         const auto owner = descriptor.owner;
         auto invalid = [&]() -> bound_expression {
-            caller.file.binding_diagnostics.push_back({ span, caller.file.syntax.language(msg::reflection_operation) });
+            if (!projecting) caller.file.binding_diagnostics.push_back({ span, caller.file.syntax.language(msg::reflection_operation) });
             return {};
         };
         auto describe = [&](reflection_value value) -> bound_expression {
+            if (value.sequence()) {
+                value.element = reflection_element(property);
+                if (projecting) return sequence_constant(value);
+                return reflection_sequence(caller, site, std::move(value));
+            }
+            if (projecting) return {descriptor_type(value.category), value_category::prvalue, descriptor_handle(value)};
             caller.record_reflection(site, std::move(value));
             return { reflection };
         };
@@ -124,11 +267,12 @@ namespace mamba::detail {
             if (property == "name") return text(types.spelling(owner));
             const auto* native = is_native_type(owner) ? &types.native_definition(owner) : nullptr;
             if (property == "kind") return text(type_kind(types, owner));
-            if (property == "is_scalar") return flag(owner == boolean || is_integer(owner) || is_floating(owner) || is_pointer(owner) ||
+            if (property == "variant_name") return text(types.is_variant(owner) ? types.enumerator_name(owner, 0) : std::string_view{});
+            if (property == "is_scalar") return flag(owner == boolean || is_integer(owner) || types.floating_format(owner) || is_pointer(owner) ||
                 is_function_pointer(owner) || is_enum_type(owner) || is_distinct_type(owner));
             if (property == "is_struct") return flag(type_kind(types, owner) == "struct");
             if (property == "has_fieldwise_constructor") {
-                if (!native || type_kind(types, owner) != "struct" || native->base != error || native->incomplete || native->cpp_object()) return flag(false);
+                if (!native || type_kind(types, owner) != "struct" || native->base != error || native->incomplete || native->cpp_object) return flag(false);
                 const auto& syntax = context.files[native->file_index].syntax.tree[node_id{ native->node_index }];
                 const auto* decl = std::get_if<native_type_declaration>(&syntax.value);
                 return flag(decl && decl->fieldwise_constructor);
@@ -136,6 +280,10 @@ namespace mamba::detail {
             if (property == "is_distinct") return flag(is_distinct_type(owner));
             if (property == "is_unsigned") return flag(is_unsigned_integer(owner));
             if (property == "bit_width" && is_integer(owner)) return number(integer_width(owner));
+            if (property == "bit_width" || property == "exponent_width") {
+                if (const auto format = types.floating_format(owner))
+                    return number(property == "bit_width" ? format->width : format->exponent);
+            }
             if (property == "is_polymorphic") return flag(native && native->polymorphic);
             if (property == "has_base") return flag(native && native->base != error);
             if (property == "is_trivially_destructible") return flag(owner != void_type && !types.incomplete(owner) && (!native || (!native->recursive && !native->invalid_layout)) && types.trivial_operation(owner, lifetime_operation::destroy));
@@ -205,7 +353,7 @@ namespace mamba::detail {
                 for (auto base = owner; base != error; base = types.native_definition(base).base) bases.push_back(base);
                 for (auto it = bases.rbegin(); it != bases.rend(); ++it) {
                     const auto& parent = types.native_definition(*it);
-                    if (parent.erased() || parent.cpp_object() || !parent.variants.empty()) continue;
+                    if (parent.erased() || parent.cpp_object || !parent.variants.empty()) continue;
                     for (std::size_t i = 0; i < parent.fields.size(); ++i)
                         if (!parent.properties.contains(parent.fields[i].first)) add({ kind::field, *it, i });
                 }
@@ -317,8 +465,8 @@ namespace mamba::detail {
             }
             if (property == "has_default") {
                 const auto& syntax = context.files[record.file_index].syntax.tree[node_id{ record.node_index }];
-                const auto& fields = std::get<native_type_declaration>(syntax.value).fields;
-                return flag(fields && fields->at(index).initializer.has_value());
+                const auto* decl = std::get_if<native_type_declaration>(&syntax.value);
+                return flag(decl && decl->fields && index < decl->fields->size() && decl->fields->at(index).initializer.has_value());
             }
             if (property == "is_mutable") return flag(index < record.access.size() &&
                 (record.access[index] == field_access::var || record.access[index] == field_access::mut_var || record.access[index] == field_access::mut_ref));

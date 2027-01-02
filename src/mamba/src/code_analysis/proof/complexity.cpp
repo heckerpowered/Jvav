@@ -1,3 +1,4 @@
+#include <code_analysis/binding/operations.h>
 #include <code_analysis/binding/allocation.h>
 #include "growth.h"
 #include "model.h"
@@ -32,7 +33,7 @@ namespace mamba::proof {
         using extent_value = std::uint64_t;
 
         // Storage is measured in fixed-size source values. The input storage
-        // is borrowed. A frame is present even when it contains no locals.
+        // belongs to the caller. A frame is present even when it contains no locals.
         struct usage {
             growth time = growth::one();
             growth auxiliary = growth::one();
@@ -164,21 +165,15 @@ namespace mamba::proof {
                 // through the ordinary library declarations.
                 if (!is_class_type(t)) return false;
                 const auto& record = fn.context.declarations.native_definition(t);
-                if (!record.name.starts_with("std.collections.vector<") || record.type_arguments.size() != 2) return false;
-                const auto allocator = record.type_arguments[1].type;
-                return detail::uses_default_storage(fn.context, allocator, record.type_arguments[0].type);
+                if (detail::model(fn.context, record) != "contiguous") return false;
+                return record.type_arguments.size() == 2 && detail::uses_default_storage(fn.context, record.type_arguments.back().type, record.type_arguments.front().type);
             }
 
             std::string_view sequence_method(node_id node, const call_expression& call) const {
                 if (!call.method || call.arguments.empty() || !vector_type(type(call.arguments.front()))) return {};
                 const auto id = fn.file.symbol_for(node);
                 if (!id || !std::holds_alternative<function_symbol>(fn.context[*id].value)) return {};
-                // Generic member linkage is Owner$method$signature$Tinstance.
-                const std::string_view linkage = fn.context[*id].name;
-                const auto separator = linkage.find('$');
-                if (separator == linkage.npos) return {};
-                const auto member = linkage.substr(separator + 1);
-                return member.substr(0, member.find('$'));
+                return detail::operation(fn.context, *id, "storage_operation");
             }
 
             bool sequence(type_symbol t) const {
@@ -525,7 +520,7 @@ namespace mamba::proof {
                         else buffer.reserve_source.reset();
                         buffer.capacity = buffer.capacity + request;
                     }
-                } else if (method == "push_back") {
+                } else if (method == "append") {
                     const auto additions = repetitions(buffer.depth);
                     // Equal growth rates do not imply sufficient capacity
                     // (e.g. reserve(n / 2) followed by n pushes).
@@ -564,7 +559,7 @@ namespace mamba::proof {
                 }
                 const auto method = sequence_method(node, callee);
                 if (method == "size" || method == "capacity" || method == "empty" || method == "version" ||
-                    method == "push_back" || method == "pop_back" || method == "reserve" || method == "clear")
+                    method == "append" || method == "pop_back" || method == "reserve" || method == "clear")
                     return vector_operation(method, callee, inputs);
                 if (text_instruction(callee.instruction)) {
                     if (inputs.empty()) return {};
@@ -578,7 +573,7 @@ namespace mamba::proof {
                         callee.instruction == text_units) return inputs[0];
                     return {};
                 }
-                if (callee.instruction == span_array || callee.instruction == span_subspan)
+                if (callee.instruction == span_array)
                     return inputs.empty() ? extent{} : extent{ inputs.front().size.upper() };
                 if (callee.instruction != none) {
                     if (callee.instruction != assume && callee.instruction != assume_bounds &&
@@ -591,6 +586,8 @@ namespace mamba::proof {
                     else if (!is_struct_type(type(node)) && !is_integer(type(node))) result.unknown_call();
                     return {};
                 }
+                if (detail::operation(fn.context, *id, "storage_operation") == "slice" && inputs.size() == 3)
+                    return { inputs.front().size.upper() };
                 const function other(fn.context, *id);
                 const auto& allocation = detail::allocation_for(fn.context, *id);
                 if (const auto count = allocation.elements ? allocation.elements : allocation.bytes; allocation.single_request && count && *count < inputs.size()) {
@@ -774,7 +771,7 @@ namespace mamba::proof {
                 } else if (get<name_expression>(node) || get<qualified_name_expression>(node)) {
                     return read(node);
                 } else if (!get<break_statement>(node) && !get<continue_statement>(node) &&
-                           !get<null_expression>(node) && !get<layout_expression>(node) && !get<noexcept_expression>(node)) {
+                           !get<null_expression>(node) && !get<layout_expression>(node) && !get<unevaluated_expression>(node)) {
                     result.unknown_call();
                 }
                 return {};

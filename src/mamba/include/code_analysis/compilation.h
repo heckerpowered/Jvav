@@ -13,7 +13,9 @@
 #include <map>
 #include <ranges>
 #include <set>
+#include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace mamba {
     // Source identity survives instantiation. The primary and a selected
@@ -97,11 +99,12 @@ namespace mamba {
         struct array_size { node_id literal; type_symbol type; };
         struct overload_set { std::vector<symbol_id> functions; bool ambiguous; };
         struct unimplemented_method { symbol_id method; };
+        struct missing_requirement { std::string header; };
         struct lambda_parameter { source_span name; type_symbol required; };
         struct lambda_arity { node_id declaration; std::size_t required; };
         struct constant_condition { node_id expression; bool result; };
         struct unreleased_access { symbol_id function; symbol_id resource; node_id exit; bool normal; };
-        struct closed_socket { node_id operation; node_id previous; bool write_side; };
+        struct unavailable_resource { node_id operation; node_id previous; std::string_view code, guard; };
         struct field_initialization { source_span constructor; type_symbol owner; std::size_t field; };
         struct function_effect {
             enum kind { purity, constant, allocation, isolation, exceptions, lambda_exceptions, top_level_exceptions, no_return, naked, inlining } rule;
@@ -177,8 +180,8 @@ namespace mamba {
                      template_deduction, atomic_order, suspended_lock, async_result, await_operand, yield_operand, transfer_error, input_requirement,
                      integer_choices, register_request, register_write, native_operands, feature_argument, value_parameter,
                      borrow_argument, local_reference, invalid_operator, index_range, array_size, overload_set,
-                     unimplemented_method, field_initialization, function_effect, lambda_parameter, lambda_arity, constant_condition,
-                     restricted_member, inferred_result, unreleased_access, closed_socket> detail{};
+                     unimplemented_method, missing_requirement, field_initialization, function_effect, lambda_parameter, lambda_arity, constant_condition,
+                     restricted_member, inferred_result, unreleased_access, unavailable_resource> detail{};
         diagnostic_reason reason{};
         template<std::size_t N, class... Args>
         static binding_diagnostic at(source_span span, const language_pack& language, message_id<N> id, const Args&... args) {
@@ -295,6 +298,29 @@ namespace mamba {
 
     enum class reflection_kind { type, field, method, constructor, parameter, sequence, annotations, function, lifetime };
 
+    constexpr type_symbol descriptor_type(reflection_kind kind) {
+        using enum reflection_kind;
+        switch (kind) {
+            case type: return type_symbol::reflected_type;
+            case field: return type_symbol::reflected_field;
+            case method: return type_symbol::reflected_method;
+            case constructor: return type_symbol::reflected_constructor;
+            case parameter: return type_symbol::reflected_parameter;
+            case function: return type_symbol::reflected_function;
+            case lifetime: return type_symbol::reflected_lifetime;
+            default: return type_symbol::error;
+        }
+    }
+
+    constexpr std::optional<reflection_kind> descriptor_kind(type_symbol element) {
+        using enum reflection_kind;
+        for (auto kind : {reflection_kind::type, field, method, constructor, parameter, function, lifetime})
+            if (descriptor_type(kind) == element) return kind;
+        return {};
+    }
+
+    type_symbol reflection_element(std::string_view property);
+
     struct bound_annotation {
         type_symbol type;
         constant_array arguments;
@@ -320,7 +346,45 @@ namespace mamba {
         bool operator==(const runtime_check&) const = default;
     };
 
+    // Source operations, never the compiler's own stack, cleanup or runtime accesses.
+    struct fault_access_plan {
+        static constexpr unsigned memory = 1, bounds = 2, division = 4, native = 8;
+        exception_value page, unavailable, violation, unmapped, protection, alignment, out_of_range, divide_by_zero;
+        exception_domain native_faults;
+        // The public ABI sees only the lexical sites. A private entry can
+        // additionally protect sites reached under a caller's handler.
+        std::unordered_map<std::size_t, unsigned> sites, functions;
+        std::unordered_set<std::size_t> inherited_operations, calls, inherited_calls;
+        std::unordered_map<std::size_t, node_id> guard_retries;
+
+        void include(unsigned kinds, exception_set& result) const {
+            if (kinds & memory)
+                for (auto failure : {page, unavailable, violation, unmapped, protection, alignment}) result.insert(failure);
+            if (kinds & bounds) result.insert(out_of_range);
+            if (kinds & division) result.insert(divide_by_zero);
+            if (kinds & native) result.fixed.unite(native_faults);
+        }
+    };
+
     struct compilation_unit_result {
+        std::optional<fault_access_plan> fault_accesses;
+        unsigned fault_kinds(node_id node) const {
+            if (!fault_accesses) return 0;
+            const auto it = fault_accesses->sites.find(node.index);
+            return it == fault_accesses->sites.end() ? 0 : it->second;
+        }
+        bool protects_access(node_id node, bool inherited = false) const {
+            return ((fault_kinds(node) & fault_access_plan::memory) && !fault_accesses->calls.contains(node.index)) ||
+                   (inherited && fault_accesses && fault_accesses->inherited_operations.contains(node.index));
+        }
+        bool protects_call(node_id node, bool inherited = false) const {
+            return fault_accesses && (fault_accesses->calls.contains(node.index) || (inherited && fault_accesses->inherited_calls.contains(node.index)));
+        }
+        bool fault_pattern(std::optional<node_id> pattern) const {
+            const auto* bound = fault_accesses && pattern ? expression_for(*pattern) : nullptr;
+            return bound && bound->type == fault_accesses->page.type;
+        }
+
         std::unordered_map<std::size_t, exception_value> contract_failures;
         std::unordered_map<std::size_t, std::vector<runtime_check>> runtime_checks;
         std::span<const runtime_check> checks_for(node_id node) const {
@@ -342,6 +406,15 @@ namespace mamba {
             reflection_kind kind;
         };
         std::vector<reflection_binding> reflection_bindings;
+        // Each lookup is bound with the access rights of the expression
+        // that reads the property, even when a library cursor calls it.
+        struct reflection_query {
+            using identity = std::tuple<reflection_kind, type_symbol, std::size_t, std::size_t, std::size_t, bool, lifetime_operation>;
+            using table = std::map<identity, constant_value>;
+            std::shared_ptr<const table> projections;
+            type_symbol annotation = type_symbol::error;
+        };
+        std::unordered_map<std::size_t, reflection_query> reflection_queries;
         // Taking an address has no call effects. Keep indirect targets out
         // of the direct call graph, including when a local stores the address.
         std::unordered_map<std::size_t, symbol_id> constant_references;
@@ -409,6 +482,9 @@ namespace mamba {
         // Publish generated default arguments after source name lookup.
         std::vector<symbol_id> default_evaluators;
         std::vector<binding_diagnostic> binding_diagnostics;
+        // Explanations are rebuilt after inference, outside speculative binding
+        // and the diagnostic counts used to invalidate incremental analyses.
+        std::vector<binding_diagnostic> explanations;
 
         // Declaration, name and call nodes map to the same symbol identity.
         // A missing entry denotes an unresolved name or a node without a symbol.
@@ -444,11 +520,19 @@ namespace mamba {
         struct return_choice { node_id when_true, when_false; };
         std::unordered_map<std::size_t, return_choice> constant_time_choices;
         std::set<std::size_t> constant_time_loops;
-        bool crypto_primitives = false;
-        // Only direct calls to the bundled math declarations have libm semantics.
-        bool hosted_math = false;
-        // Only the embedded library can supply segmented string consumers.
-        std::string_view text_library_source{};
+        // Indexed by the source declaration, shared by its specializations.
+        // Only authenticated declarations can assert facts used for code generation.
+        struct operation_contract {
+            std::string_view kind;
+            std::string_view argument;
+        };
+        std::unordered_multimap<std::size_t, operation_contract> operations;
+        std::string_view operation(source_span name, std::string_view kind) const {
+            const auto [first, last] = operations.equal_range(name.offset);
+            for (auto it = first; it != last; ++it)
+                if (it->second.kind == kind) return it->second.argument;
+            return {};
+        }
 
         // Native entry hooks are supplied only by the bundled library.
         std::optional<symbol_id> main_arguments;
@@ -482,7 +566,7 @@ namespace mamba {
         }
 
         // Keep the source binding for navigation, but use one storage identity
-        // for reads, writes, borrow checks and generated code.
+        // for reads, writes, access checks and generated code.
         [[nodiscard]] std::optional<symbol_id> symbol_for(node_id node) const {
             const auto binding = binding_for(node);
             if (!binding) return {};
@@ -581,7 +665,7 @@ namespace mamba {
         const binding_diagnostic* binding = nullptr;
     };
 
-    // Ordered by byte offset, then phase. Descriptions borrow the unmodified result.
+    // Ordered by byte offset, then phase. Descriptions refer to the unmodified result.
     [[nodiscard]] std::vector<diagnostic_view> diagnostics_for(const compilation_unit_result& result);
 
     [[nodiscard]] std::vector<detailed_diagnostic_view> detailed_diagnostics_for(const compilation_unit_result& result);
@@ -589,6 +673,7 @@ namespace mamba {
     namespace detail { struct closure_plan; struct allocation_summaries; }
 
     struct compilation_context {
+        std::map<std::string, exception_domain, std::less<>> error_sets;
         c_header_calls c_calls;
         std::vector<std::string> modules;
         std::string_view module(std::size_t index) const {
@@ -603,8 +688,6 @@ namespace mamba {
             symbol_id batch;
         };
         std::vector<loop_specialization> loop_specializations;
-        // Available only with the bundled collection and allocation semantics.
-        std::optional<std::size_t> vector_source;
         // Present only when native allocations participate in exception inference.
         std::optional<type_symbol> allocation_error;
         declaration_index declarations;
@@ -616,6 +699,8 @@ namespace mamba {
         // Each function occurs once. The source name indexes a representative
         // for namespace lookup, with the other entries keyed by linkage name.
         std::map<std::string, symbol_id, std::less<>> functions;
+        // Exact receiver keys for structural requirements implemented outside the type's namespace.
+        std::map<std::string, symbol_id, std::less<>> interface_extensions;
         std::map<std::string, std::vector<symbol_id>, std::less<>> overloads;
         std::vector<std::string> native_libraries; // First declaration order across input files.
         bool has_dynamic_imports = false;
@@ -642,7 +727,10 @@ namespace mamba {
         [[nodiscard]] decltype(functions)::const_iterator lookup_call(const namespace_scope& scope,
             std::string_view path, bool& ambiguous) const;
 
-        [[nodiscard]] std::vector<symbol_id> lookup_operators(const namespace_scope& scope, token_kind op, std::size_t arity, std::span<const type_symbol> operands) const;
+        [[nodiscard]] std::vector<symbol_id> lookup_operators(const namespace_scope& scope, token_kind op, std::size_t arity, std::span<const type_symbol> operands, std::set<std::string>* associated_lookups = nullptr) const;
+
+        [[nodiscard]] const namespace_scope* declaring_scope(type_symbol type) const;
+        void collect_associated_types(type_symbol type, std::vector<type_symbol>& types) const;
 
         [[nodiscard]] std::optional<symbol_id> lookup_extension(const namespace_scope& scope, type_symbol type,
             std::optional<std::size_t> scalar, std::string_view member, bool& ambiguous) const;
@@ -767,7 +855,7 @@ namespace mamba {
     [[nodiscard]] std::string describe_condition(const compilation_context& context, symbol_id id, const comparison_contract& condition);
     [[nodiscard]] std::string describe_contract(const compilation_context& context, symbol_id id, const comparison_contract& condition);
 
-    // Borrow immutable files until return. The context owns symbols, syntax and
+    // Use immutable files until return. The context owns symbols, syntax and
     // diagnostics in input order. Source spans still refer to the original bytes.
     // Functions participate in compilation-wide lookup. Variables are file-local.
     [[nodiscard]] compilation_context analyze_sources(

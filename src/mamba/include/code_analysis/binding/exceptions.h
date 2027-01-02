@@ -25,10 +25,14 @@ namespace mamba {
     }
 
     exception_range exception_pattern(const compilation_context& context, const compilation_unit_result& file, std::optional<node_id> pattern);
+    exception_domain exception_filter(const compilation_context& context, const compilation_unit_result& file, std::optional<node_id> pattern);
     std::int32_t exception_code(const compilation_context& context, exception_value value);
     std::string exception_name(const compilation_context& context, exception_value value);
 
-    enum class exception_property { name, type_name, member_name };
+    enum class exception_property { name, type_name, member_name, domain, code, message };
+    inline constexpr std::string_view exception_properties[] = { "name", "type_name", "member_name", "domain", "code", "message" };
+    // Empty for user-defined exceptions and members without a library description.
+    std::string_view exception_description(const compilation_context& context, exception_value value);
     std::string exception_text(const compilation_context& context, exception_value value, exception_property property);
     std::optional<exception_value> decode_exception(const compilation_context& context, std::int32_t code);
 
@@ -45,7 +49,8 @@ namespace mamba {
 
     namespace detail {
         // Effects of the operation itself, excluding evaluation of operands.
-        exception_set operation_exceptions(const compilation_context& context, const compilation_unit_result& file, node_id node, bool explicit_throw);
+        exception_domain operation_exceptions(const compilation_context& context, const compilation_unit_result& file, node_id node, bool explicit_throw);
+        std::string explain_noexcept(const compilation_context& context, const compilation_unit_result& file, node_id operand, bool nonthrowing);
         void plan_runtime_checks(compilation_context& context);
         void infer_exceptions(compilation_context& context, std::size_t worker_count = 0);
     }

@@ -59,7 +59,7 @@ fun main(): int {
 """)
 
     memory = Path(__file__).resolve().parents[3] / "stdlib/memory"
-    arena = (memory / "pages_provider.jvav").read_text().removeprefix("// jvav:target freestanding\n")
+    arena = (memory / "pages_provider.jvav").read_text().removeprefix("#if target.freestanding || target.wasm\n").removesuffix("#endif\n")
     run([arena + "\nfun arena_size(): usize = occupied.length * page_bytes\n", """
 import std.memory.allocator
 import std.memory.pages
@@ -81,7 +81,7 @@ fun main(): int {
     return 0
 }
 """])
-    disabled = (memory / "pages_disabled.jvav.in").read_text().removeprefix("// jvav:target freestanding\n")
+    disabled = (memory / "pages_disabled.jvav.in").read_text().removeprefix("#if target.freestanding || target.wasm\n").removesuffix("#endif\n")
     unavailable = """
 import std.memory.allocator
 fun main(): int {

@@ -9,22 +9,42 @@
 #include <stdexcept>
 
 namespace mamba {
-    definitions target_conditions(std::string_view machine, bool release) {
+    static definitions platform_conditions(std::string_view machine, bool provider, bool release) {
         const bool managed = machine == "jvm" || machine == "msil" || machine == "wasm";
         const bool shader = machine == "vulkan";
-        const auto native = managed || shader ? project_target{} : native_project_target(machine);
-        const bool provider = !managed && !shader && source_target_for(machine) == source_target::provider;
+        const auto native = managed || shader ? project_target{} : native_project_target(machine == "aarch64_bootstrap" ? "aarch64_darwin" : machine);
         const bool hosted = !managed && !shader && !provider && native.os != "uefi";
+        const bool mobile = hosted && (native.os == "ios" || native.os == "android");
         return {
             {"target.windows", hosted && native.os == "windows"}, {"target.linux", hosted && native.os == "linux"},
             {"target.darwin", hosted && native.os == "darwin"}, {"target.posix", hosted && native.os != "windows"},
             {"target.android", hosted && native.os == "android"}, {"target.ios", hosted && native.os == "ios"},
+            {"target.desktop", hosted && !mobile}, {"target.mobile", mobile},
             {"target.uefi", !provider && native.os == "uefi"},
             {"target.aarch64", native.arch == "aarch64"}, {"target.x86_64", native.arch == "x86_64"},
             {"target.jvm", machine == "jvm"}, {"target.msil", machine == "msil"}, {"target.wasm", machine == "wasm"}, {"target.vulkan", shader},
             {"target.hosted", hosted}, {"target.provider", provider}, {"target.freestanding", provider || native.os == "uefi"},
             {"target.debug", !release}, {"target.release", release}, {"target.allocation_failure", std::string("terminate")}
         };
+    }
+
+    definitions target_conditions(std::string_view machine, bool release) {
+        const bool provider = machine != "jvm" && machine != "msil" && source_target_for(machine) == source_target::provider;
+        return platform_conditions(machine, provider, release);
+    }
+
+    definitions library_conditions(source_target target, bool propagate_allocation_failure) {
+        // source_target already accounts for the stream provider and managed backends.
+        // Do not remap it through the build host when indexing another platform.
+        static constexpr std::string_view machines[] = {
+            "aarch64_linux", "x86_64_linux", "aarch64_darwin", "x86_64_darwin",
+            "aarch64_android", "x86_64_android", "aarch64_ios", "x86_64_uefi",
+            "x86_64_windows", "provider", "vulkan", "wasm", "aarch64_windows"
+        };
+        static_assert(std::size(machines) == source_target_count);
+        auto flags = platform_conditions(machines[static_cast<unsigned>(target)], target == source_target::provider, false);
+        if (propagate_allocation_failure) flags["target.allocation_failure"] = std::string("propagate");
+        return flags;
     }
 
     bool condition_name(std::string_view name) {
@@ -216,6 +236,10 @@ namespace mamba {
         if (!values.emplace(name, std::move(value)).second) throw std::invalid_argument(language(msg::condition_duplicate, name));
     }
 
+    bool evaluate_condition(std::string_view text, const definitions& values, const language_pack& language) {
+        return expression(text, values, language).condition();
+    }
+
     conditional_source select_branches(std::string_view source, const definitions& initial, const language_pack& language) {
         conditional_source result;
         if (!source.contains('#')) return result;
@@ -260,7 +284,7 @@ namespace mamba {
                     if (keyword == "if") {
                         stack.push_back({line, offset, active, false, false});
                         active = false;
-                        if (stack.back().parent_active) active = expression(tail, values, language).condition();
+                        if (stack.back().parent_active) active = evaluate_condition(tail, values, language);
                         stack.back().taken = active;
                     } else if (keyword == "elif" || keyword == "else") {
                         if (stack.empty() || stack.back().seen_else) {
@@ -271,7 +295,7 @@ namespace mamba {
                             group.seen_else = keyword == "else";
                             if (group.seen_else) expression(tail, values, language).require_end();
                             if (group.parent_active && !group.taken) {
-                                active = group.seen_else || expression(tail, values, language).condition();
+                                active = group.seen_else || evaluate_condition(tail, values, language);
                                 group.taken = active;
                             }
                         }

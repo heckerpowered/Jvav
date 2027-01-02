@@ -1,4 +1,5 @@
 #include <code_analysis/compilation.h>
+#include <library_roles.h>
 #include <messages.h>
 
 #include <algorithm>
@@ -7,6 +8,9 @@
 #include <utility>
 
 namespace mamba::machine {
+    constinit const std::string_view write_mode_type = library_roles::write_mode;
+    constinit const std::string_view operation_type = library_roles::operation;
+
     namespace {
         struct invalid_declaration {};
 

@@ -1,4 +1,4 @@
-"""Borrowed slots, destructive iteration and the lifetime of partitioned spans."""
+"""Element references, destructive iteration and the lifetime of partitioned spans."""
 
 
 def verify(run, reject):

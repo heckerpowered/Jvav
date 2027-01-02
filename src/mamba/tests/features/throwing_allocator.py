@@ -141,6 +141,29 @@ fun exercise(): int {
 """)
     run(fault + """
 fun exercise(): int {
+    val table = hash_map<string, int, pool<map_entry<string, int>>, pool<usize>>(pool<map_entry<string, int>>(1), pool<usize>(2))
+    table.reserve(1)
+    blocked = 1
+    if (!table.put("", 1) || table.put("", 2)) return 1
+    val it = table.iterator()
+    try { discard table.put("next", 3); return 2 } catch (fault.denied) {}
+    if (!it.has_next() || table.size() != 1 || table[""] != 2 || table.contains("next")) return 3
+    blocked = 0
+    if (!table.put("next", 4) || !table.remove("")) return 4
+    if (table.put("next", 5) || table.size() != 1 || table["next"] != 5) return 5
+    if (!table.put("", 6) || table.size() != 2 || table[""] != 6) return 6
+    blocked = 2
+    try { table.reserve(128); return 7 } catch (fault.denied) {}
+    if (table.size() != 2 || table["next"] != 5 || table[""] != 6) return 8
+    blocked = 0
+    table.clear()
+    table.reserve(0)
+    if (!table.put("next", 9) || table["next"] != 9) return 9
+    return 0
+}
+""")
+    run(fault + """
+fun exercise(): int {
     val ordered = map<int, int, pool<tree_node<int, int>>>(pool<tree_node<int, int>>(1))
     val flat = flat_set<int, pool<map_entry<int, bool>>>(pool<map_entry<int, bool>>(1))
     ordered[3] = 42

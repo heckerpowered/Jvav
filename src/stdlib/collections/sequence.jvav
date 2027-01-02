@@ -1,5 +1,6 @@
 namespace std.collections.sequence
 
+import std.detail.optimization
 import std.collections
 import std.algorithm
 import std.runtime
@@ -29,13 +30,24 @@ struct unary_function<T, R> {
     }
 }
 
+/** A lazy projection retaining the source cursor and the concrete transform. */
+using transforming_sequence<T, U, I, F> = sequence<U, map_cursor<T, U, I, F>>
+
+/** A lazy selection retaining the source cursor, predicate and at most one match. */
+using filtering_sequence<T, I, P> = sequence<T, filter_cursor<T, I, P>>
+
 /**
  * A lazy traversal described by an initial value cursor. Each iterator() call
  * copies the cursor and starts an independent traversal. Custom cursors must
  * copy their position by value. Never supply a shared, mutable class iterator.
+ *
+ * A cursor may provide view fun exact_remaining(): usize? to let a collector
+ * reserve storage. Return the remaining item count or null when unknown.
+ * The query must not advance the cursor, probe the source or run callbacks.
  */
 struct sequence<T, I>(private val initial: I) : iterable<T> {
     fun iterator(): I = this.initial
+    fun sequence_view(): sequence<T, I> = this
 
     /** Returns null on exhaustion. Stops as soon as the requested item is available. */
     fun element_at(index: usize): T? {
@@ -50,18 +62,18 @@ struct sequence<T, I>(private val initial: I) : iterable<T> {
     }
 
     /** Accumulates values lazily. Each traversal starts by emitting initial. */
-    fun running_fold<U, F: (U, T) -> U>(initial: U, combine: F) {
+    nodiscard fun running_fold<U, F: (U, T) -> U>(initial: U, combine: F) {
         if constexpr (typeof(F) == typeof((U, T) -> U)) {
             return cumulative(this, initial, binary_function<U, T, U>(combine))
         } else return cumulative(this, initial, combine)
     }
 
     /** Emits adjacent pairs, retaining at most one previous element. */
-    fun zip_with_next(): sequence<pair<T, T>, adjacent_cursor<T, I>> =
+    nodiscard fun zip_with_next(): sequence<pair<T, T>, adjacent_cursor<T, I>> =
         sequence<pair<T, T>, adjacent_cursor<T, I>>(adjacent_cursor<T, I>(this.initial, null))
 
     /** Stores the predicate and tests values on demand, as in filter { it > 0 }. */
-    fun filter<P: (T) -> bool>(predicate: P) {
+    nodiscard fun filter<P: (T) -> bool>(predicate: P) {
         if constexpr (typeof(P) == typeof((T) -> bool)) {
             return this.filter_by(unary_function<T, bool>(predicate))
         } else {
@@ -70,11 +82,11 @@ struct sequence<T, I>(private val initial: I) : iterable<T> {
     }
 
     /** Stores a callable struct by value and calls it once per examined item. */
-    fun filter_by<P>(predicate: P): sequence<T, filter_cursor<T, I, P>> =
+    nodiscard fun filter_by<P>(predicate: P): filtering_sequence<T, I, P> =
         sequence<T, filter_cursor<T, I, P>>(filter_cursor<T, I, P>(this.initial, predicate, null))
 
     /** Transforms each requested item. Calling has_next alone does not run this transform. */
-    fun map<U, F: (T) -> U>(transform: F) {
+    nodiscard fun map<U, F: (T) -> U>(transform: F) {
         if constexpr (typeof(F) == typeof((T) -> U)) {
             return this.map_by<U, unary_function<T, U>>(unary_function<T, U>(transform))
         } else {
@@ -83,89 +95,89 @@ struct sequence<T, I>(private val initial: I) : iterable<T> {
     }
 
     /** Supplies the result type U and a concrete callable F, without function erasure. */
-    fun map_by<U, F>(transform: F): sequence<U, map_cursor<T, U, I, F>> =
+    nodiscard fun map_by<U, F>(transform: F): transforming_sequence<T, U, I, F> =
         sequence<U, map_cursor<T, U, I, F>>(map_cursor<T, U, I, F>(this.initial, transform))
 
     /** Yields at most count items. Zero never probes the source. */
-    fun take(count: usize): sequence<T, take_cursor<T, I>> =
+    nodiscard fun take(count: usize): sequence<T, take_cursor<T, I>> =
         sequence<T, take_cursor<T, I>>(take_cursor<T, I>(this.initial, count))
 
     /** Skips items only when the result is traversed. */
-    fun drop(count: usize): sequence<T, drop_cursor<T, I>> =
+    nodiscard fun drop(count: usize): sequence<T, drop_cursor<T, I>> =
         sequence<T, drop_cursor<T, I>>(drop_cursor<T, I>(this.initial, count))
 
     /** Stops permanently at the first failed test, consuming that item. */
-    fun take_while<P: (T) -> bool>(predicate: P) {
+    nodiscard fun take_while<P: (T) -> bool>(predicate: P) {
         if constexpr (typeof(P) == typeof((T) -> bool)) {
             return prefix(this, unary_function<T, bool>(predicate), false)
         } else return prefix(this, predicate, false)
     }
 
     /** Skips the longest matching prefix. The first nonmatch is yielded. */
-    fun drop_while<P: (T) -> bool>(predicate: P) {
+    nodiscard fun drop_while<P: (T) -> bool>(predicate: P) {
         if constexpr (typeof(P) == typeof((T) -> bool)) {
             return prefix(this, unary_function<T, bool>(predicate), true)
         } else return prefix(this, predicate, true)
     }
 
     /** Passes the zero-based index before the item. */
-    fun map_indexed<U, F: (usize, T) -> U>(transform: F) {
+    nodiscard fun map_indexed<U, F: (usize, T) -> U>(transform: F) {
         if constexpr (typeof(F) == typeof((usize, T) -> U)) {
             return indexed<U, T, I, binary_function<usize, T, U>>(this, binary_function<usize, T, U>(transform))
         } else return indexed<U, T, I, F>(this, transform)
     }
 
     /** Drops absent results and evaluates the transform once per input. */
-    fun map_not_null<R, F: (T) -> R>(transform: F) = present_items(this.map<R, F>(transform))
+    nodiscard fun map_not_null<R, F: (T) -> R>(transform: F) = present_items(this.map<R, F>(transform))
 
     /** Joins successive inner traversals, exhausting each before requesting the next. */
-    fun flatten() {
+    nodiscard fun flatten() {
         if constexpr (requires { flatten_items(this) }) return flatten_items(this)
         else return flatten_vectors(this)
     }
 
-    fun flat_map<R, F: (T) -> R>(transform: F) = this.map<R, F>(transform).flatten()
+    nodiscard fun flat_map<R, F: (T) -> R>(transform: F) = this.map<R, F>(transform).flatten()
 
     /** Ends with the shorter input. Probes the left iterator first. */
-    fun zip<U, J>(other: sequence<U, J>): sequence<pair<T, U>, zip_cursor<T, U, I, J>> =
+    nodiscard fun zip<U, J>(other: sequence<U, J>): sequence<pair<T, U>, zip_cursor<T, U, I, J>> =
         sequence<pair<T, U>, zip_cursor<T, U, I, J>>(zip_cursor<T, U, I, J>(this.initial, other.iterator()))
 
     /** Does not probe the second input until the first is exhausted. */
-    fun concat<J>(other: sequence<T, J>): sequence<T, concat_cursor<T, I, J>> =
+    nodiscard fun concat<J>(other: sequence<T, J>): sequence<T, concat_cursor<T, I, J>> =
         sequence<T, concat_cursor<T, I, J>>(concat_cursor<T, I, J>(this.initial, other.iterator()))
 
     /** Keeps the first occurrence of each hashable value. */
-    fun distinct() = this.distinct_by { it }
+    nodiscard fun distinct() = this.distinct_by { it }
 
     /** Remembers one key per distinct value encountered on this traversal. */
-    fun distinct_by<K, F: (T) -> K>(key: F) {
+    nodiscard fun distinct_by<K, F: (T) -> K>(key: F) {
         if constexpr (typeof(F) == typeof((T) -> K)) {
             return by_key<K, T, I, unary_function<T, K>>(this, unary_function<T, K>(key))
         } else return by_key<K, T, I, F>(this, key)
     }
 
     /** Returns independent chunks, including any final short chunk. */
-    fun chunked(size: usize) = this.windowed(size, size, true)
+    nodiscard fun chunked(size: usize) = this.windowed(size, size, true)
 
     /** Returns complete sliding windows with stride one. */
-    fun windowed(size: usize) = this.windowed(size, 1, false)
-    fun windowed(size: usize, step: usize) = this.windowed(size, step, false)
+    nodiscard fun windowed(size: usize) = this.windowed(size, 1, false)
+    nodiscard fun windowed(size: usize, step: usize) = this.windowed(size, step, false)
 
     /** Emits a snapshot at each start less than the input length when partial is true.
      * A zero size or step stops execution. */
-    fun windowed(size: usize, step: usize, partial: bool): sequence<vector<T>, window_cursor<T, I>> {
+    nodiscard fun windowed(size: usize, step: usize, partial: bool): sequence<vector<T>, window_cursor<T, I>> {
         if (size == 0 || step == 0) fastfail()
         return sequence<vector<T>, window_cursor<T, I>>(window_cursor<T, I>(this.initial, size, step, partial, null, false))
     }
 
     /** Defers the full stable sort until the first probe of each traversal. */
-    fun sorted() = buffered(this, natural_order<T>(false))
+    nodiscard fun sorted() = buffered(this, natural_order<T>(false))
 
     /** Reads the entire source on the first probe and visits it backwards. */
-    fun reversed() = buffered(this, natural_order<T>(true))
+    nodiscard fun reversed() = buffered(this, natural_order<T>(true))
 
     /** Stable order with one key evaluation per input item on each traversal. */
-    fun sorted_by<K, F: (T) -> K>(key: F) {
+    nodiscard fun sorted_by<K, F: (T) -> K>(key: F) {
         if constexpr (typeof(F) == typeof((T) -> K)) {
             return buffered(this, erased_key_order<T, K>(unary_function<T, K>(key)))
         } else return buffered(this, key_order<T, F>(key))
@@ -266,8 +278,13 @@ struct sequence<T, I>(private val initial: I) : iterable<T> {
             val count = reserve_for<T, I>(items, this.initial)
             if (count != 0) {
                 var cursor = this.iterator()
-                if constexpr (is_integer<T>()) items.collect_integers(cursor, count)
-                else for (var i: usize = 0; i < count; i += 1) items.push_back(cursor.next())
+                if constexpr (is_trivially_copyable<T>()) {
+                    items.collect_prefix(cursor, count)
+                    if (items.size() < count) return items
+                }
+                // Preserve the final probe, including invalidation after the
+                // last callback, and keep reading if a hint was too small.
+                while (cursor.has_next()) items.push_back(cursor.next())
                 return items
             }
         }
@@ -330,13 +347,21 @@ struct filter_cursor<T, I, P>(friend(fold_filtered_map) private var source: I, f
 }
 
 /** A value cursor that transforms items as next requests them. */
-struct map_cursor<T, U, I, F>(friend(counted_length, fold_filtered_map) private var source: I, friend(fold_filtered_map) private val transform: F) {
+struct map_cursor<T, U, I, F>(friend(can_drain_left, fold_filtered_map) private var source: I, friend(fold_filtered_map) private val transform: F) {
+    inline view fun exact_remaining(): usize? = remaining_count(this.source)
+
     mut fun has_next(): bool = this.source.has_next()
     mut fun next(): U = (this.transform)(this.source.next())
 }
 
 /** A bounded value cursor. Reading past the end stops execution. */
 struct take_cursor<T, I>(private var source: I, private var remaining: usize) {
+    inline view fun exact_remaining(): usize? {
+        if (this.remaining == 0) return 0
+        val count = remaining_count(this.source) ?: return null
+        return count < this.remaining ? count : this.remaining
+    }
+
     mut fun has_next(): bool = this.remaining > 0 && this.source.has_next()
     mut fun next(): T {
         if (!this.has_next()) fastfail()
@@ -348,6 +373,12 @@ struct take_cursor<T, I>(private var source: I, private var remaining: usize) {
 /** Copies share the vector and keep independent positions. */
 struct vector_cursor<T, A>(private val source: vector<T, A>, private var index: usize,
                            private val revision: usize) {
+    inline view fun exact_remaining(): usize? {
+        if (this.source.version() != this.revision) return null
+        val count = this.source.size()
+        return this.index < count ? count - this.index : 0
+    }
+
     view fun has_next(): bool {
         if (this.source.version() != this.revision) fastfail()
         return this.index < this.source.size()
@@ -361,16 +392,23 @@ struct vector_cursor<T, A>(private val source: vector<T, A>, private var index: 
     }
 }
 
+private fun vector_sequence<T, A>(source: vector<T, A>): sequence<T, vector_cursor<T, A>> =
+    sequence<T, vector_cursor<T, A>>(vector_cursor<T, A>(source, 0, source.version()))
+
 /**
  * Keeps the vector alive without copying its elements. The version is captured
  * now. Structural edits invalidate this sequence and its cursors. Replacing an
  * element is visible until that element has been read or buffered.
  */
-fun vector<T, A>.as_sequence<T, A>(): sequence<T, vector_cursor<T, A>> =
-    sequence<T, vector_cursor<T, A>>(vector_cursor<T, A>(this, 0, this.version()))
+fun vector<T, A>.as_sequence<T, A>(): sequence<T, vector_cursor<T, A>> = vector_sequence(this)
 
 /** A counted integer cursor that does not require a backing collection. */
-struct int_cursor(friend(counted_length) private var current: int, friend(counted_length) private val end: int) {
+struct int_cursor(private var current: int, private val end: int) {
+    inline view fun exact_remaining(): usize? {
+        if (this.current >= this.end) return 0
+        return (this.end as int64 - this.current as int64) as usize
+    }
+
     view fun has_next(): bool = this.current < this.end
     mut fun next(): int {
         if (!this.has_next()) fastfail()
@@ -380,21 +418,17 @@ struct int_cursor(friend(counted_length) private var current: int, friend(counte
     }
 }
 
-// Only a counted source and length-preserving maps can reserve without
-// probing a cursor or invoking its callback ahead of traversal.
-private fun mapped<T, U, I, F>(cursor: view map_cursor<T, U, I, F>): bool = true
-
-private inline fun counted_length<I>(cursor: view I): usize {
-    if constexpr (typeof(I) == typeof(int_cursor)) {
-        if (cursor.current >= cursor.end) return 0
-        return (cursor.end as int64 - cursor.current as int64) as usize
-    } else if constexpr (requires { mapped(cursor) }) {
-        return counted_length(cursor.source)
-    } else return 0
+// A hint never replaces traversal. In particular, dropping all the items
+// can still run a transform even though the result is empty.
+private inline fun remaining_count<I>(cursor: view I): usize? {
+    if constexpr (requires { cursor.exact_remaining() }) {
+        if constexpr (typeof(cursor.exact_remaining()) == typeof(usize?)) return cursor.exact_remaining()
+        else return null
+    } else return null
 }
 
 private inline fun reserve_for<T, I>(items: mut vector<T>, cursor: view I): usize {
-    val count = counted_length(cursor)
+    val count = remaining_count(cursor) ?: 0
     // Keep normal incremental growth for very large sources, whose
     // callbacks might stop early. Otherwise match push_back capacity.
     if (count == 0 || count > 1048576 / sizeof(T)) return 0
@@ -408,18 +442,29 @@ private inline fun reserve_for<T, I>(items: mut vector<T>, cursor: view I): usiz
 fun range(first: int, end: int): sequence<int, int_cursor> =
     sequence<int, int_cursor>(int_cursor(first, end))
 
-/** Creates a fresh iterator per traversal, including for collections with shared class iterators. */
+/** Starts an independent traversal even when copies of a class iterator share a position. */
 concept interface sequence_source<T> {
     type Cursor: iterator<T>
     fun iterator(): Cursor
 
-    fun sequence_view(): sequence<T, source_cursor<T, Self, Cursor>> =
-        sequence<T, source_cursor<T, Self, Cursor>>(source_cursor<T, Self, Cursor>(this, null))
+    fun sequence_view() {
+        // A fixed array stays in its owner's storage. Its value cursor holds a span.
+        if constexpr (is_fixed_array<Self>()) return sequence<T, Cursor>(this.iterator())
+        else if constexpr (requires { vector_sequence(this) }) return vector_sequence(this)
+        else return sequence<T, source_cursor<T, Self, Cursor>>(source_cursor<T, Self, Cursor>(this, null))
+    }
 }
 
 fun S.as_sequence<S>() where S is sequence_source = this.sequence_view()
 
 struct source_cursor<T, S, I>(private val source: S, private var current: I?) {
+    inline view fun exact_remaining(): usize? {
+        // Do not create an iterator just to estimate the allocation.
+        if (this.current.has_value) return remaining_count(this.current!!)
+        if constexpr (is_array<S>()) return this.source.length as usize
+        else return null
+    }
+
     mut fun has_next(): bool {
         // A class iterator updates its own position. Only a value cursor
         // needs to be written back after each advance.
@@ -444,6 +489,11 @@ struct source_cursor<T, S, I>(private val source: S, private var current: I?) {
 }
 
 struct drop_cursor<T, I>(private var source: I, private var remaining: usize) {
+    inline view fun exact_remaining(): usize? {
+        val count = remaining_count(this.source) ?: return null
+        return count > this.remaining ? count - this.remaining : 0
+    }
+
     mut fun has_next(): bool {
         while (this.remaining > 0 && this.source.has_next()) {
             discard this.source.next()
@@ -500,6 +550,8 @@ private fun indexed<U, T, I, F>(s: sequence<T, I>, transform: F): sequence<U, in
     sequence<U, indexed_cursor<T, U, I, F>>(indexed_cursor<T, U, I, F>(s.iterator(), transform, 0))
 
 struct indexed_cursor<T, U, I, F>(private var source: I, private val transform: F, private var index: usize) {
+    inline view fun exact_remaining(): usize? = remaining_count(this.source)
+
     mut fun has_next(): bool = this.source.has_next()
     mut fun next(): U {
         val value = (this.transform)(this.index, this.source.next())
@@ -526,6 +578,12 @@ struct present_cursor<T, I>(private var source: I, private var pending: T?) {
 }
 
 struct zip_cursor<T, U, I, J>(private var left: I, private var right: J) {
+    inline view fun exact_remaining(): usize? {
+        val a = remaining_count(this.left) ?: return null
+        val b = remaining_count(this.right) ?: return null
+        return a < b ? a : b
+    }
+
     mut fun has_next(): bool = this.left.has_next() && this.right.has_next()
     mut fun next(): pair<T, U> {
         if (!this.has_next()) fastfail()
@@ -535,12 +593,21 @@ struct zip_cursor<T, U, I, J>(private var left: I, private var right: J) {
 
 private fun concatenated_ranges<I, J>(start: sequence<int, concat_cursor<int, I, J>>): bool = true
 
+// Splitting a fold also skips later probes of the exhausted left side.
+// Only integer ranges and their projections have that guarantee. An
+// exact count alone says nothing about invalidation or probe effects.
+private fun mapped<T, U, I, F>(cursor: view map_cursor<T, U, I, F>): bool = true
+
+private inline fun can_drain_left<I>(cursor: view I): bool {
+    if constexpr (typeof(I) == typeof(int_cursor)) return cursor.has_next()
+    else if constexpr (requires { mapped(cursor) }) return can_drain_left(cursor.source)
+    else return false
+}
+
 private inline fun fold_concat<I, J, U, F>(start: view concat_cursor<int, I, J>, initial: U, combine: F): U {
     var it = start
     var result = initial
-    // Once a counted left side ends, subsequent probes cannot produce
-    // more items. Keep custom cursors on their ordinary probing path.
-    if (counted_length(it.left) != 0) {
+    if (can_drain_left(it.left)) {
         while (it.left.has_next()) result = combine(result, it.left.next())
         while (it.right.has_next()) result = combine(result, it.right.next())
     } else {
@@ -550,6 +617,13 @@ private inline fun fold_concat<I, J, U, F>(start: view concat_cursor<int, I, J>,
 }
 
 struct concat_cursor<T, I, J>(friend(fold_concat) private var left: I, friend(fold_concat) private var right: J) {
+    inline view fun exact_remaining(): usize? {
+        val a = remaining_count(this.left) ?: return null
+        val b = remaining_count(this.right) ?: return null
+        if (b > usize.max_value - a) return null
+        return a + b
+    }
+
     mut fun has_next(): bool = this.left.has_next() || this.right.has_next()
     mut fun next(): T {
         if (this.left.has_next()) return this.left.next()

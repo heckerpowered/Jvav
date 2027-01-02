@@ -1,6 +1,7 @@
 namespace std.algorithm
 
 import std.collections
+import std.math
 import std.math.random
 import std.memory
 import std.memory.allocator
@@ -109,10 +110,14 @@ fun rotate<C>(items: mut C, count: usize) {
 
 /** Fisher-Yates shuffle for simulation. Pass the returned state to the next call.
  * The range must fit in uint32. Zero selects the same stream as one. */
-fun shuffle<C>(items: mut C, seed: uint32): uint32 {
+fun shuffle<C, S>(items: mut C, seed: S): uint32 where is_integer<S>() {
     var n = extent(items)
     if (n > uint32.max_value) fastfail()
-    var state = seed
+    var state: uint32 = 0
+    if constexpr (is_literal(seed)) {
+        if (seed as uint64 > uint32.max_value as uint64) fastfail()
+        state = seed as uint32
+    } else state = seed
     while (n > 1) {
         // xorshift32 visits the nonzero words. Reject the incomplete last block.
         val bound = n as uint32
@@ -122,6 +127,71 @@ fun shuffle<C>(items: mut C, seed: uint32): uint32 {
         exchange_at(items, n, ((state - 1) % bound) as usize)
     }
     return state
+}
+
+/** Shuffles in place using the caller's engine. An empty or singleton range consumes no words. */
+fun shuffle<C, E: random_source>(items: mut C, engine: mut E) {
+    var n = extent(items)
+    while (n > 1) {
+        val index = engine.below(n as uint64) as usize
+        n -= 1
+        exchange_at(items, n, index)
+    }
+}
+
+/** Returns the value at a uniformly selected position. Requires a nonempty indexed range. */
+fun choice<C, E: random_source>(items: view C, engine: mut E) {
+    val n = extent(items)
+    if (n == 0) fastfail()
+    return element_at(items, engine.below(n as uint64) as usize)
+}
+
+private fun integer_weight_index<W, E: random_source>(weights: view W, n: usize, engine: mut E): usize {
+    var total: uint64 = 0
+    for (var i: usize = 0; i < n; i += 1) {
+        val weight = element_at(weights, i)
+        if (weight < 0 || weight as uint64 > uint64.max_value - total) fastfail()
+        total += weight as uint64
+    }
+    var ticket = engine.below(total)
+    for (var i: usize = 0; i < n; i += 1) {
+        val weight = element_at(weights, i) as uint64
+        if (ticket < weight) return i
+        ticket -= weight
+    }
+    fastfail()
+}
+
+private fun real_weight_index<W, E: random_source>(weights: view W, n: usize, engine: mut E): usize {
+    // Scale before summing so even multiple maximum finite weights are valid.
+    var largest = 0.0
+    for (var i: usize = 0; i < n; i += 1) {
+        val weight = element_at(weights, i) as double
+        if (!is_finite(weight) || weight < 0.0) fastfail()
+        if (weight > largest) largest = weight
+    }
+    if (largest == 0.0) fastfail()
+    var total = 0.0
+    for (var i: usize = 0; i < n; i += 1) total += element_at(weights, i) as double / largest
+    val ticket = engine.next_double(0.0, total)
+    var cumulative = 0.0
+    for (var i: usize = 0; i < n; i += 1) {
+        cumulative += element_at(weights, i) as double / largest
+        if (ticket < cumulative) return i
+    }
+    fastfail()
+}
+
+/** Selects a value in proportion to its weight. Both ranges must have the same nonzero size.
+ * Weights must be finite and nonnegative with at least one positive entry. Integer weights
+ * up to 64 bits use exact sampling and their sum must fit in uint64. */
+fun weighted_choice<C, W, E: random_source>(items: view C, weights: view W, engine: mut E) {
+    val n = extent(items)
+    if (n == 0 || extent(weights) != n) fastfail()
+    constexpr val weight = typeof(element_at(weights, 0))
+    if constexpr (weight.kind == "integer" && weight.bit_width <= 64) {
+        return element_at(items, integer_weight_index(weights, n, engine))
+    } else return element_at(items, real_weight_index(weights, n, engine))
 }
 
 private fun sift_down<C>(items: mut C, start: usize, end: usize) {
@@ -168,7 +238,7 @@ private fun sort_prefix<C>(items: mut C, prefix_size: usize, size: usize) {
 }
 
 // Integer vectors cannot run user code while comparing or moving values.
-// Borrow their contiguous range once and move a single hole down each heap.
+// Obtain a view of their contiguous range once and move a single hole down each heap.
 private inline fun sift_integer<T>(items: span<T>, start: usize, end: usize, value: value T) {
     var root = start
     while (root < end / 2) {
@@ -465,14 +535,14 @@ private inline fun order_word<T>(value: value T): uint64 {
     else return value as uint64
 }
 
-private inline fun radix_key<Indirect: bool, T, K>(value: value T, keys: span<K>): uint64 {
+private inline fun radix_key<val Indirect: bool, T, K>(value: value T, keys: span<K>): uint64 {
     if constexpr (Indirect) return order_word(keys[value as usize])
     else return order_word(value)
 }
 
 // Stable low-to-high byte passes. For sort_by the records are original
 // indices into the once-evaluated keys. Skip bytes common to every key.
-private fun radix_sort<Indirect: bool, T, K>(items: span<T>, keys: span<K>) {
+private fun radix_sort<val Indirect: bool, T, K>(items: span<T>, keys: span<K>) {
     val n = items.length
     val first = order_word(keys[0])
     var varying: uint64 = 0
@@ -631,16 +701,23 @@ fun equal_range<C, T>(items: view C, value: T): pair<usize, usize> =
     pair<usize, usize>(lower_bound(items, value), upper_bound(items, value))
 
 /** Selects count uniformly distributed distinct positions, preserving input order. */
-fun sample<T, A>(items: vector<T, A>, count: usize, seed: uint64): vector<T> {
-    var engine = random_engine(seed)
-    val result = vector<T>()
-    var remaining = items.size()
+fun sample<C, S>(items: view C, count: usize, seed: S) where is_integer<S>() {
+    var initial: uint64 = 0
+    if constexpr (is_literal(seed)) initial = seed as uint64
+    else initial = seed
+    var engine = random_engine(initial)
+    return sample(items, count, engine)
+}
+
+/** Copies up to count distinct positions into a new vector in source order. */
+fun sample<C, E: random_source>(items: view C, count: usize, engine: mut E) {
+    val result = vector<typeof(element_at(items, 0))>()
+    var remaining = extent(items)
     var needed = count < remaining ? count : remaining
     result.reserve(needed)
-    for (item in items) {
-        if (needed == 0) break
+    for (var i: usize = 0; needed != 0; i += 1) {
         if (engine.below(remaining as uint64) < needed as uint64) {
-            result.push_back(item)
+            result.push_back(element_at(items, i))
             needed -= 1
         }
         remaining -= 1

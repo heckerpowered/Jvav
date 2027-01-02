@@ -1,4 +1,5 @@
 #include <code_analysis/binding/evaluation.h>
+#include <code_analysis/flow/lowering.h>
 #include <code_analysis/binding/construction.h>
 #include <code_analysis/parser/syntax_children.h>
 #include <code_analysis/binding/templates.h>
@@ -151,7 +152,7 @@ namespace mamba::detail {
                 if (std::holds_alternative<fold_marker>(node.value)) return invalid(span, invalid_pack::reason::fold);
                 if (auto* call = std::get_if<call_expression>(&node.value)) {
                     arguments(call->template_arguments, true);
-                    if (call->implicit_receiver) call->implicit_receiver->argument = copy(call->implicit_receiver->argument);
+                    if (call->implicit_receiver) call->implicit_receiver = copy(*call->implicit_receiver);
                     arguments(call->arguments, false);
                 } else if (auto* array = std::get_if<array_expression>(&node.value)) {
                     arguments(array->elements, false);
@@ -271,12 +272,15 @@ namespace mamba::detail {
         return copy;
     }
 
-    constant_value template_registry::evaluate_constant(const compilation_unit_result& file, node_id expression) {
+    constant_value template_registry::evaluate_constant(const compilation_unit_result& file, node_id expression, const constant_iteration* iteration) {
         // An imported predicate can be needed before the normal queue drains.
         // Appending to any active caller's syntax vector would invalidate its binder.
         const auto& tree = file.syntax.tree;
         const auto start = tree[expression].span.offset;
-        evaluating_files.push_back(file.scope.file_index);
+        // Constraints bind an independent copy of their expression nodes.
+        // They share the namespace index, but not the owner's syntax vector.
+        const bool active = published || &file == &context.files[file.scope.file_index];
+        if (active) evaluating_files.push_back(file.scope.file_index);
         for (auto i = expression.index + 1; i && !pending.empty();) {
             const node_id node{ --i };
             if (tree[node].span.offset < start) break;
@@ -291,13 +295,48 @@ namespace mamba::detail {
             pending.erase(found);
             bind_body(std::move(next));
         }
-        evaluating_files.pop_back();
-        if (checks) {
-            auto result = probe_constant(context, file, expression);
-            if (std::holds_alternative<std::monostate>(result)) checks->incomplete = true;
-            return result;
+        // An initializer can reach an ordinary constructor or a collection
+        // method indirectly. Wait until the interpreter has unwound before
+        // appending the missing body, then retry with a fresh heap.
+        constant_value result;
+        for (;;) {
+            bind_projections();
+            std::optional<symbol_id> missing;
+            result = checks ? probe_constant(context, file, expression, &missing, iteration) : template_constant(context, file, expression, &missing, iteration);
+            if (!missing) break;
+            // A lazy cursor may call a lambda before closure publication.
+            // Its body is already bound, so lowering needs no new syntax.
+            if (context.function_syntax(*missing).is_lambda) {
+                auto& owner = context.files[missing->file_index];
+                const auto declaration = std::get<function_symbol>(context[*missing].value).declaration;
+                if (owner.flow_for(declaration)) break;
+                lower_function(owner, owner.syntax.tree.nodes, declaration);
+                continue;
+            }
+            if (std::ranges::contains(evaluating_files, missing->file_index)) break;
+            const auto found = std::ranges::find(pending, *missing, &request::instance);
+            if (found == pending.end()) {
+                // An ordinary iterator, constructor or destructor can live in
+                // a later file. The normal binding pass skips completed flows.
+                if (!iteration || !published || !owners.contains(missing->file_index)) break;
+                auto& binding = *owners.at(missing->file_index);
+                auto& unit = binding.semantics.file;
+                const auto root = std::get<function_symbol>(context[*missing].value).declaration;
+                const auto member = std::ranges::find_if(binding.deferred_members, [&](member_range m) { return m.root.index == root.index; });
+                if (member == binding.deferred_members.end() || unit.flow_for(root)) break;
+                evaluating_files.push_back(missing->file_index);
+                binding.analyze_member(unit.syntax.tree.nodes, *member);
+                evaluating_files.pop_back();
+                if (!unit.flow_for(root)) break;
+                continue;
+            }
+            auto next = std::move(*found);
+            pending.erase(found);
+            bind_body(std::move(next));
         }
-        return template_constant(context, file, expression);
+        if (active) evaluating_files.pop_back();
+        if (checks && std::holds_alternative<std::monostate>(result)) checks->incomplete = true;
+        return result;
     }
 
     bool template_registry::resolve_result(symbol_id id, bool for_evaluation) {
@@ -371,7 +410,10 @@ namespace mamba::detail {
                 file.expressions.reserve(size);
             }
         }
-        bind_pending();
+        do {
+            bind_pending();
+            bind_projections();
+        } while (!pending.empty());
         while (!deferred_copies.empty()) {
             for (const auto type : required_copies(context)) {
                 auto request = deferred_copies.extract(type);

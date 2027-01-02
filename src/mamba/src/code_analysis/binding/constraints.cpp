@@ -54,7 +54,7 @@ namespace mamba::detail {
             };
             for (const auto& p : decl.patterns) {
                 unique(p.spelling);
-                if ((p.value_type && decl.structural) || p.pack || p.integer_literal || lookup_type(p.spelling.text(owner.source)) != error)
+                if ((p.annotation && decl.structural) || p.pack || p.integer_literal || lookup_type(p.spelling.text(owner.source)) != error)
                     file.binding_diagnostics.push_back({ p.spelling, file.syntax.language(msg::concept_parameters, name) });
             }
             for (const auto& p : decl.associated) unique(p.name);
@@ -115,7 +115,7 @@ namespace mamba::detail {
             bool valid = !decl.patterns.empty();
             for (const auto& p : decl.patterns) {
                 const auto type = p.spelling.text(owner.source);
-                valid &= !p.value_type && !p.pack && !p.integer_literal && lookup_type(type) == error &&
+                valid &= !p.annotation && !p.pack && !p.integer_literal && lookup_type(type) == error &&
                          names.insert(type).second;
             }
             for (const auto& p : decl.parameters) valid &= names.insert(p.name.text(owner.source)).second;
@@ -134,8 +134,15 @@ namespace mamba::detail {
         // runs after all imports and forward declarations have been collected.
         for (const auto& [path, entry] : interfaces) {
             const auto& decl = *entry.declaration;
-            if (decl.structural) continue;
             auto& owner = entry.owner->semantics;
+            if (decl.structural) {
+                // Requirements have no function symbol to register with add_definition.
+                for (const auto& method : decl.requirements)
+                    for (const auto& parameter : method.patterns)
+                        if (parameter.annotation && !parameter.value_parameter)
+                            bind_parameter_constraint(owner, parameter, nullptr);
+                continue;
+            }
             auto& file = owner.file;
             for (const auto& pattern : decl.patterns) {
                 if (pattern.direction == variance::invariant) continue;
@@ -351,14 +358,23 @@ namespace mamba::detail {
             const auto* call = std::get_if<call_expression>(&nodes[i].value);
             if (!call || call->method || call->instruction != instruction_kind::none) continue;
             const auto name = path_name(call->name.text(owner.source));
+            if (locals && locals->contains(name)) continue;
+            // A constrained record can appear in a signature before the
+            // predicate's file has published its function templates.
+            if (!published && !prepare_alias_call(scratch.scope, name)) continue;
             bool ambiguous = false;
             const auto found = context.lookup_call(scratch.scope, name, ambiguous);
-            if (!ambiguous && found != context.functions.end()) scratch.bindings.emplace(i, found->second);
-            if (locals && locals->contains(name)) scratch.bindings.erase(i);
+            if (ambiguous) continue;
+            if (found != context.functions.end()) scratch.bindings.emplace(i, found->second);
+            else if (!call->global && !call->static_owner.length && !call->invoke_value && !call->arguments.empty() && !name.contains('.') &&
+                     !values.types.contains(name) && !values.record_template(name) && !has_record(scratch.scope, name) &&
+                     context.declarations.resolve(scratch.scope, name, ambiguous) == error && !ambiguous)
+                trial.pending_adl.insert(i);
         }
         auto bind = [&](std::size_t first, node_id root) -> const bound_expression* {
             scratch.binding_diagnostics.clear();
             trial.bind(nodes, { first, root }, &values);
+            owner.associated_lookups.merge(trial.associated_lookups);
             for (const auto& diagnostic : scratch.binding_diagnostics)
                 if (diagnostic.severity == diagnostic_severity::error) return nullptr;
             const auto* result = scratch.expression_for(root);
@@ -738,6 +754,12 @@ namespace mamba::detail {
         auto values = enclosing ? *enclosing : substitutions{};
         if (!matches(candidate.patterns, actual, &values)) return false;
         auto& owner = candidate.declaration.owner->semantics;
+        if (const auto* block = candidate.declaration.extension; block && block->constraint) {
+            if (!evaluate(owner, values, *block->constraint, check)) {
+                if (check.failed.empty()) check.failed = describe(block->constraint->span, owner.source);
+                return false;
+            }
+        }
         for (const auto bound : candidate.bounds) if (!application(owner, values, bound, check)) return false;
         for (const auto& [param, bound] : candidate.interfaces) {
             const auto it = values.types.find(param);
@@ -858,7 +880,7 @@ namespace mamba::detail {
             if (!conversion) return false;
             if (declaration.parameters.empty()) continue;
             const auto& parameter = declaration.parameters[std::min(i, declaration.parameters.size() - 1)];
-            // A converted span is a value. It cannot stand in for a borrowed
+            // A converted span is a value. It cannot stand in for a directly bound
             // descriptor or a reference to the original slot.
             if (*conversion == implicit_conversion::byte_span && (parameter.borrow != borrow_kind::none || parameter.reference)) return false;
             if (declaration.overloaded_operator == token_kind::bad_token &&

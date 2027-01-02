@@ -1,4 +1,5 @@
 #include <code_analysis/binding/field_relations.h>
+#include <code_analysis/binding/operations.h>
 #include <code_analysis/parser/syntax_children.h>
 
 namespace mamba::detail {
@@ -110,7 +111,7 @@ namespace mamba::detail {
             bool reads_by_value(node_id node, const function_symbol* fn, std::size_t index) const {
                 if (!fn) return !file.symbol_for(node) && context.declarations.span_pointer(type(node)) != type_symbol::error;
                 const auto& parameter = std::get<parameter_symbol>(context[fn->parameters[index]].value);
-                // Allocator operations borrow the allocator itself. All other
+                // Allocator operations access the allocator in place. All other
                 // field references could give the callee access to storage.
                 return !parameter.by_address() || (index == 0 && fn->allocation != allocation_effect::none);
             }
@@ -142,14 +143,6 @@ namespace mamba::detail {
                             receiver_body helper{{context, context.files[id.file_index], remaining}, fn->parameters.front(), owner};
                             if (!helper.preserves(*decl.body(), pair, depth + 1)) return false;
                         } else {
-                            // The bundled vector borrows its separate reentrancy
-                            // flag during allocation. Keep proving the capacity
-                            // postcondition from every path in the method.
-                            if (file.syntax.tree[arg].ref_prefix && context.vector_source == self.file_index &&
-                                type(arg) == type_symbol::boolean) {
-                                const auto index = field(arg);
-                                if (index && index != pair.used && index != pair.limit) continue;
-                            }
                             if (field(arg) && !reads_by_value(node, fn, i)) return false;
                             if (!preserves(arg, pair, depth + 1)) return false;
                         }
@@ -227,7 +220,7 @@ namespace mamba::detail {
                 // An immutable snapshot of the count may feed both the
                 // capacity test and the update after construction.
                 std::optional<symbol_id> snapshot;
-                if (!used && context.vector_source == self.file_index) {
+                if (!used) {
                     snapshot = file.symbol_for(ungroup(test->left));
                     if (!snapshot || !names(test->left, *snapshot)) return {};
                     const auto* local = std::get_if<variable_symbol>(&context[*snapshot].value);

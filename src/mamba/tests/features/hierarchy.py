@@ -298,7 +298,7 @@ fun main(): int {
     reset(ref d)
     return d.get()
 }
-""", "borrow")
+""", "direct binding requires")
     reject("""
 struct Base(val x: int) { virtual fun get(): int = x }
 struct Derived(x: int, val y: int) : Base(x) {
@@ -310,7 +310,7 @@ fun main(): int {
     b = Base(9)
     return d.get()
 }
-""", "borrow")
+""", "direct binding requires")
     run("""
 struct Base(var x: int) { virtual fun get(): int = x }
 struct Derived(x: int, val y: int) : Base(x) {
@@ -334,7 +334,7 @@ fun main(): int {
     reset(d)
     return d.get()
 }
-""", "borrow")
+""", "direct binding requires")
     reject("""
 struct Point(val n: int)
 struct P3(n: int, val z: int) : Point(n)
@@ -408,7 +408,7 @@ fun main(): int {
 }
 """, status=42)
     run("""
-interface Sized<N: int> { fun get(): int; fun count(): int = N }
+interface Sized<val N: int> { fun get(): int; fun count(): int = N }
 struct Item(val n: int) : Sized<1> { override fun get(): int = n }
 fun main(): int {
     val x: Sized<1> = Item(42)
@@ -418,7 +418,7 @@ fun main(): int {
 }
 """, status=42)
     run("""
-interface Reader<out T, N: int> { fun read(): T }
+interface Reader<out T, val N: int> { fun read(): T }
 class Animal(val n: int)
 class Cat() : Animal(42)
 class CatReader() : Reader<Cat, 7> { override fun read(): Cat = Cat() }
@@ -429,7 +429,7 @@ fun main(): int {
 }
 """, status=42)
     reject("""
-interface Sized<N: int> { fun get(): int }
+interface Sized<val N: int> { fun get(): int }
 struct Item(val n: int) : Sized<1> { override fun get(): int = n }
 fun bad(): Sized<2> = Item(42)
 """, "Sized<2>")
@@ -573,16 +573,16 @@ fun main(): int {
 }
 """, status=42)
     run("""
-interface Add<T, N: int> {
+interface Add<T, val N: int> {
     fun plus<U>(v: U): T = (N + (v as int)) as T
-    fun constant<K: int>(): int = K + N
+    fun constant<val K: int>(): int = K + N
     fun total<A...>(values: A...): int {
         var n = N
         for constexpr (value in values) n += value as int
         return n
     }
 }
-class Number<N: int>() : Add<int, N> {}
+class Number<val N: int>() : Add<int, N> {}
 class Two() : Number<2>()
 fun main(): int {
     val t = Two()
@@ -622,7 +622,7 @@ fun main(): int {
 }
 """, status=42)
     reject("""
-interface Codes { fun code<N: int>(): int where N > 0 = N }
+interface Codes { fun code<val N: int>(): int where N > 0 = N }
 class A() : Codes {}
 fun main(): int = A().code<0>()
 """, "Unsatisfied requirement")
@@ -814,7 +814,7 @@ class A() {
     fun f<U>(x: U): int = 2
     fun f<U>(x: U, n: int): int = n
     fun f<V>(x: V): int where requires { x + x } = 40
-    fun f<N: int>(): int = N
+    fun f<val N: int>(): int = N
 }
 fun main(): int {
     val a = A()
@@ -895,11 +895,11 @@ fun main(): int = run(A())
 """, status=42)
     run("""
 concept interface M {
-    fun f<N: int>(): int
+    fun f<val N: int>(): int
     fun f<T>(arg: T, n: int): T
 }
 struct A() {
-    fun f<MN: int>(): int = MN
+    fun f<val MN: int>(): int = MN
     fun f<V>(arg: V, n: int): V = arg
 }
 fun run<S: M>(item: S): int = item.f<40>() + item.f(2, 0)

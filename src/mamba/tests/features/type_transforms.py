@@ -56,7 +56,7 @@ namespace device
 distinct port<T> = uint16
 using serial = port<uint8>
 using word = typeof(serial).underlying_type
-using choose<Flag: bool, T, U> = U
+using choose<val Flag: bool, T, U> = U
 using choose<true, T, U> = T
 using storage<T> = choose<typeof(T).is_distinct, typeof(T).underlying_type, int>
 """, """

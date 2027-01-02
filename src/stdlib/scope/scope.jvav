@@ -1,0 +1,36 @@
+namespace std.scope
+
+import std.type_traits
+
+/** Calls `transform` once with this value as `it` and returns the result. */
+inline fun T.let<T, R, F: (T) -> R>(transform: F): R = transform(this)
+
+/** Calls `action` once with this value as `it`, then returns the original value. */
+inline fun T.also<T, F: (T) -> void>(action: F): T {
+    action(this)
+    return this
+}
+
+/** Runs `action` once with this object as `this`, then returns the same object. Struct receivers are excluded because the block would modify a copy. */
+inline fun T.apply<T, F: T.() -> void>(action: F): T where !is_struct<T>() {
+    action(this)
+    return this
+}
+
+/** Runs `block` once with this value as `this` and returns the result. */
+inline fun T.run<T, R, F: T.() -> R>(block: F): R = block(this)
+
+/** Runs `block` once with `item` as `this` and returns the result. */
+inline fun with<T, R, F: T.() -> R>(item: T, block: F): R = block(item)
+
+/** Tests this value once as `it`. Returns the value if the predicate is true, otherwise `null`. */
+inline fun T.take_if<T, F: (T) -> bool>(predicate: F): T? {
+    if (predicate(this)) return this
+    return null
+}
+
+/** Tests this value once as `it`. Returns the value if the predicate is false, otherwise `null`. */
+inline fun T.take_unless<T, F: (T) -> bool>(predicate: F): T? {
+    if (predicate(this)) return null
+    return this
+}

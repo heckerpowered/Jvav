@@ -116,7 +116,7 @@ fun main(): int {
 }
 """, status=42)
     run("""
-struct Scale<T, Factor: int>(val value: T) {
+struct Scale<T, val Factor: int>(val value: T) {
     operator *(a: Scale<T, Factor>, b: T): T = a.value * b * Factor
     operator *(a: T, b: Scale<T, Factor>): T = b * a
 }

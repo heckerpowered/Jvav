@@ -89,7 +89,7 @@ namespace mamba {
     // workers. Calls for different files can overlap. The index refers to sources.
     using token_consumer = std::function<void(std::size_t, token_cursor&)>;
 
-    // Borrow immutable source buffers until return. Results follow input order.
+    // Use immutable source buffers until return. Results follow input order.
     // An empty consumer discards tokens after scanning. Exceptions stop scheduling
     // and propagate to the caller after all workers have joined.
     [[nodiscard]] std::vector<lexical_result> lex_sources(

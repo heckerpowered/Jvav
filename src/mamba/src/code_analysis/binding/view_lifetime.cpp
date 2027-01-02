@@ -50,10 +50,10 @@ namespace mamba::detail {
 
         struct state {
             std::map<key, loans> views;
-            // A previously created span would not carry loans added later.
+            // A previously created span would not depend on references added later.
             std::set<key> exposed_arrays;
             // Fresh construction sites distinguish independent objects. For
-            // borrowed parameters the caller may have passed the same object.
+            // parameter passed by references the caller may have passed the same object.
             std::map<key, std::set<key>> handles;
         };
 
@@ -110,7 +110,7 @@ namespace mamba::detail {
         };
 
         // Native byte spans, their data pointers and aggregates that store
-        // either can carry a text loan after an as_bytes() projection.
+        // either can carry a text storage dependency after an as_bytes() projection.
         bool carries_loan(const declaration_index& types, type_symbol type) {
             return contains_string_view(type) || types.contains_pointer(type);
         }
@@ -236,7 +236,7 @@ namespace mamba::detail {
                 if (!local || local->alias() || !local->type || !is_fixed_array(*local->type) || !carries_loan(types, *local->type)) return false;
 
                 // A dynamic index may leave every other element untouched.
-                // Keep all their loans until the enclosing array leaves scope.
+                // Keep all their reference dependencies until the enclosing array leaves scope.
                 auto combined = values.views[id->index];
                 combined.merge(value);
                 write(values, id->index, combined, where);
@@ -313,7 +313,7 @@ namespace mamba::detail {
                     }
                     if (!returns_view) continue;
                     // The summary only describes text parameters. A forwarded
-                    // byte span or pointer may still carry the original loan.
+                    // byte span or pointer may still carry the original lifetime dependency.
                     if (text_instruction(invocation.instruction) ? i == 0 :
                         depends_on(i) || (file.expression_for(arg) && types.contains_pointer(file.expression_for(arg)->type)))
                         result.merge(value);
@@ -325,7 +325,7 @@ namespace mamba::detail {
                 active = saved;
                 if (outputs) {
                     // The old input is a dependency only on paths where it
-                    // survives to an exit. A definite replacement ends its loan.
+                    // survives to an exit. A definite replacement ends its dependence on that storage.
                     for (key index = 0; index < fn->parameters.size() && index < invocation.arguments.size(); ++index) {
                         if (!writes_view(std::get<parameter_symbol>(context[fn->parameters[index]].value))) continue;
                         const auto dst = invocation.arguments[index];

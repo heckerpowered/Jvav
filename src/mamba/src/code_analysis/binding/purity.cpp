@@ -1,4 +1,5 @@
 #include <code_analysis/binding/purity.h>
+#include <code_analysis/binding/exceptions.h>
 #include <code_analysis/binding/allocation.h>
 #include <code_analysis/binding/construction.h>
 #include <code_analysis/binding/evaluation.h>
@@ -21,22 +22,26 @@ namespace mamba::detail {
         if (declaration.contracts.isolated) isolated.push_back(*function);
         if (declaration.contracts.constant_time) constant_time.push_back(member);
         const auto& signature = std::get<function_symbol>(file.symbols.at(function->index).value);
-        const auto method = signature.coroutine_method;
-        if (declaration.resumable() || method == "iterator")
+        const auto& frame = signature.frame;
+        if (declaration.resumable() || frame.allocates())
             sites.push_back({ *function, std::nullopt, declaration.name, effect_kind::allocation });
         // The native operations can resume arbitrary user code or run destructors.
-        if (method == "resume" || method == "next" || method == "has_next" || method == "close")
+        if (frame.calls_user_code())
             sites.push_back({ *function, std::nullopt, declaration.name, effect_kind::indirect_call });
-        else if (!method.empty())
+        else if (frame)
             sites.push_back({ *function, std::nullopt, declaration.name, effect_kind::memory });
         // The receiver is a synthetic parameter. Its initial mode is only
         // a placeholder until receiver inference has seen the implementations.
         for (std::size_t i = declaration.has_receiver() ? 1 : 0; i < declaration.parameters.size(); ++i) {
             const auto& param = declaration.parameters[i];
-            if (param.borrow != borrow_kind::none) sites.push_back({ *function, std::nullopt, param.type, effect_kind::borrow });
+            if (param.borrow == borrow_kind::none) continue;
+            const bool handle = !param.reference && i < signature.parameters.size() && is_class_type(std::get<parameter_symbol>(context[signature.parameters[i]].value).type);
+            sites.push_back({ *function, std::nullopt, param.type, handle ? effect_kind::handle_borrow : effect_kind::borrow });
         }
-        if (declaration.receiver_access == borrow_kind::mut)
-            sites.push_back({ *function, std::nullopt, declaration.name, effect_kind::borrow });
+        if (declaration.receiver_access == borrow_kind::mut) {
+            const bool handle = !signature.parameters.empty() && is_class_type(std::get<parameter_symbol>(context[signature.parameters.front()].value).type);
+            sites.push_back({ *function, std::nullopt, declaration.name, handle ? effect_kind::handle_borrow : effect_kind::borrow });
+        }
 
         auto syntax_at = [&](node_id node) -> const syntax_node& {
             return node.index < nodes.size() ? nodes[node.index] : file.syntax.tree[node];
@@ -60,12 +65,12 @@ namespace mamba::detail {
         auto field_effect = [&](const bound_expression& value, bool write) -> std::optional<effect_kind> {
             const auto& op = value.operation;
             if (!op || op->operation != token_kind::dot) return {};
-            if (is_struct_pointer(op->operand_type)) return effect_kind::memory;
+            if (is_struct_pointer(op->operand_type)) return effect_kind::storage;
             if (!is_native_type(op->operand_type)) return {};
             const auto& fields = context.declarations.native_definition(op->operand_type).access;
             if (op->field_index >= fields.size()) return {};
             const auto access = fields[op->field_index];
-            if (is_class_type(op->operand_type) && (write || access != field_access::val)) return effect_kind::memory;
+            if (is_class_type(op->operand_type) && (write || access != field_access::val)) return effect_kind::storage;
             if (reference_field(access)) return effect_kind::borrow;
             return {};
         };
@@ -91,7 +96,7 @@ namespace mamba::detail {
                     node = group->expression;
                 } else if (const auto* item = std::get_if<subscript_expression>(&syntax)) {
                     if (const auto* base = file.expression_for(item->array); base && is_array_type(base->type)) {
-                        sites.push_back({ *function, {}, span, effect_kind::memory });
+                        sites.push_back({ *function, {}, span, effect_kind::storage });
                         return;
                     }
                     node = item->array;
@@ -114,7 +119,7 @@ namespace mamba::detail {
             }
         };
 
-        // An address borrowed through a replaceable handle can require a
+        // An address obtained through a replaceable handle can require a
         // runtime owner entry even though the pointer itself is non-owning.
         auto record_object_borrow = [&](node_id node, bool raw_object) {
             while (const auto* group = std::get_if<parenthesized_expression>(&syntax_at(node).value))
@@ -123,7 +128,7 @@ namespace mamba::detail {
             if (!value) return;
             const auto& field = value->operation;
             const bool member_access = field && field->operation == token_kind::dot && is_class_type(field->operand_type);
-            // &local borrows the variable itself. Only &object.field and
+            // &local designates the variable itself. Only &object.field and
             // __addressof(object) need to keep an object alive.
             bool qualified_receiver = false;
             if (!raw_object) {
@@ -212,6 +217,11 @@ namespace mamba::detail {
                  std::holds_alternative<constant_array>(bound->constant)))))
                 sites.push_back({ *function, std::nullopt, current.span, effect_kind::allocation });
             if (bound && !std::holds_alternative<std::monostate>(bound->constant)) continue;
+            if (bound && bound->operation && bound->operation->operand_type == type_symbol::exception_type &&
+                bound->operation->operation == token_kind::dot && bound->operation->field_index == static_cast<std::size_t>(exception_property::message)) {
+                sites.push_back({ *function, std::nullopt, current.span, effect_kind::allocation });
+                sites.push_back({ *function, std::nullopt, current.span, effect_kind::fence });
+            }
             if (bound && is_text(bound->type) && bound->operation && bound->operation->operation == token_kind::plus)
                 sites.push_back({ *function, std::nullopt, current.span, effect_kind::allocation });
 
@@ -229,7 +239,7 @@ namespace mamba::detail {
                 pending.insert(pending.end(), array->elements.rbegin(), array->elements.rend());
             } else if (const auto* item = std::get_if<subscript_expression>(&syntax)) {
                 if (const auto* base = file.expression_for(item->array); base && (is_pointer(base->type) || is_class_type(base->type)))
-                    sites.push_back({ *function, std::nullopt, current.span, effect_kind::memory });
+                    sites.push_back({ *function, std::nullopt, current.span, effect_kind::storage });
                 pending.push_back(item->index);
                 pending.push_back(item->array);
             } else if (const auto* assignment = std::get_if<assignment_expression>(&syntax)) {
@@ -250,8 +260,8 @@ namespace mamba::detail {
                 const bool raw_view = call->instruction == instruction_kind::text_construct && call->arguments.size() == 2;
                 if (raw_view || atomic_instruction(call->instruction) || call->instruction == instruction_kind::object_address || call->instruction == instruction_kind::exchange_acquire || call->instruction == instruction_kind::store_release ||
                     call->instruction == instruction_kind::fastfail || call->instruction == instruction_kind::assume_bounds ||
-                    memory_predicate(call->instruction) || call->instruction == instruction_kind::exclusive || call->instruction == instruction_kind::native_syscall) {
-                    sites.push_back({ *function, std::nullopt, call->name, effect_kind::memory });
+                    memory_predicate(call->instruction) || call->instruction == instruction_kind::exclusive || call->instruction == instruction_kind::fault_transfer || call->instruction == instruction_kind::native_syscall) {
+                    sites.push_back({ *function, std::nullopt, call->name, call->instruction == instruction_kind::fastfail ? effect_kind::trap : effect_kind::memory });
                 } else if (call->instruction == instruction_kind::fence) {
                     sites.push_back({ *function, std::nullopt, call->name, effect_kind::fence });
                 } else if (const auto it = file.indirect_calls.find(node.index); it != file.indirect_calls.end()) {
@@ -273,7 +283,7 @@ namespace mamba::detail {
             } else if (const auto* unary = std::get_if<unary_expression>(&syntax)) {
                 if (unary->operation == token_kind::ampersand) record_object_borrow(unary->operand, false);
                 if (unary->operation == token_kind::star || unary->operation == token_kind::ampersand)
-                    sites.push_back({ *function, std::nullopt, unary->operator_span, effect_kind::memory });
+                    sites.push_back({ *function, std::nullopt, unary->operator_span, effect_kind::storage });
                 pending.push_back(unary->operand);
             } else if (const auto* binary = std::get_if<binary_expression>(&syntax)) {
                 if (!bound || !bound->operation || !bound->operation->variant_test) pending.push_back(binary->right);
@@ -290,7 +300,7 @@ namespace mamba::detail {
             const effect_site* body_cause = nullptr;
         };
 
-        enum class property { purity, noalloc, isolated };
+        enum class property { purity, noalloc, isolated, constant };
 
         bool calls_function(effect_kind kind) {
             return kind == effect_kind::call || kind == effect_kind::super_call || kind == effect_kind::override_target;
@@ -299,7 +309,10 @@ namespace mamba::detail {
         bool violates(property rule, effect_kind kind) {
             if (calls_function(kind) || kind == effect_kind::indirect_call || kind == effect_kind::instruction) return true;
             if (rule == property::noalloc) return kind == effect_kind::allocation;
-            if (rule == property::isolated && kind == effect_kind::borrow) return false;
+            // The interpreter checks the provenance and write permission of
+            // every referenced slot. A borrow alone observes no runtime state.
+            if (rule == property::constant && (kind == effect_kind::storage || kind == effect_kind::trap || kind == effect_kind::handle_borrow || kind == effect_kind::borrow)) return false;
+            if (rule == property::isolated && (kind == effect_kind::borrow || kind == effect_kind::handle_borrow)) return false;
             return kind != effect_kind::allocation;
         }
 
@@ -318,17 +331,15 @@ namespace mamba::detail {
                         }
                         if (calls_function(site.kind)) {
                             const auto& callee = std::get<function_symbol>(context[*site.target].value);
+                            if (rule == property::constant && storage_primitive_for(context, *site.target) != storage_primitive::none) continue;
                             if (callee.indexed_effects) {
-                                const bool proven = rule == property::purity ? callee.inferred_pure :
+                                const bool proven = rule == property::purity || rule == property::constant ? callee.inferred_pure :
                                     rule == property::isolated ? callee.inferred_isolated : callee.inferred_noalloc && callee.is_noexcept();
                                 if (!proven) mark_unproven(site);
                                 continue;
                             }
                         }
                         if (calls_function(site.kind) && !context.function_syntax(*site.target).external() && context.function_syntax(*site.target).body()) {
-                            // In a consteval build the interpreter records this edge without executing the mutating method.
-                            if (rule == property::purity && context.function_syntax(site.function).evaluation == evaluation_policy::immediate &&
-                                is_build_dependency(context[*site.target].name)) continue;
                             if (changed && site.target->file_index != *changed) {
                                 const auto& prior = (*failures)[site.target->file_index];
                                 const auto found = prior.find(site.target->index);
@@ -377,6 +388,8 @@ namespace mamba::detail {
                         if (const auto* cause = summary(id).cause) {
                             auto& unit = context.files[id.file_index];
                             const auto& declaration = context.function_syntax(id);
+                            if (rule == property::purity && !declaration.declared_pure) continue;
+                            if (rule == property::constant && declaration.declared_pure) continue;
                             const auto reason = rule == property::noalloc ? unit.syntax.language(msg::noalloc_effect, context[id].name)
                                               : rule == property::isolated ? unit.syntax.language(msg::isolated_effect, context[id].name)
                                               : declaration.declared_pure ? explain(*cause) : unit.syntax.language(msg::constant_effect, context[id].name);
@@ -427,7 +440,8 @@ namespace mamba::detail {
                     site = site->kind == effect_kind::super_call ? target.body_cause : target.cause;
                 }
 
-                if (site->kind == effect_kind::memory || site->kind == effect_kind::borrow) return language(msg::pure_memory, path);
+                if (site->kind == effect_kind::memory || site->kind == effect_kind::storage || site->kind == effect_kind::trap ||
+                    site->kind == effect_kind::borrow || site->kind == effect_kind::handle_borrow) return language(msg::pure_memory, path);
                 if (site->kind == effect_kind::fence) return language(msg::pure_fence, path);
                 if (site->kind == effect_kind::indirect_call) return language(msg::pure_indirect, path);
                 if (site->kind == effect_kind::instruction) {
@@ -475,11 +489,6 @@ namespace mamba::detail {
                 }
                 const auto* param = std::get_if<parameter_symbol>(&symbol.value);
                 if (!param || context.class_destructors.empty() || param->by_address() || param->borrowed_handle() || param->requires_constant) continue;
-                // evaluate_build supplies only the flags. The host-side product
-                // registry and its vector destructors never exist in this frame.
-                if (is_struct_type(param->type) && context[param->function].name == "build" &&
-                    context.function_syntax(param->function).evaluation == evaluation_policy::immediate &&
-                    context.declarations.native_definition(param->type).name == "std.build.build_context") continue;
                 for (auto id : destructors.lookup(param->type))
                     sites.push_back({ param->function, id, symbol.name_span, effect_kind::call });
             }
@@ -520,12 +529,20 @@ namespace mamba::detail {
                 const auto* value = file.expression_for(node);
                 if (!value) continue;
                 const auto& syntax = file.syntax.tree[node];
-                const auto actions = transfer_operations(context, *value, syntax.value);
+                const auto call = file.indirect_calls.find(node.index);
+                const bool cached = call != file.indirect_calls.end() && is_struct_type(call->second.type) &&
+                    context.declarations.native_definition(call->second.type).memoized;
+                const auto actions = cached
+                    ? transfer_operations(context, bound_expression{ .type = value->type, .transfer = value_transfer::copy }, name_expression{})
+                    : transfer_operations(context, *value, syntax.value);
+                if (std::holds_alternative<lambda_expression>(syntax.value) && is_struct_type(value->type) &&
+                    context.declarations.native_definition(value->type).memoized)
+                    transfers.push_back({ function, {}, syntax.span, effect_kind::allocation });
                 if (actions.allocates) transfers.push_back({ function, {}, syntax.span, effect_kind::allocation });
                 for (const auto id : actions.calls) transfers.push_back({ function, id, syntax.span, effect_kind::call });
             }
         }
-        // All three properties require the same locally defined body.
+        // All properties require the same locally defined body.
         std::vector<symbol_id> bodies;
         bodies.reserve(flows.size());
         for (const auto id : flows) {
@@ -541,6 +558,9 @@ namespace mamba::detail {
             effect_checker(context).check(files, transfers, bodies, rule, requests, failures, changed);
         };
         check(property::purity, &file_effects::contracts);
+        // Heap writes are checked against the active evaluation at execution.
+        // They must never make an ordinary runtime call infer pure or isolated.
+        check(property::constant, &file_effects::contracts);
         check(property::noalloc, &file_effects::noalloc);
         check(property::isolated, &file_effects::isolated);
     }

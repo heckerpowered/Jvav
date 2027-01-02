@@ -23,7 +23,13 @@ namespace mamba::detail {
     void infer_allocations(compilation_context& context, std::span<const symbol_id> candidates);
     const allocation_summary& allocation_for(const compilation_context& context, symbol_id id);
     allocation_summary allocation_at_call(const compilation_context& context, symbol_id id, const std::function<std::optional<std::uint64_t>(std::size_t)>& known);
-    bool is_builtin_byte_source(const compilation_context& context, std::size_t file_index);
+
+    // Field indices in declaration order. Consumers that need a particular
+    // physical layout must also check offsets in the target representation.
+    bool uses_trivial_storage(const compilation_context& context, type_symbol type);
+
+    enum class storage_primitive { none, allocate, try_allocate, deallocate, construct_at, destroy_at, relocate, aligned };
+    storage_primitive storage_primitive_for(const compilation_context& context, symbol_id id);
     bool uses_default_heap(const compilation_context& context);
     bool uses_native_heap(const compilation_context& context);
     bool uses_default_storage(const compilation_context& context, type_symbol pool, type_symbol element);

@@ -1,4 +1,5 @@
 #include <code_analysis/compilation.h>
+#include <code_analysis/warnings.h>
 
 #include <messages.h>
 
@@ -24,11 +25,25 @@ namespace mamba {
         return language(msg::lexical_error);
     }
 
+    std::string_view warning_code(const binding_diagnostic& issue) {
+        if (issue.reason == msg::file_check_then_act) return "check-then-act";
+        if (issue.reason == msg::base_exact_match) return "base-exact-match";
+        const auto& detail = issue.detail;
+        if (std::holds_alternative<binding_diagnostic::constant_condition>(detail)) return "constant-condition";
+        if (std::holds_alternative<binding_diagnostic::unreachable_code>(detail)) return "unreachable";
+        if (std::holds_alternative<binding_diagnostic::ignored_result>(detail)) return "ignored-result";
+        if (std::holds_alternative<binding_diagnostic::qualified_name>(detail)) return "qualified-name";
+        if (std::holds_alternative<binding_diagnostic::unreleased_access>(detail)) return "unreleased-access";
+        if (const auto* resource = std::get_if<binding_diagnostic::unavailable_resource>(&detail)) return resource->code;
+        return {};
+    }
+
     template<class View>
     static std::vector<View> collect_diagnostics(const compilation_unit_result& result) {
         // Preserve phase order when several diagnostics refer to the same byte.
         std::vector<View> diagnostics;
         auto add = [&](diagnostic_view view, const binding_diagnostic* binding = nullptr) {
+            if (view.severity == diagnostic_severity::warning && result.syntax.suppresses(view.span, binding ? warning_code(*binding) : "reserved-identifier")) return;
             if constexpr (std::is_same_v<View, diagnostic_view>) diagnostics.push_back(view);
             else diagnostics.push_back({ view, binding });
         };
@@ -37,6 +52,8 @@ namespace mamba {
         for (const auto& item : result.syntax.syntax_diagnostics)
             add({ item.span, item.message, item.severity });
         for (const auto& item : result.binding_diagnostics)
+            add({ item.span, item.message, item.severity }, &item);
+        for (const auto& item : result.explanations)
             add({ item.span, item.message, item.severity }, &item);
         std::ranges::stable_sort(diagnostics, {}, [](const auto& item) {
             if constexpr (std::is_same_v<View, diagnostic_view>) return item.span.offset;
@@ -116,8 +133,9 @@ namespace mamba {
                 for (std::size_t j = 0; j < patterns.size(); ++j) {
                     if (j) title += ", ";
                     if (title.size() > 96) { title += "…"; break; }
+                    if (patterns[j].value_parameter) title += "val ";
                     title += brief(patterns[j].spelling.text(text));
-                    if (patterns[j].value_type) title += ": " + brief(patterns[j].value_type->text(text));
+                    if (patterns[j].annotation) title += ": " + brief(patterns[j].annotation->text(text));
                     if (patterns[j].pack) title += "...";
                 }
                 title += '>';

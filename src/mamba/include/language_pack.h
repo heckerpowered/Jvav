@@ -30,7 +30,7 @@ namespace mamba {
         // Errors are reported in the language of the current pack.
         [[nodiscard]] language_pack load(const char* path) const;
 
-        // Parameterless messages borrow storage from this pack.
+        // Parameterless messages use storage from this pack.
         [[nodiscard]] const char* operator()(message_id<0> id) const;
 
         template<std::size_t Arity, typename... Args>

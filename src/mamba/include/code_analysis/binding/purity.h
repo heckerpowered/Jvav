@@ -3,7 +3,7 @@
 #include <code_analysis/binding/semantics.h>
 
 namespace mamba::detail {
-    enum class effect_kind { read_global, write_global, call, super_call, override_target, indirect_call, fence, memory, borrow, allocation, instruction };
+    enum class effect_kind { read_global, write_global, call, super_call, override_target, indirect_call, fence, memory, storage, trap, borrow, handle_borrow, allocation, instruction };
 
     struct effect_site {
         symbol_id function;

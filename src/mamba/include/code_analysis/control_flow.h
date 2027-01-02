@@ -1,6 +1,7 @@
 #pragma once
 
 #include <code_analysis/parser/syntax_tree.h>
+#include <unordered_map>
 
 namespace mamba {
     // Block indices are local to one graph. Node IDs refer to its source file.
@@ -117,6 +118,23 @@ namespace mamba {
         };
         std::vector<loop_destination> loops{};
         bool has_empty_exit = false;
+
+        // A diagnostic query observes the state before an operation, including
+        // the position just before the terminator. It is never executable.
+        struct query_point {
+            block_id block;
+            std::size_t position;
+            node_id expression;
+        };
+        std::vector<query_point> queries{};
+
+        // A catch starts after binding the exception and accepting the guard.
+        // Even an empty handler has an entry before its terminator.
+        struct catch_entry {
+            std::size_t position;
+            source_span site;
+        };
+        std::unordered_map<std::size_t, catch_entry> catch_entries{};
 
         const expression_exit* transfer(node_id statement) const {
             for (const auto& block : blocks)

@@ -27,7 +27,7 @@ namespace mamba {
     inline constexpr std::string_view register_operand_name = "register_of";
     // Zero means this instruction or value cannot use a compiler-allocated register.
     [[nodiscard]] std::size_t register_operand_count(instruction_set target, std::string_view mnemonic);
-    [[nodiscard]] unsigned register_operand_width(const symbol& value);
+    [[nodiscard]] unsigned register_operand_width(const symbol& value, std::string_view mnemonic);
 
     enum class instruction_storage { argument, local, jvm_slot, global };
 

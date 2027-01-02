@@ -61,7 +61,8 @@ namespace mamba::detail {
             std::string result;
             for (const auto& p : parameters) {
                 result += "<";
-                if (p.value_type) result += normalize(path_name(p.value_type->text(source)));
+                if (p.value_parameter) result += "val ";
+                if (p.annotation) result += normalize(path_name(p.annotation->text(source)));
                 result += p.pack ? "...>" : ">";
             }
             return result;

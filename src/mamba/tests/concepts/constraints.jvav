@@ -25,7 +25,7 @@ constexpr fun weight<T>(x: T): int {
 }
 constexpr fun price<T>(x: T): int where requires { x.price: int } = x.price
 constexpr fun price<T>(x: T): int = 0
-constexpr fun checked<N: int>(x: int): int where N > 0 requires x != 0 = x
+constexpr fun checked<val N: int>(x: int): int where N > 0 requires x != 0 = x
 fun sink(x: int) { }
 fun Parcel.read(): int = this.weight
 fun deferred<T>(x: T): int = x.missing

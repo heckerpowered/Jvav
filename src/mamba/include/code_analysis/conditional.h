@@ -10,12 +10,16 @@
 #include <vector>
 
 namespace mamba {
+    enum class source_target;
     using condition_value = std::variant<bool, std::int64_t, std::string>;
     using definitions = std::map<std::string, condition_value, std::less<>>;
 
     // An empty machine selects the host. Managed targets do not inherit the
     // system or architecture of the machine running the compiler.
     definitions target_conditions(std::string_view machine, bool release);
+    // Library selection can target any platform, even in a cross-target editor index.
+    definitions library_conditions(source_target target, bool propagate_allocation_failure = false);
+    bool evaluate_condition(std::string_view text, const definitions& values, const language_pack& language);
     bool condition_name(std::string_view name);
     void define_option(definitions& values, std::string_view argument, const language_pack& language);
 

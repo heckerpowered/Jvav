@@ -46,7 +46,7 @@ fun second(): int = width(make<uint32>(0x3f8))
 using wrap<T> = box<T>
 using ptr<T>=T*
 using op<T> = (T) -> T
-using buffer<T, N: int> = T[N]
+using buffer<T, val N: int> = T[N]
 fun make(): box<int> = wrap<int>(4)
 fun invoke(cb: op<int>): int = cb(42)
 fun take<T>(p: ptr<T>): T* = p
@@ -57,7 +57,7 @@ fun local() { var bytes: buffer<uint8, 4> = {} }
     check("using slot<T> = T* view\nfun bad(x: int*) { var p: slot<int> = x; p = null }", error="read-only")
     check("using slot<T> = T* view\nstruct box<T> { var p: slot<T> }\nfun bad(a: mut box<int>) { a.p = null }", error="read-only")
     check("""distinct address<T = int> = uintptr
-distinct reg<N: int> = uint32
+distinct reg<val N: int> = uint32
 distinct number<T> = T
 fun make(): address<int> = address(3)
 fun slot(): reg<4> = reg<4>(0)
@@ -76,7 +76,7 @@ fun raw(v: code<bool>): uint8 = v as uint8
     check(ports + "fun wrong() = port<int, bool>(1)", error="port<T>")
     check(ports + "fun pick(p: serial) {}\nfun pick(p: port<uint8>) {}", error="duplicate declaration")
     check("using id<T> = T\nfun pick(x: id<int>) {}\nfun pick(x: int) {}", error="duplicate declaration")
-    check("distinct reg<N: int> = uint32\nfun bad(): reg<1> = reg<2>(1)", error="incompatible nominal types")
+    check("distinct reg<val N: int> = uint32\nfun bad(): reg<1> = reg<2>(1)", error="incompatible nominal types")
     check("distinct tag<T> = T\nfun bad(x: tag<bool>) {}", error="distinct requires")
     check("using small<T> = T[0..9]\nfun bad(): small<int> = 12", error="range small<int>")
     check("using a<T> = b<T>\nusing b<T> = a<T>\nfun bad(x: a<int>) {}", error="a<int>")

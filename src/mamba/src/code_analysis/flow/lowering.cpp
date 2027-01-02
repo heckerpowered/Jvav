@@ -6,6 +6,7 @@
 #include "../binding/analysis_functions.h"
 #include "../binding/file_jobs.h"
 #include "../binding/incremental_analysis.h"
+#include "file_conditions.h"
 
 #include <utility>
 
@@ -209,7 +210,7 @@ namespace mamba::detail {
                     // Defaults and implicit conversions can be appended
                     // while binding still holds a span of the parsed nodes.
                     const auto& syntax = (node.index < nodes.size() ? nodes[node.index] : file.syntax.tree[node]).value;
-                    if (std::holds_alternative<lambda_expression>(syntax) || std::holds_alternative<noexcept_expression>(syntax) ||
+                    if (std::holds_alternative<lambda_expression>(syntax) || std::holds_alternative<unevaluated_expression>(syntax) ||
                         std::holds_alternative<layout_expression>(syntax)) continue;
                     if (const auto* value = file.expression_for(node); value && !std::holds_alternative<std::monostate>(value->constant)) continue;
                     if (const auto* control = std::get_if<control_expression>(&syntax)) {
@@ -313,6 +314,8 @@ namespace mamba::detail {
                             lower_condition(entry, *handler.guard, accepted, retry);
                             entry = accepted;
                         }
+                        if (handler.catch_site.length)
+                            graph.catch_entries.emplace(entry.index, control_flow_graph::catch_entry{graph.blocks[entry.index].operations.size(), handler.catch_site});
                         connect(lower_body(handler.body, entry, start), join);
                     }
                     handlers.insert(handlers.begin(), targets.begin(), targets.end());
@@ -361,6 +364,12 @@ namespace mamba::detail {
                 }
 
                 if (const auto* expression = std::get_if<expression_statement>(&statement)) {
+                    const auto id = expression->expression;
+                    const auto& syntax = (id.index < nodes.size() ? nodes[id.index] : file.syntax.tree[id]).value;
+                    if (const auto* query = std::get_if<unevaluated_expression>(&syntax); query && query->query != unevaluated_expression::nonthrowing) {
+                        graph.queries.push_back({start, graph.blocks[start.index].operations.size(), expression->expression});
+                        return start;
+                    }
                     expression_exits(start, expression->expression);
                     if (std::ranges::binary_search(results, expression->expression.index)) {
                         graph.blocks[start.index].yielded = expression->expression;
@@ -859,7 +868,7 @@ namespace mamba::detail {
             auto& fn = std::get<function_symbol>(file.symbols[id.index].value);
             fn.inferred_noreturn = false;
             const auto* graph = file.flow_for(fn.declaration);
-            if (context.function_syntax(id).resumable() || !fn.coroutine_method.empty() || context.function_syntax(id).has_constant_parameters() || file.syntax.has_errors()) continue;
+            if (context.function_syntax(id).resumable() || fn.frame || context.function_syntax(id).has_constant_parameters() || file.syntax.has_errors()) continue;
             pending.push_back(id);
             for (const auto& block : graph->blocks) {
                 for (auto op : block.operations) {
@@ -889,6 +898,7 @@ namespace mamba::detail {
         }
         // Noreturn inference has settled. Refinement only writes the
         // evaluated graphs and diagnostics of the file being visited.
+        const file_condition_checks file_conditions(context);
         auto finish = [&](std::size_t file_index) {
             auto& file = context.files[file_index];
             // Keep instruction diagnostics after return diagnostics, including
@@ -896,6 +906,7 @@ namespace mamba::detail {
             std::vector<const syntax_node*> instructions;
             check_statements(context, file, instructions);
             if (!file.syntax.has_errors()) check_returns(context, file);
+            file_conditions(context, file);
             for (const auto* node : instructions) check_instruction(file, *node, unsafe_bodies);
         };
         if (changed) finish(*changed);

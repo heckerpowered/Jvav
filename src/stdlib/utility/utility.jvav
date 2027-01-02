@@ -1,6 +1,9 @@
 namespace std.utility
 
+import std.detail.optimization
+
 /** Result of a three-way comparison. Unordered operands satisfy no ordering relation. */
+[library_type("ordering")]
 enum ordering { less, equal, greater, unordered }
 
 /**

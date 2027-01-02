@@ -1,5 +1,6 @@
 namespace std.collections
 
+import std.detail.optimization
 import std.memory
 import std.memory.allocator
 import std.runtime
@@ -10,6 +11,7 @@ import std.type_traits
  * either end. Iteration runs from front to back. Empty pops and invalid indices stop
  * execution. Growth moves elements in logical order and preserves iterator positions.
  */
+[bootstrap_operation("allocate 24")]
 class deque<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, sized {
     deque() : this(A())
 
@@ -24,11 +26,13 @@ class deque<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, siz
         if (this.editing) fastfail()
     }
 
+    [bootstrap_operation("load 0")]
     fun size(): usize {
         this.check_access()
         return this.length
     }
 
+    [bootstrap_operation("empty")]
     fun empty(): bool = this.size() == 0
     fun front(): T = this[0]
     fun back(): T = this[this.length - 1]
@@ -52,6 +56,7 @@ class deque<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, siz
         }
     }
 
+    [bootstrap_operation("indexed_get")]
     operator [](index: usize): T {
         this.check_access()
         val element = this.slot(index)
@@ -69,6 +74,7 @@ class deque<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, siz
         return slots[this.physical(index)]
     }
 
+    [bootstrap_operation("indexed_set")]
     operator []=(index: usize, move value: T) {
         this.check_access()
         val element = this.slot(index)
@@ -157,6 +163,7 @@ class deque<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, siz
         this.insert_at(this.head, move value)
     }
 
+    [bootstrap_operation("forward push_back")]
     fun push_back(move value: T) {
         this.make_room()
         this.insert_at(this.physical(this.length), move value)
@@ -205,6 +212,7 @@ class deque<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, siz
     }
 
     fun pop_front(): T = this.take(true)
+    [bootstrap_operation("forward pop_back")]
     fun pop_back(): T = this.take(false)
 
     fun clear() {
@@ -227,6 +235,7 @@ class deque<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, siz
     }
 
     fun version(): usize = this.revision
+    [bootstrap_operation("forward iterator")]
     fun iterator(): deque_iterator<T, A> = deque_iterator<T, A>(this, this.revision)
 }
 
@@ -234,11 +243,13 @@ class deque<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, siz
 class deque_iterator<T, A = default_allocator<T>>(private val source: deque<T, A>, private val revision: usize) : iterator<T> {
     private var position: usize = 0
 
+    [bootstrap_operation("forward has_next")]
     fun has_next(): bool {
         if (this.source.version() != this.revision) fastfail()
         return this.position < this.source.size()
     }
 
+    [bootstrap_operation("forward next")]
     fun next(): T {
         if (!this.has_next()) fastfail()
         val value = this.source.read_next(this.position)
@@ -248,12 +259,15 @@ class deque_iterator<T, A = default_allocator<T>>(private val source: deque<T, A
 }
 
 /** First-in, first-out. Iteration follows removal order. */
+[bootstrap_operation("allocate 24")]
 class queue<T, A = default_allocator<T>> : iterable<T>, sized {
     private val items: deque<T, A>
     queue() : this(A())
     queue(pool: A) { this.items = deque<T, A>(move pool) }
 
+    [bootstrap_operation("load 0")]
     fun size(): usize = this.items.size()
+    [bootstrap_operation("empty")]
     fun empty(): bool = this.items.empty()
     fun clear() { this.items.clear() }
     fun reserve(count: usize) { this.items.reserve(count) }
@@ -262,16 +276,20 @@ class queue<T, A = default_allocator<T>> : iterable<T>, sized {
     fun push(move value: T) { this.items.push_back(move value) }
     fun pop(): T = this.items.pop_front()
     fun move_iterator(): pop_cursor<T, queue<T, A>> = pop_cursor<T, queue<T, A>>(this)
+    [bootstrap_operation("forward iterator")]
     fun iterator(): deque_iterator<T, A> = this.items.iterator()
 }
 
 /** Last-in, first-out. Iteration visits the top first. */
+[bootstrap_operation("allocate 24")]
 class stack<T, A = default_allocator<T>> : iterable<T>, sized {
     private val items: vector<T, A>
     stack() : this(A())
     stack(pool: A) { this.items = vector<T, A>(move pool) }
 
+    [bootstrap_operation("load 0")]
     fun size(): usize = this.items.size()
+    [bootstrap_operation("empty")]
     fun empty(): bool = this.items.empty()
     fun clear() { this.items.clear() }
     fun reserve(count: usize) { this.items.reserve(count) }
@@ -279,16 +297,19 @@ class stack<T, A = default_allocator<T>> : iterable<T>, sized {
     fun push(move value: T) { this.items.push_back(move value) }
     fun pop(): T = this.items.pop_back()
     fun move_iterator(): pop_cursor<T, stack<T, A>> = pop_cursor<T, stack<T, A>>(this)
+    [bootstrap_operation("forward iterator")]
     fun iterator(): stack_iterator<T, A> = stack_iterator<T, A>(this.items, this.size(), this.items.version())
 }
 
 class stack_iterator<T, A>(private val source: vector<T, A>, private var remaining: usize,
                            private val revision: usize) : iterator<T> {
+    [bootstrap_operation("forward has_next")]
     fun has_next(): bool {
         if (this.source.version() != this.revision) fastfail()
         return this.remaining != 0
     }
 
+    [bootstrap_operation("forward next")]
     fun next(): T {
         if (!this.has_next()) fastfail()
         this.remaining -= 1
@@ -300,17 +321,21 @@ class stack_iterator<T, A>(private val source: vector<T, A>, private var remaini
  * Binary max-heap. Keep the ordering under < stable. Push and pop take logarithmic
  * comparisons. Traversal follows heap storage order. Equal priorities have no stable order.
  */
+[bootstrap_operation("allocate 24")]
 class priority_queue<T, A = default_allocator<T>> : iterable<T>, sized {
     private val heap: vector<T, A>
     priority_queue() : this(A())
     priority_queue(pool: A) { this.heap = vector<T, A>(move pool) }
 
+    [bootstrap_operation("load 0")]
     fun size(): usize = this.heap.size()
+    [bootstrap_operation("empty")]
     fun empty(): bool = this.heap.empty()
     fun clear() { this.heap.clear() }
     fun reserve(count: usize) { this.heap.reserve(count) }
     fun top(): T = this.heap[0]
     fun move_iterator(): pop_cursor<T, priority_queue<T, A>> = pop_cursor<T, priority_queue<T, A>>(this)
+    [bootstrap_operation("forward iterator")]
     fun iterator(): entry_iterator<T, A> = entry_iterator<T, A>(this.heap.iterator())
 
     // Integer comparisons cannot throw. Once append succeeds, move each
@@ -402,6 +427,8 @@ class priority_queue<T, A = default_allocator<T>> : iterable<T>, sized {
 
 /** Consume in the same order as repeated pop calls. Early exit leaves unread items in place. */
 struct pop_cursor<T, C>(val source: C) {
+    [bootstrap_operation("forward has_next")]
     view fun has_next(): bool = !this.source.empty()
+    [bootstrap_operation("forward next")]
     view fun next(): T = this.source.pop()
 }

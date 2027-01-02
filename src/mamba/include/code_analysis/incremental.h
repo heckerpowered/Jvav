@@ -53,6 +53,7 @@ namespace mamba {
         // name lookup, never for diagnostics, proofs or code generation.
         // Editor sessions may keep a checked alternative at a template call.
         // Only full sessions provide the exact graph for code generation.
+        // They resolve used defaults, without enumerating completion candidates.
         enum class purpose { full, completion, editor };
         explicit incremental_compilation(language_pack language = {}, bool trace_evaluation = false, purpose target = purpose::full);
         ~incremental_compilation();
@@ -62,7 +63,7 @@ namespace mamba {
         // through result(), but diagnostics and constant evaluation are not.
         using binding_observer = std::function<void(std::size_t)>;
 
-        // Supply the complete input order. Text is borrowed until return.
+        // Supply the complete input order. Text must remain valid until return.
         // Returns the indices whose symbol occurrences need to be reindexed.
         // Discard the session if an update throws.
         // On a project rebuild, before_checks runs once after specialization,

@@ -2,6 +2,83 @@
 
 
 def verify(run, reject):
+    run(r"""
+struct Entry(val id: int, val text: string)
+enum Failure { missing }
+var calls = 0
+fun lookup(key: int): Entry? {
+    if (key < 0) return null
+    if (key == 0) return Entry(0, "zero")
+    if (key > 1) return null
+    return Entry(1, "one")
+}
+fun fallback(): Entry {
+    calls += 1
+    throw Failure.missing
+}
+fun require(key: int): Entry = lookup(key) ?: fallback()
+fun main(): int {
+    for (var key = -1; key <= 2; key += 1) {
+        val value = lookup(key)
+        val absent = key < 0 || key > 1
+        if (value.has_value == absent) return 1
+        val before = calls
+        val checked = try? require(key)
+        if (absent) {
+            if (checked != null || calls != before + 1) return 2
+            continue
+        }
+        if (calls != before || value!!.id != key || checked!!.text != (key == 0 ? "zero" : "one")) return 3
+    }
+    return 0
+}
+""")
+
+    run("""
+var trace = 0
+fun observe(step: int, value: uint64?): uint64? {
+    trace = trace * 10 + step
+    return value
+}
+fun check(speed: uint64?, other: uint64?, n: uint64): int {
+    if ((speed == other) == (speed != other)) return 1
+    if ((speed == n) != (n == speed)) return 2
+    if ((speed != n) != (n != speed)) return 3
+    if (speed == 0) return 4
+    if (speed == null) return 5
+    if (speed != 0 && other == speed) return 6
+    return 7
+}
+fun narrow(speed: uint64?): uint64 {
+    if (speed == 42) return speed
+    return 0
+}
+fun words(a: string?, b: string?): bool = a == b && "ok" == a
+fun pair(a: int??, b: int??): bool = a == b
+constexpr fun equal(a: uint64?, b: uint64?): bool = a == b
+fun main(): int {
+    val empty: uint64? = null
+    val zero: uint64? = 0
+    if (empty == 0 || 0 == empty || !(empty != 0) || !(0 != empty)) return 1
+    if (empty != null || null != empty || zero == null || null == zero) return 2
+    if (!equal(empty, empty) || equal(empty, zero) || zero != 0 || 0 != zero) return 3
+    if (check(empty, zero, 1) != 5 || check(zero, empty, 0) != 4) return 4
+    if (check(42, 42, 42) != 6 || check(42, 7, 42) != 7) return 5
+    if (narrow(42) != 42 || narrow(null) != 0) return 6
+    if (observe(1, null) == observe(2, 1) || trace != 12) return 7
+    if (!words("ok", "ok") || words(null, "ok") || words("ok", "other")) return 8
+    val inner: int? = null
+    val outer: int?? = inner
+    if (pair(outer, null) || !pair(outer, outer) || outer != inner) return 9
+    return 0
+}
+""")
+    reject("fun bad(x: uint64?): bool = x == -1", "cannot be applied")
+    reject("fun bad(x: int?): bool = x > 0", "cannot be applied")
+    reject("fun bad(x: uint64?): uint64 { if (x != 0) return x; return 1 }", "expected uint64")
+    reject("fun bad(x: int?): int { if (x.has_value == false) return x; return 0 }", "expected int")
+    reject("fun bad(x: int?, y: int?): int { if (x == y) return x; return 0 }", "expected int")
+    reject("fun bad(x: int?): int { var n = x; if (n == 0) { n = null; return n }; return 1 }", "expected int")
     reject("fun read(value: int?): int { while (val n = value) return n }", "not all paths")
     reject("fun bad(value: int?): int { if (val n = value) return n; return n }")
     run("""
@@ -445,7 +522,7 @@ fun main(): int {
     reject("""
 fun value(ref x: int?): int = x ?: 1
 fun main(): int { val x=42; return value(ref x) }
-""", "borrow requires")
+""", "direct binding requires")
     run("""
 fun consume(view a: int?[]?): int {
     if (a == null || a.length == 0) return 0

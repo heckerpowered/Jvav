@@ -1,7 +1,7 @@
 def verify(run, reject):
     run("""
 struct Box<T>(var value: T)
-struct Scale<T, Factor: int>(val value: T)
+struct Scale<T, val Factor: int>(val value: T)
 enum Result<T> { Ok(T), Error(code: int) }
 enum Nested<T> { Value(Box<T>), Empty }
 fun read<T>(ref box: Box<T>): ref T ensures result from box { return ref box.value }
@@ -10,7 +10,7 @@ fun rank<T>(r: Result<T>): int = match (r) {
     Result.Error -> this.code
 }
 fun unbox<T>(value: Box<Box<T>>): T = value.value.value
-fun scale<T, Factor: int>(item: Scale<T, Factor>): int = item.value * Factor
+fun scale<T, val Factor: int>(item: Scale<T, Factor>): int = item.value * Factor
 fun main(): int {
     val x = Box<int>(7)
     val y: Result<int> = Result.Ok(11)

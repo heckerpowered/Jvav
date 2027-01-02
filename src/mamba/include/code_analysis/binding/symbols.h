@@ -31,7 +31,45 @@ namespace mamba {
         auto operator<=>(const exception_value&) const = default;
     };
 
-    using exception_set = std::set<exception_value>;
+    // Membership flips at each sorted boundary. A whole enum, or the
+    // complement of a caught enum, needs just two boundaries.
+    struct exception_domain {
+        bool complement = false;
+        std::vector<exception_value> boundaries;
+
+        static exception_domain any() { return { true, {} }; }
+        static exception_domain members(type_symbol type, std::int32_t first, std::int32_t end);
+        bool empty() const { return !complement && boundaries.empty(); }
+        bool operator==(const exception_domain&) const = default;
+        bool contains(exception_value value) const;
+        bool unite(const exception_domain& other);
+        exception_domain intersect(const exception_domain& other) const;
+        exception_domain without(const exception_domain& other) const;
+        std::optional<exception_value> single() const;
+        std::vector<exception_value> expand(const struct compilation_context& context) const;
+    };
+
+    enum class exception_source { argument, invocation, completion };
+    struct exception_dependency {
+        std::size_t parameter;
+        exception_source source;
+        exception_domain possible;
+        bool operator==(const exception_dependency&) const = default;
+    };
+
+    struct exception_set {
+        exception_domain fixed;
+        std::vector<exception_dependency> dependent;
+
+        bool empty() const { return fixed.empty() && dependent.empty(); }
+        void clear() { fixed = {}; dependent.clear(); }
+        void insert(exception_value value);
+        bool include(std::size_t parameter, exception_source source, const exception_domain& possible);
+        bool unite(const exception_set& other);
+        exception_set restricted(const exception_domain& allowed) const;
+        exception_domain upper_bound() const;
+        bool operator==(const exception_set&) const = default;
+    };
 
     // Arithmetic is evaluated at the indicated width, including wraparound.
     struct linear_result {
@@ -71,8 +109,37 @@ namespace mamba {
     };
 
     enum class allocation_effect { none, allocate, deallocate, construct_at, destroy_at };
-    enum class socket_effect { none, probe, read, write, shutdown_write, close };
+    enum class resource_action { none, probe, use, close_on_zero };
+    struct resource_effect {
+        resource_action action = resource_action::none;
+        std::size_t state = 0;
+    };
     enum class result_state { complete, deferred, deducing, recursive };
+
+    // The library chooses the entry. The operation describes its calling
+    // convention and effects independently of the method and symbol names.
+    struct frame_contract {
+        std::string_view operation{};
+        std::string_view entry{};
+
+        explicit operator bool() const { return !entry.empty(); }
+        bool starts_task() const { return operation == "start"; }
+        bool joins_all() const { return operation == "join"; }
+        bool races() const { return operation == "race"; }
+        bool takes_pack() const { return joins_all() || races(); }
+        bool creates_handle() const { return operation == "iterator" || operation == "request"; }
+        bool allocates() const { return starts_task() || takes_pack() || creates_handle(); }
+        bool copies_value() const { return operation == "result"; }
+        bool takes_ready() const { return operation == "take_ready"; }
+        bool moves_value() const { return operation == "next" || takes_ready(); }
+        bool reads_value() const { return copies_value() || moves_value(); }
+        bool advances_iterator() const { return operation == "has_next" || operation == "next"; }
+        bool resumes() const { return operation == "resume" || advances_iterator(); }
+        bool checks_status() const { return resumes() || reads_value(); }
+        bool calls_user_code() const { return resumes() || operation == "close"; }
+        bool observes_completion() const { return operation == "done" || copies_value(); }
+        bool predicate() const { return operation == "has_next" || operation == "running" || operation == "suspended" || operation == "done"; }
+    };
 
     struct function_symbol {
         node_id declaration;
@@ -94,8 +161,8 @@ namespace mamba {
         // the enclosing call. An empty capture list still denotes a default.
         std::optional<std::vector<std::size_t>> default_inputs{};
         allocation_effect allocation = allocation_effect::none;
-        socket_effect socket = socket_effect::none;
-        std::string_view coroutine_method{};
+        resource_effect resource{};
+        frame_contract frame{};
         result_state result = result_state::complete;
         // Only overloaded definitions need a separate name for code generation.
         std::string overload_linkage{};

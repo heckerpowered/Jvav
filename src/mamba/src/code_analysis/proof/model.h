@@ -57,6 +57,11 @@ namespace mamba::proof {
     };
     linear_check linear_postcondition(const function& fn, node_id site, const comparison_contract& clause);
 
+    struct proof_result {
+        bool established;
+        std::string explanation;
+    };
+
     struct failure {
         bit predicate;
         std::optional<word> value;
@@ -111,6 +116,7 @@ namespace mamba::proof {
         // Set only for a replay with concrete arguments. A diagnostic can
         // then describe the actual path without retaining every symbolic path.
         std::vector<binding_note>* trace;
+        std::vector<symbol_id>* dependencies = nullptr;
 
         bit condition(const function& owner, const comparison_contract& clause, const arguments& inputs, bit active, const word* result = nullptr);
         bit in_range(const named_scalar& range, const word& value);
@@ -130,8 +136,10 @@ namespace mamba::proof {
         std::vector<predicate> predicates;
         execution(integers& math, const function& fn, obligation goal = {}, node_id site = {},
                   std::vector<binding_note>* trace = nullptr);
+        void record_dependencies(std::vector<symbol_id>& calls) { dependencies = &calls; }
         arguments parameters(unsigned copies = 1, unsigned copy = 0);
         bit domain(const function& fn, const arguments& inputs, bool inferred = true, bit active = 1);
         word run(const arguments& inputs, bit domain);
+        proof_result explain_at(const control_flow_graph& graph, const control_flow_graph::query_point& point, binding_diagnostic& diagnostic);
     };
 } // namespace mamba::proof

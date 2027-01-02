@@ -182,7 +182,7 @@ namespace mamba::detail {
                     return;
                 }
                 join(result, binding(*id));
-                // A borrowed block is invoked synchronously. Its expression
+                // A synchronous block is invoked synchronously. Its expression
                 // result is not a function value passed to the method.
                 if (iteration_instruction(call.instruction)) return;
                 const auto& fn = std::get<function_symbol>(context[*id].value);

@@ -2,6 +2,8 @@
 
 A normal source check can discharge integer contracts and explain a failed proof with concrete arguments. Use `--analyze` to inspect a function and `--compare` to check a proposed replacement before committing to a refactor. Both operations run entirely in the compiler front end.
 
+To query bindings, call targets and control flow across a checked project, see the experimental [Jvav CodeQL extractor](../tools/codeql/README.md) and Mamba's `--emit-codeql` option.
+
 For an overloaded name, `--analyze` prints a separate report for each signature. For example, `--analyze fee` can report both `fee(int)` and `fee(int64)`. Version comparison pairs ordinary overloads by parameter types even when the definitions change order. A missing counterpart prevents a proof of equivalence for the set. In the editor, hover and navigation use the overload selected at the call.
 
 ## Find a failing input
@@ -113,6 +115,10 @@ A report may also include an input that makes an operation wrap. Wraparound by i
 
 ### Symbolic index bounds
 
+For an ordinary `val` array field on a stable local object, returning early when `frame.payload.length == 0` makes `frame.payload[0]` valid on the remaining path. The same rule covers `byte[].size()` from `std.memory.buffer` and the built-in text operations `size()` and `empty()`. The check applies to the same object and field path. For a variable index, both `i >= 0` and `i < frame.payload.length` must hold at the access. Assigning to `i` invalidates the earlier comparison.
+
+The `bytes` property returns a read-only span over a byte array without copying it. A span can check a dynamic index at run time. Reading `frame.payload.bytes[0]` still fails if the payload is empty.
+
 The source checker tracks relationships between values as well as numeric intervals. For unsigned integers, when `n > 0`, both `key % n` and `key & (n - 1)` are below `n`. The mask need not cover every index. This proof holds even when `n` is not a power of two. A call returning a value at most its argument can preserve that argument's upper bound.
 
 Two local counters starting at the same value can stay ordered across branches. For example, if `i` advances once per iteration and `written` advances only when an item is selected, the checker can establish `written <= i` at the loop header. Under `i < n`, the next write at `written` is in range. The proof depends on the order of the write and increment. At a join the checker keeps only relationships valid on every incoming path. Address exposure, replacement and possible wraparound can invalidate a relationship.
@@ -178,7 +184,7 @@ Each bound describes source-level growth with fixed-width operations counted at 
 | Field | What is counted |
 | --- | --- |
 | Time | Worst-case work, including recognized calls and loop bodies |
-| Auxiliary space | Temporary storage and active frames, excluding borrowed input and the returned value |
+| Auxiliary space | Temporary storage and active frames, excluding input accessed in place and the returned value |
 | Output space | Storage for the returned value |
 | Stack depth | Maximum number of simultaneously active frames |
 | Peak heap | Maximum live heap storage, including returned allocations |
@@ -219,4 +225,4 @@ The server advertises `experimental.analyzeFunction` and `experimental.compareFu
 - `textDocument/codeAction` offers verified rewrites as `refactor.rewrite` or, when filtered to quick fixes, as `quickfix`. The same menu can include edits for diagnostics that change program behavior.
 - When the server advertises `experimental.previewFix`, a client can send `jvav/previewFix` with an open `textDocument` (URI and version) and one `change` containing a UTF-16 `range` and replacement `text`. The response is an array of LSP diagnostics for that document after the edit. The server checks a separate snapshot using the current project inputs and generated headers. The request leaves the open buffer and published diagnostics unchanged. Clients should discard the response if the version changed and ask the user before applying the edit.
 
-Run the focused regressions with `python3 src/mamba/tests/proof.py build/project` and `python3 src/lsp/tests/proof.py build/lsp`.
+Run the focused regressions with `python3 src/mamba/tests/proof.py build/mamba` and `python3 src/lsp/tests/proof.py build/lsp`.

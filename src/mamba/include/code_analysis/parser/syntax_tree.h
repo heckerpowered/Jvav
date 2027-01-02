@@ -52,7 +52,7 @@ namespace mamba {
 
     struct template_pattern {
         source_span spelling;
-        std::optional<source_span> value_type;
+        std::optional<source_span> annotation;
         std::optional<source_span> integer_literal;
         bool negative = false;
         bool pack = false;
@@ -63,6 +63,7 @@ namespace mamba {
         variance direction = variance::invariant;
         // Inner class names are local to the signature. Only its arity participates in matching.
         std::size_t record_template_arity = 0;
+        bool value_parameter = false;
     };
 
     enum class field_access { val, var, mut_var, ref, mut_ref };
@@ -221,6 +222,10 @@ namespace mamba {
         std::optional<std::size_t> primary_field{};
         bool move_parameter = false; // May take over an explicitly moved argument's storage.
         bool value_parameter = false; // Preserve ordinary value passing during template deduction.
+        bool deferred = false;
+
+        // A defer parameter spells the result type but deduces its producer.
+        bool implicit_pattern() const { return inferred_type || deferred; }
     };
 
     enum class external_abi { c, system, invalid };
@@ -291,10 +296,10 @@ namespace mamba {
     };
     using contract_operand = std::variant<decimal_bound, std::size_t, result_operand, contract_call>;
 
-    enum class instruction_kind { none, fence, assume, assume_bounds, object_address, exclusive, readable, writable, aligned, native_syscall, link_address, entry_address, fastfail, exchange_acquire, store_release, constant_assertion, literal_query, emit, use_register, supports, choose,
+    enum class instruction_kind { none, fence, assume, assume_bounds, object_address, exclusive, readable, writable, aligned, system_error, fault_transfer, native_syscall, link_address, entry_address, fastfail, exchange_acquire, store_release, constant_assertion, literal_query, emit, use_register, supports, choose,
         text_construct, text_size, text_bytes, text_empty, text_units, text_as_bytes, text_boundary, text_slice,
-        array_construct, span_array, span_subspan,
-        indexed_iterator, trailing_block,
+        array_construct, span_array,
+        trailing_block,
         atomic_load, atomic_store, atomic_exchange, atomic_compare_exchange,
         atomic_fetch_add, atomic_fetch_sub, atomic_fetch_and, atomic_fetch_or, atomic_fetch_xor };
 
@@ -439,6 +444,10 @@ namespace mamba {
         bool yielding = false;
         bool primitive = false;
 
+        // The body determines the concrete capture layout. The annotation
+        // constrains the result obtained when that value is demanded.
+        std::optional<source_span> deferred_result{};
+
         bool resumable() const { return asynchronous || yielding; }
 
         std::string owner_name(std::string_view source) const {
@@ -506,6 +515,8 @@ namespace mamba {
         // Initialized storage for a declaration in a call argument. The following
         // name expression supplies the parameter context for type inference.
         bool argument_storage = false;
+        bool deferred = false;
+        std::size_t deferred_input = 0;
     };
 
     struct block_statement {
@@ -600,7 +611,13 @@ namespace mamba {
     };
 
     struct throw_statement { node_id expression; };
-    struct noexcept_expression { node_id operand; };
+    struct unevaluated_expression {
+        node_id operand;
+        enum kind { nonthrowing, explain, prove } query = nonthrowing;
+        source_span property{};
+        std::optional<node_id> message{};
+    };
+    using noexcept_expression = unevaluated_expression;
     struct caught_value { source_span type; };
 
     struct exception_handler {
@@ -614,6 +631,7 @@ namespace mamba {
         // Statement guards preserve the original exception across calls.
         std::optional<node_id> saved;
         std::optional<node_id> resume;
+        source_span catch_site{}; // Empty for handlers synthesized by lowering.
 
         template<class Visit>
         void for_each_pattern(Visit visit) const {
@@ -660,6 +678,7 @@ namespace mamba {
         bool contract_result = false;
         bool global = false;
         bool declared_argument = false;
+        std::size_t deferred_input = 0;
     };
     struct fold_marker {};
     struct invalid_pack {
@@ -685,6 +704,9 @@ namespace mamba {
         bool path_prefix = false;
         std::optional<std::size_t> pattern_arity{};
         bool backing = false;
+
+        // Implicit receiver fields have no qualifier either, but no source dot.
+        bool contextual_enum() const noexcept { return !qualifier.length && !backing && dot_offset < member.offset; }
     };
 
     // The digits of a wide literal remain in the source until binding.
@@ -713,6 +735,7 @@ namespace mamba {
         node_id body;
         std::size_t body_nodes;
         bool implicit_parameters = false;
+        bool deferred = false;
     };
 
     struct array_expression { std::vector<node_id> elements; };
@@ -741,11 +764,7 @@ namespace mamba {
         bool method = false;
         // A bare call in an extension may resolve to a free function. Retain
         // its receiver so a later edit to imports can change that decision.
-        struct receiver_candidate {
-            node_id argument;
-            instruction_kind instruction;
-        };
-        std::optional<receiver_candidate> implicit_receiver{};
+        std::optional<node_id> implicit_receiver{};
         // An unqualified call to a static member of the enclosing type.
         source_span static_owner{};
         // In an expression such as factory()(x), the first operand supplies
@@ -909,7 +928,7 @@ namespace mamba {
         block_statement, if_statement, match_statement, while_statement, do_while_statement, for_statement, range_initializer, pack_iteration, fold_marker, invalid_pack,
         break_statement, continue_statement, return_statement, expression_statement,
         name_expression, qualified_name_expression, literal_expression, array_expression, subscript_expression, parenthesized_expression, call_expression,
-        throw_statement, noexcept_expression, caught_value, try_expression,
+        throw_statement, unevaluated_expression, caught_value, try_expression,
         unary_expression, binary_expression, assignment_expression, control_expression, error_expression, null_expression, layout_expression,
         assembly_expression, default_argument, lambda_expression>;
 
@@ -948,8 +967,22 @@ namespace mamba {
         std::vector<template_pattern> patterns{};
         std::vector<parameter> associated{};
         std::vector<function_declaration> requirements{};
+        std::vector<source_span> requirement_headers{};
         std::vector<node_id> defaults{};
         std::vector<source_span> bases{};
+    };
+
+    struct extension_block {
+        source_span receiver;
+        std::vector<template_pattern> patterns{};
+        std::vector<source_span> interfaces{};
+        constraint_ptr constraint{};
+        struct member {
+            node_id method;
+            bool override_;
+        };
+        std::vector<member> methods{};
+        source_span closing_brace{};
     };
 
     struct concept_declaration {
@@ -990,11 +1023,19 @@ namespace mamba {
         node_id invocation;
     };
 
+    struct error_set_declaration {
+        source_span name;
+        std::string spelling;
+        std::vector<std::pair<source_span, std::string>> members;
+    };
+
     struct syntax_tree {
+        std::vector<error_set_declaration> error_sets{};
         std::vector<annotation_use> annotations{};
         std::vector<source_span> primitive_annotations{};
         std::vector<concept_declaration> concepts{};
         std::vector<interface_declaration> interfaces{};
+        std::vector<extension_block> extensions{};
         std::vector<syntax_node> nodes;
         // The root ends the parsed source. Instantiation appends copies
         // after this boundary and adds them to the unit's member list.

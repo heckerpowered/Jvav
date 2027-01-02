@@ -89,7 +89,7 @@ namespace mamba::detail {
     }
 
     bool template_registry::check_interface(file_semantics& owner, const substitutions& values,
-                                            type_symbol type, source_span bound) {
+                                            type_symbol type, source_span bound, bool diagnose, std::vector<symbol_id>* witnesses) {
         const auto text = path_name(bound.text(owner.source));
         bool ambiguous = false;
         const auto found = owner.file.scope.lookup(interfaces, text.substr(0, text.find('<')), ambiguous);
@@ -113,7 +113,168 @@ namespace mamba::detail {
             }
         }
         bool explicit_match = false;
-        return implements(entry, type, expected, explicit_match);
+        auto missing = declaration.requirements.size();
+        if (implements(entry, type, expected, explicit_match, &missing, witnesses)) return true;
+        if (diagnose && declaration.structural && missing < declaration.requirements.size()) {
+            const auto& requirement = declaration.requirements[missing];
+            const auto header = declaration.requirement_headers[missing].text(source);
+            auto& file = owner.file;
+            file.binding_diagnostics.push_back({ bound, file.syntax.language(msg::interface_requirement, context.declarations.spelling(type), text, header) });
+            if (!requirement.return_type && declaration.patterns.empty() && declaration.associated.empty() && !header.contains("Self"))
+                file.binding_diagnostics.back().detail = binding_diagnostic::missing_requirement{ std::string(header) };
+        }
+        return false;
+    }
+
+    void template_registry::publish_extensions() {
+        // Index the complete set before resolving a receiver. Resolution can itself
+        // instantiate a record whose arguments use another extension.
+        for (const auto& [index, binding] : owners) {
+            auto& owner = binding->semantics;
+            auto& file = owner.file;
+            for (const auto& block : file.syntax.tree.extensions) {
+                if (block.interfaces.empty()) continue;
+                extension_provider provider{ &owner, &block };
+                for (const auto& p : block.patterns)
+                    if (!owner.fixed_extension_argument(p.spelling)) provider.parameters.push_back(p);
+                if (block.constraint && provider.parameters.empty()) {
+                    file.binding_diagnostics.push_back({ block.constraint->span, file.syntax.language(msg::constraint_template) });
+                    continue;
+                }
+                for (const auto bound : block.interfaces) {
+                    const auto path = path_name(bound.text(owner.source));
+                    bool ambiguous = false;
+                    const auto it = file.scope.lookup(interfaces, path.substr(0, path.find('<')), ambiguous);
+                    if (ambiguous || it == interfaces.end()) {
+                        file.binding_diagnostics.push_back({ bound, file.syntax.language(ambiguous ? msg::ambiguous_name : msg::unknown_concept, path) });
+                    } else if (!it->second.declaration->structural) {
+                        file.binding_diagnostics.push_back({ bound, file.syntax.language(msg::extension_interface, path) });
+                    } else {
+                        provider.contracts.emplace_back(bound, &it->second);
+                    }
+                }
+                for (const auto& member : block.methods) {
+                    const auto id = file.symbol_for(member.method);
+                    if (!id) continue;
+                    const auto& fn = context.function_syntax(*id);
+                    const auto name = fn.name.text(owner.source);
+                    const bool required = std::ranges::any_of(provider.contracts, [&](const auto& contract) {
+                        const auto& spec = *contract.second;
+                        return std::ranges::any_of(spec.declaration->requirements, [&](const auto& method) {
+                            return method.name.text(spec.owner->semantics.source) == name;
+                        });
+                    });
+                    if (required && !fn.contracts.file_private) provider.methods.push_back(*id);
+                    else if (member.override_) file.binding_diagnostics.push_back({ fn.name, file.syntax.language(msg::incompatible_override, name) });
+                }
+                extension_providers.push_back(std::move(provider));
+            }
+        }
+        for (const auto& provider : extension_providers) {
+            auto& owner = *provider.owner;
+            const auto& block = *provider.block;
+            const auto path = path_name(block.receiver.text(owner.source));
+            if (!provider.parameters.empty()) {
+                bool ambiguous = false;
+                const auto record = owner.file.scope.lookup_type_path(records, path.substr(0, path.find('<')), ambiguous);
+                if (!ambiguous && record != records.end()) {
+                    generic_extensions[record->first].push_back(&provider);
+                    continue;
+                }
+            } else if (const auto type = resolve(owner, {}, path); type != error) {
+                register_extension(type, provider, {});
+                continue;
+            }
+            owner.file.binding_diagnostics.push_back({ block.receiver, owner.file.syntax.language(msg::unknown_type, path) });
+        }
+        extensions_ready = true;
+        for (const auto& [name, providers] : generic_extensions) {
+            const auto& instances = records.at(name).records;
+            // New instances run apply_extensions when their layout is complete.
+            const auto count = instances.size();
+            for (std::size_t i = 0; i < count; ++i) apply_extensions(instances[i].second);
+        }
+        while (!applied_extensions.empty()) validate_extensions(applied_extensions.begin()->first);
+    }
+
+    void template_registry::apply_extensions(type_symbol type) {
+        if (!extensions_ready || generic_extensions.empty() || !is_native_type(type)) return;
+        const auto& record = context.declarations.native_definition(type);
+        if (record.incomplete || record.type_arguments.empty()) return;
+        const auto found = generic_extensions.find(std::string_view(record.name).substr(0, record.name.find('<')));
+        if (found == generic_extensions.end() || !prepared_extensions.insert(type).second) return;
+        // Resolving default arguments may grow the native type table.
+        const auto inputs = record.type_arguments;
+        for (const auto* provider : found->second) {
+            auto& owner = *provider->owner;
+            const auto& block = *provider->block;
+            const auto path = path_name(block.receiver.text(owner.source));
+            const auto parts = arguments_of(path);
+            const auto& parameters = provider->parameters;
+            if (parts.size() > inputs.size()) continue;
+            substitutions values;
+            std::size_t slot = 0;
+            for (std::size_t i = 0; i < parts.size() && slot < parameters.size(); ++i) {
+                if (parts[i] != parameters[slot].spelling.text(owner.source)) continue;
+                if (!capture_arguments(values, std::span(parameters).subspan(slot, 1), owner.source, std::span(inputs).subspan(i, 1))) break;
+                ++slot;
+            }
+            if (slot != parameters.size() || resolve(owner, values, path) != type) continue;
+            constraint_check check;
+            if (block.constraint && !evaluate(owner, values, *block.constraint, check)) continue;
+            register_extension(type, *provider, std::move(values));
+        }
+    }
+
+    void template_registry::register_extension(type_symbol type, const extension_provider& provider, substitutions values) {
+        auto& owner = *provider.owner;
+        auto& file = owner.file;
+        for (const auto& [bound, entry] : provider.contracts) {
+            const auto spelling = path_name(bound.text(owner.source));
+            const auto args = arguments_of(spelling);
+            const auto& decl = *entry->declaration;
+            interface_arguments supplied;
+            for (std::size_t i = 0; i < args.size() && i < decl.patterns.size(); ++i) {
+                const auto name = decl.patterns[i].spelling.text(entry->owner->semantics.source);
+                supplied.emplace(name, resolve(owner, values, args[i]));
+            }
+            if (!explicit_extensions[&decl].try_emplace(type, std::move(supplied)).second)
+                file.binding_diagnostics.push_back({ bound, file.syntax.language(msg::duplicate_declaration, spelling) });
+        }
+        for (const auto id : provider.methods) {
+            const auto& fn = context.function_syntax(id);
+            const auto name = fn.name.text(owner.source);
+            const auto [other, inserted] = context.interface_extensions.emplace(extension_key(name, type, {}), id);
+            if (!inserted && context[other->second].name != context[id].name)
+                file.binding_diagnostics.push_back({ fn.name, file.syntax.language(msg::duplicate_declaration, name) });
+        }
+        applied_extensions[type].push_back({ &provider, std::move(values) });
+    }
+
+    void template_registry::validate_extensions(type_symbol type) {
+        if (!extensions_ready) return;
+        auto pending = applied_extensions.extract(type);
+        if (pending.empty()) return;
+        for (const auto& implementation : pending.mapped()) {
+            const auto& provider = *implementation.provider;
+            auto& owner = *provider.owner;
+            auto& file = owner.file;
+            std::vector<symbol_id> witnesses;
+            const auto prior = file.binding_diagnostics.size();
+            for (const auto& [bound, entry] : provider.contracts) {
+                const auto count = file.binding_diagnostics.size();
+                if (!check_interface(owner, implementation.bindings, type, bound, true, &witnesses) && file.binding_diagnostics.size() == count)
+                    file.binding_diagnostics.push_back({ bound, file.syntax.language(msg::interface_mismatch, context.declarations.spelling(type), bound.text(owner.source)) });
+            }
+            if (file.binding_diagnostics.size() != prior) continue;
+            for (const auto& member : provider.block->methods) {
+                if (!member.override_) continue;
+                const auto id = file.symbol_for(member.method);
+                if (!id || !std::ranges::contains(provider.methods, *id) || std::ranges::contains(witnesses, *id)) continue;
+                const auto name = context.function_syntax(*id).name;
+                file.binding_diagnostics.push_back({ name, file.syntax.language(msg::incompatible_override, name.text(owner.source)) });
+            }
+        }
     }
 
     void template_registry::validate_implementations(type_symbol type) {
@@ -130,13 +291,14 @@ namespace mamba::detail {
             if (found == interfaces.end()) continue;
             const auto& spec = *found->second.declaration;
             if (!spec.structural && !depends_on_self(spec, found->second.owner->semantics.source)) continue;
-            if (!check_interface(owner, types, type, bound))
+            const auto prior = owner.file.binding_diagnostics.size();
+            if (!check_interface(owner, types, type, bound, true) && owner.file.binding_diagnostics.size() == prior)
                 owner.file.binding_diagnostics.push_back({ bound, owner.file.syntax.language(msg::interface_mismatch, context.declarations.spelling(type), name) });
         }
     }
 
     bool template_registry::implements(const interface_entry& entry, type_symbol type,
-                                       substitutions& types, bool& explicit_match) {
+                                       substitutions& types, bool& explicit_match, std::size_t* missing, std::vector<symbol_id>* witnesses) {
         const auto& decl = *entry.declaration;
         const auto& spec = entry.owner->semantics;
         const auto key = std::pair{ &decl, type };
@@ -147,6 +309,14 @@ namespace mamba::detail {
             ~guard() { stack.pop_back(); }
         } pop{ matching };
         explicit_match = false;
+        if (decl.structural) apply_extensions(type);
+        if (const auto blocks = explicit_extensions.find(&decl); blocks != explicit_extensions.end()) {
+            if (const auto it = blocks->second.find(type); it != blocks->second.end()) {
+                explicit_match = true;
+                for (const auto& [name, argument] : it->second)
+                    if (!unify(types, name, argument)) return false;
+            }
+        }
         if (!is_native_type(type) && (!decl.structural || type == void_type || type == null_pointer || type == reflection)) return false;
         // Resolving a dependent return type may append a new native record.
         const auto* record = is_native_type(type) ? &context.declarations.native_definition(type) : nullptr;
@@ -204,60 +374,16 @@ namespace mamba::detail {
                 if (p.name.text(spec.source) == name) return unify(types, name, provided);
             return resolve(spec, types, name) == provided;
         };
-        // A requirement cannot be witnessed by its own default implementation.
-        // Builtin receivers have no declaration body. Their methods are
-        // extensions visible at the concept's definition.
+        // Search real methods first. Interface defaults cannot satisfy their own requirements.
         for (const auto& required : decl.requirements) {
+            if (missing) *missing = static_cast<std::size_t>(&required - decl.requirements.data());
             const auto name = required.name.text(spec.source);
             const auto result = required.return_type ? path_name(required.return_type->text(spec.source)) : "void";
-            if (!record && !required.patterns.empty()) return false;
-            if (name == "iterator" && required.parameters.empty() &&
-                (is_array_type(type) || is_fixed_array(type) || context.declarations.span_pointer(type) != error)) {
-                if (!match(result, indexed_iterator(type))) return false;
-                continue;
-            }
-            if (!record) {
-                bool ambiguous = false;
-                const auto id = context.lookup_extension(spec.file.scope, type, {}, name, ambiguous);
-                if (!id || ambiguous) return false;
-                const auto& fn = context.function_syntax(*id);
-                if (fn.parameters.size() != required.parameters.size() + 1 || fn.unsafe_call != required.unsafe_call ||
-                    (required.declared_noexcept && !fn.declared_noexcept) || (required.declared_pure && !fn.declared_pure) ||
-                    (required.receiver_access == borrow_kind::view && fn.receiver_access == borrow_kind::mut)) return false;
-                compilation_unit_result scratch{};
-                scratch.scope = spec.file.scope;
-                scratch.syntax.language = spec.file.syntax.language;
-                file_semantics trial{ context, scratch, spec.source };
-                trial.templates = this;
-                trial.mode = file_semantics::binding_mode::requirement;
-                call_expression call{ required.name, {} };
-                call.method = true;
-                auto add = [&](type_symbol parameter) {
-                    call.arguments.push_back({ scratch.expressions.size() });
-                    scratch.syntax.tree.nodes.push_back({ required.name, name_expression{} });
-                    scratch.expressions.emplace_back(bound_expression{ parameter, value_category::lvalue });
-                };
-                add(type);
-                for (std::size_t i = 0; i < required.parameters.size(); ++i) {
-                    const auto& p = required.parameters[i];
-                    const auto& q = fn.parameters[i + 1];
-                    if (p.borrow != q.borrow || p.requires_constant != q.requires_constant || q.pack) return false;
-                    add(resolve(spec, types, path_name(p.type.text(spec.source))));
-                }
-                if (!fn.patterns.empty()) {
-                    if (!match(result, probe_call(trial, call, *id, nullptr).type)) return false;
-                } else {
-                    const auto& signature = std::get<function_symbol>(context[*id].value);
-                    for (std::size_t i = 0; i < signature.parameters.size(); ++i)
-                        if (std::get<parameter_symbol>(context[signature.parameters[i]].value).type != scratch.expressions[i]->type) return false;
-                    if (!match(result, signature.return_type)) return false;
-                }
-                continue;
-            }
             const method_patterns expected{ spec.source, required.patterns };
             struct witness {
                 type_symbol receiver;
                 node_id method;
+                std::optional<symbol_id> extension{};
             };
             std::vector<witness> candidates;
             std::set<type_symbol> visited;
@@ -290,24 +416,105 @@ namespace mamba::detail {
                 }
                 base = info.base;
             }
+            if (candidates.empty() && decl.structural) {
+                // The concept's imports and the receiver's namespace are stable
+                // across instantiations. Never use a caller's private extension.
+                bool ambiguous = false;
+                const auto id = context.lookup_extension(spec.file.scope, type, {}, name, ambiguous);
+                if (!id || ambiguous || !owners.contains(id->file_index)) return false;
+                auto add_extension = [&](symbol_id function) {
+                    const auto& fn = context.function_syntax(function);
+                    if (fn.extension && !fn.contracts.file_private && owners.contains(function.file_index))
+                        candidates.push_back({ type, std::get<function_symbol>(context[function].value).declaration, function });
+                };
+                const auto group = context.function_overloads(*id);
+                if (group.empty()) add_extension(*id);
+                else for (auto function : group) add_extension(function);
+            }
             if (candidates.empty()) return false;
             auto satisfies = [&](witness candidate) {
-                const auto& info = context.declarations.native_definition(candidate.receiver);
-                auto& provider = owners.at(info.file_index)->semantics;
+                const auto file = candidate.extension ? candidate.extension->file_index : context.declarations.native_definition(candidate.receiver).file_index;
+                auto& provider = owners.at(file)->semantics;
                 const auto& tree = provider.file.syntax.tree;
-                const auto& parent = std::get<native_type_declaration>(tree[{ info.node_index }].value);
                 // Resolving a dependent type can instantiate a new record and relocate syntax nodes.
                 const auto fn = std::get<function_declaration>(tree[candidate.method].value);
                 if (fn.visibility != member_visibility::public_ || !fn.has_receiver()) return false;
                 if (fn.parameters.size() != required.parameters.size() + 1) return false;
-                if (fn.patterns.size() != parent.patterns.size() + required.patterns.size()) return false;
 
                 if (fn.unsafe_call != required.unsafe_call || fn.result_reference != required.result_reference) return false;
                 if (required.declared_noexcept && !fn.declared_noexcept) return false;
                 if (required.declared_pure && !fn.declared_pure) return false;
                 if (required.receiver_access == borrow_kind::view && fn.receiver_access == borrow_kind::mut) return false;
 
-                const method_patterns provided{ provider.source, std::span(fn.patterns).subspan(parent.patterns.size()) };
+                if (candidate.extension && required.patterns.empty() && !fn.patterns.empty()) {
+                    // Check constrained receiver templates with the concrete
+                    // parameter types, without any argument conversions.
+                    compilation_unit_result scratch{};
+                    scratch.scope = spec.file.scope;
+                    scratch.syntax.language = spec.file.syntax.language;
+                    file_semantics trial{ context, scratch, spec.source };
+                    trial.templates = this;
+                    trial.mode = file_semantics::binding_mode::requirement;
+                    call_expression call{ required.name, {} };
+                    call.method = true;
+                    auto add = [&](type_symbol parameter) {
+                        call.arguments.push_back({ scratch.expressions.size() });
+                        scratch.syntax.tree.nodes.push_back({ required.name, name_expression{} });
+                        scratch.expressions.emplace_back(bound_expression{ parameter, value_category::lvalue });
+                    };
+                    add(type);
+                    for (std::size_t i = 0; i < required.parameters.size(); ++i) {
+                        const auto& p = required.parameters[i];
+                        const auto& q = fn.parameters[i + 1];
+                        if (p.borrow != q.borrow || p.reference != q.reference || p.requires_constant != q.requires_constant || q.pack) return false;
+                        add(resolve(spec, types, path_name(p.type.text(spec.source))));
+                    }
+                    const auto signature = probe_signature(trial, call, *candidate.extension, nullptr);
+                    if (!signature || signature->parameters.size() != call.arguments.size()) return false;
+                    for (std::size_t i = 0; i < call.arguments.size(); ++i)
+                        if (signature->parameters[i].type != scratch.expressions[i]->type) return false;
+                    return match(result, signature->result.type);
+                }
+
+                substitutions args;
+                std::size_t inherited = 0;
+                if (candidate.extension) {
+                    if (!fn.patterns.empty()) {
+                        const auto group = families.find(context.template_key(*candidate.extension));
+                        if (group == families.end() || !group->second.primary) return false;
+                        const auto& origin = group->second.primary->declaration;
+                        inherited = origin.receiver_arguments;
+                        if (inherited) {
+                            if (inherited > fn.patterns.size() || (!is_native_type(type) && !is_distinct_type(type))) return false;
+                            const auto& inputs = is_native_type(type) ? context.declarations.native_definition(type).type_arguments :
+                                context.declarations.distinct_definition(type).type_arguments;
+                            arguments captured(inherited);
+                            if (origin.receiver_defaults > inputs.size() ||
+                                !bind_receiver(captured, origin, std::span(inputs).first(inputs.size() - origin.receiver_defaults))) return false;
+                            for (std::size_t i = 0; i < inherited; ++i) {
+                                const auto parameter = fn.patterns[i].spelling.text(provider.source);
+                                if (!unify(args, parameter, captured[i].type)) return false;
+                                if (captured[i].scalar) args.scalars.emplace(parameter, *captured[i].scalar);
+                                if (captured[i].read_only) args.view_types.emplace(parameter);
+                            }
+                            if (origin.extension) {
+                                if (origin.receiver_defaults && resolve(provider, args, path_name(fn.owner.text(provider.source))) != type) return false;
+                                constraint_check check;
+                                if (origin.extension->constraint && !evaluate(provider, args, *origin.extension->constraint, check)) return false;
+                            }
+                        } else if (fn.patterns.front().spelling.text(provider.source) == fn.owner.text(provider.source)) {
+                            inherited = 1;
+                            if (!unify(args, fn.owner.text(provider.source), type)) return false;
+                        }
+                    }
+                } else {
+                    const auto& info = context.declarations.native_definition(candidate.receiver);
+                    const auto& parent = std::get<native_type_declaration>(tree[{ info.node_index }].value);
+                    inherited = parent.patterns.size();
+                    args = candidate.receiver == type ? actual : record_types(provider, parent, candidate.receiver);
+                }
+                if (fn.patterns.size() != inherited + required.patterns.size()) return false;
+                const method_patterns provided{ provider.source, std::span(fn.patterns).subspan(inherited) };
                 if (provided.signature() != expected.signature()) return false;
                 if (fn.constraint) {
                     if (!required.constraint) return false;
@@ -315,7 +522,6 @@ namespace mamba::detail {
                         expected.normalize(path_name(required.constraint->span.text(spec.source)))) return false;
                 }
 
-                const auto args = candidate.receiver == type ? actual : record_types(provider, parent, candidate.receiver);
                 auto compare = [&](std::string_view lhs, std::string_view rhs) {
                     const auto a = expected.normalize(lhs);
                     const auto b = provided.normalize(rhs);
@@ -336,7 +542,7 @@ namespace mamba::detail {
                     const auto& parameter = required.parameters[i];
                     const auto& implementation = fn.parameters[i + 1];
                     if (parameter.borrow != implementation.borrow || parameter.reference != implementation.reference) return false;
-                    if (parameter.requires_constant != implementation.requires_constant || parameter.pack != implementation.pack) return false;
+                    if (parameter.requires_constant != implementation.requires_constant || parameter.pack != implementation.pack || parameter.view_pack != implementation.view_pack) return false;
                     if (!compare(parameter_type_name(parameter, spec.source), parameter_type_name(implementation, provider.source))) return false;
                 }
                 return compare(result, fn.return_type ? path_name(fn.return_type->text(provider.source)) : "void");
@@ -352,11 +558,13 @@ namespace mamba::detail {
                 if (!satisfies(candidate)) continue;
                 if (selected) return false;
                 level = candidate.receiver;
+                if (witnesses && candidate.extension) witnesses->push_back(*candidate.extension);
                 selected = std::move(types);
             }
             if (!selected) return false;
             types = std::move(*selected);
         }
+        if (missing) *missing = decl.requirements.size();
         for (const auto& assoc : decl.associated) {
             const auto it = types.types.find(assoc.name.text(spec.source));
             if (it == types.types.end()) return false;
@@ -493,31 +701,29 @@ namespace mamba::detail {
         }
     }
 
-    type_symbol template_registry::block_input(file_semantics& caller, type_symbol receiver, source_span method, bool& returns_void) {
-        const auto found = find_defaults(caller, receiver, method.text(caller.source));
-        std::optional<type_symbol> input;
-        for (const auto& match : found) {
+    std::optional<template_registry::inline_callback> template_registry::block_input(file_semantics& caller, type_symbol receiver, source_span method) {
+        const auto name = method.text(caller.source);
+        if (!has_interface_default(name)) return {};
+        std::optional<inline_callback> signature;
+        for (const auto& match : find_defaults(caller, receiver, name)) {
             const auto& origin = match.method->declaration;
             const auto& owner = origin.owner->semantics;
             const auto* block = callback(owner, context.function_syntax(origin.id));
             if (!block) continue;
-            if (input) {
-                caller.file.binding_diagnostics.push_back({ method, caller.file.syntax.language(msg::ambiguous_name, method.text(caller.source)) });
-                return error;
+            if (signature) {
+                caller.file.binding_diagnostics.push_back({ method, caller.file.syntax.language(msg::ambiguous_name, name) });
+                return inline_callback{ error, false };
             }
-            input = resolve(owner, match.types, path_name(block->parameters.front().text(owner.source)));
-            returns_void = path_name(block->result.text(owner.source)) == "void";
+            const auto type = resolve(owner, match.types, path_name(block->parameters.front().text(owner.source)));
+            signature = inline_callback{ type, path_name(block->result.text(owner.source)) == "void" };
         }
-        if (found.empty()) {
-            caller.file.binding_diagnostics.push_back({ method,
-                caller.file.syntax.language(msg::unknown_member, context.declarations.spelling(receiver), method.text(caller.source)) });
-            return error;
-        }
-        if (!input || *input == error || *input == void_type || is_fixed_array(*input)) {
+        // A non-inline callback keeps its lambda and uses ordinary call deduction.
+        if (!signature) return {};
+        if (signature->input == error || signature->input == void_type || is_fixed_array(signature->input)) {
             caller.file.binding_diagnostics.push_back({ method, caller.file.syntax.language(msg::vector_iteration) });
-            return error;
+            return inline_callback{ error, false };
         }
-        return *input;
+        return signature;
     }
 
     std::optional<symbol_id> template_registry::default_method(file_semantics& caller, type_symbol receiver, const call_expression& source, const substitutions* bindings, default_lookup& lookup) {
@@ -579,8 +785,11 @@ namespace mamba::detail {
                     (signature.result != void_type && (signature.result != body->type || body->scalar))) continue;
                 enclosing.types.emplace(path_name(block->span.text(owner.source)), context.declarations.intern_signature(signature));
             } else {
+                // A unique default supplies the interface's associated types
+                // before the closure can contribute its own type and result.
+                if (found.size() == 1 && lookup.bind_callables) lookup.bind_callables(origin.id, enclosing);
                 const auto prior = caller.file.binding_diagnostics.size();
-                auto args = deduce(caller, call, method, bindings);
+                auto args = deduce(caller, call, method, bindings, error, error, &enclosing);
                 caller.file.binding_diagnostics.resize(prior);
                 if (!args) continue;
                 actual = std::move(*args);

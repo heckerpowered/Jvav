@@ -135,7 +135,7 @@ fun main(): int {
 }
 """, status=12)
     run("""
-struct Indexed<T, N: int>(val item: T, val rank: int = N) {
+struct Indexed<T, val N: int>(val item: T, val rank: int = N) {
     fun get(): int = rank
 }
 fun main(): int = Indexed<int, 42>(item: 4).get()

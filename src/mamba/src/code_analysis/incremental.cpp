@@ -1,3 +1,4 @@
+#include <library_roles.h>
 #include <code_analysis/binding/allocation.h>
 #include <code_analysis/binding/construction.h>
 #include <code_analysis/binding/evaluation.h>
@@ -12,6 +13,7 @@
 #include <code_analysis/binding/templates.h>
 
 #include "binding/analysis_functions.h"
+#include "proof/queries.h"
 #include "binding/file_jobs.h"
 #include "binding/incremental_analysis.h"
 
@@ -77,7 +79,7 @@ namespace mamba {
         };
 
         struct dependencies {
-            // Scopes and some generated symbols borrow source spellings.
+            // Scopes and some generated symbols refer to source spellings.
             // The revision passed to update() need not outlive the call.
             std::shared_ptr<const std::string> text;
             std::vector<symbol_id> functions;
@@ -142,9 +144,9 @@ namespace mamba {
         bool ordinary_functions(const compilation_unit_result& file, const source_names& names) {
             // The heap provider is validated across the entire namespace,
             // including files with no explicit calls to the provider.
-            if (file.scope.name == "std.memory.resource") return false;
+            if (file.scope.name == library_roles::heap_module) return false;
             const auto& tree = file.syntax.tree;
-            if (file.syntax.has_errors() || !tree.annotations.empty() || !tree.concepts.empty() || !tree.interfaces.empty() ||
+            if (file.syntax.has_errors() || !tree.annotations.empty() || !tree.concepts.empty() || !tree.error_sets.empty() || !tree.interfaces.empty() || !tree.extensions.empty() ||
                 !tree.function_types.empty() || !file.function_addresses.empty() || !file.closures.empty() ||
                 !file.indirect_calls.empty() || !file.instruction_calls.empty() || !file.access_overloads.empty() || !file.receiver_calls.empty() || !file.forwarded_calls.empty() ||
                 !file.syntax.machines.architectures.empty() || !file.syntax.machines.instructions.empty() ||
@@ -606,7 +608,7 @@ namespace mamba {
             // change a callee's summary. The standard roots also depend on
             // their exact source, even if the declared signatures match.
             const bool reuse_allocations = same_functions && changed && context.allocations &&
-                context.files[*changed].scope.name != "std.memory.pages" && context.files[*changed].scope.name != "std.memory.allocator" &&
+                context.files[*changed].scope.name != library_roles::pages && context.files[*changed].scope.name != library_roles::allocator &&
                 !std::ranges::contains(functions.allocations, *changed, &symbol_id::file_index);
             if (!reuse_allocations) detail::bind_allocation_roots(context, source);
             detail::bind_loop_specializations(context, source, functions.batches);
@@ -621,6 +623,7 @@ namespace mamba {
             if (cacheable) detail::evaluate_constants(context, functions, analysis, changed, reuse_allocations, inactive_assertions);
             else detail::evaluate_constants(context, functions);
             check_declarations(state.clean.machines, [&] { machine::bind_declarations(context); });
+            proof::explain_queries(context);
         }
 
         // Keep source node IDs for records, enums and generated constructors
@@ -652,7 +655,7 @@ namespace mamba {
         // modifiers and the entire source of locally replayed templates.
         std::optional<std::vector<std::string_view>> consumer_declarations(const parse_result& syntax, std::string_view text, const compilation_unit_result* prior, bool ignore_private_arguments = false) const {
             const auto& tree = syntax.tree;
-            if (!syntax.lexical.diagnostics.empty() || !tree.annotations.empty() || !tree.concepts.empty() || !tree.interfaces.empty() ||
+            if (!syntax.lexical.diagnostics.empty() || !tree.annotations.empty() || !tree.concepts.empty() || !tree.error_sets.empty() || !tree.interfaces.empty() || !tree.extensions.empty() ||
                 !tree.function_types.empty() || !syntax.machines.architectures.empty() || !syntax.machines.instructions.empty() ||
                 syntax.has_constant_evaluation ||
                 std::ranges::any_of(tree.nodes, [](const auto& node) {
@@ -1363,7 +1366,7 @@ namespace mamba {
             const bool extended_before_bodies = !records_only();
             if (extended_before_bodies && (!can_extend || context.declarations.native_types.size() != first)) return false;
             state.registry.bind_bodies();
-            state.registry.index_defaults(binding.semantics);
+            if (target != purpose::full) state.registry.index_defaults(binding.semantics);
             const bool extending = !records_only();
             if (extending && !can_extend) return false;
             if (extending && state.variants && state.variants->inactive.size() + state.variants->active.has_value() >= template_state::alternatives::max_variants) return false;
@@ -1416,7 +1419,7 @@ namespace mamba {
                         if (!state.bindings[i]) return false;
                         if (state.bindings[i]->signatures_only) continue;
                         context.files[i].interface_methods.clear();
-                        state.registry.index_defaults(state.bindings[i]->semantics);
+                        if (target != purpose::full) state.registry.index_defaults(state.bindings[i]->semantics);
                     }
                     if (bound != state.registry.instance_count() || signatures != context.declarations.signatures.size()) return false;
                 }
@@ -1526,7 +1529,7 @@ namespace mamba {
             if (source.dependency || source.index_only || source.module != context.module(index) ||
                 !file.record_arguments.empty() || (!file.function_arguments.empty() && file.template_definitions.empty()) ||
                 !file.closures.empty() || !file.reflection_kinds.empty() || !file.native_symbols.empty() ||
-                file.scope.name == "std.memory.resource") return {};
+                file.scope.name == library_roles::heap_module) return {};
             bool asynchronous = false;
             bool defaults = !file.default_evaluators.empty();
             for (auto id : files[index].functions) {
@@ -1632,6 +1635,7 @@ namespace mamba {
         void remember_operators(std::size_t index, const detail::file_binding& binding) {
             const auto& scope = binding.semantics.file.scope;
             auto& calls = files[index].external_calls;
+            calls.insert(calls.end(), binding.semantics.associated_lookups.begin(), binding.semantics.associated_lookups.end());
             for (const auto& key : binding.semantics.operator_lookups) {
                 calls.push_back(qualify(scope.name, key));
                 for (const auto& imported : scope.imports) calls.push_back(qualify(imported, key));
@@ -1836,6 +1840,7 @@ namespace mamba {
         // are valid only for invalidation once the files have been replaced.
         const auto old_constants = std::exchange(context.constants, {});
         context.functions.clear();
+        context.interface_extensions.clear();
         context.overloads.clear();
         previous->files.resize(sources.size());
         previous->effects.resize(sources.size());
@@ -1898,6 +1903,7 @@ namespace mamba {
             while (!members.empty() && members.back().index > tree.root.index) members.pop_back();
             tree.nodes.resize(tree.root.index + 1);
             for (const auto& decl : tree.concepts) file.names.emplace(decl.name.text(sources[i].text));
+            for (const auto& decl : tree.error_sets) file.names.emplace(decl.spelling);
             for (const auto& decl : tree.interfaces) {
                 file.names.emplace(decl.name.text(sources[i].text));
                 for (const auto& fn : decl.requirements) file.names.emplace(fn.name.text(sources[i].text));
@@ -1936,7 +1942,7 @@ namespace mamba {
             auto& file = collected[i];
             template_names.merge(file.names);
             has_records |= file.has_records;
-            declarations.publish(std::move(*file.declarations), sources[i].text, context.files[i].syntax.tree, pending);
+            declarations.publish(std::move(*file.declarations), sources[i].text, context.files[i].syntax.tree, pending, context.c_calls.cpp_binding_file == i);
         }
         declarations.resolve_types(pending);
         // Enum identities and ordinal constants can be embedded anywhere in
@@ -2048,10 +2054,13 @@ namespace mamba {
         // effects through the complete call graph.
         for (const auto i : rebound) templates.collect(i, *bindings[i]);
         templates.publish();
+        // A for constexpr can materialize a sequence before the later heap pass.
+        if (std::ranges::any_of(context.files, [](const auto& file) { return file.scope.name == library_roles::allocator; }))
+            detail::bind_allocation_roots(context, [&](std::size_t i) { return sources[i].text; });
         machine::index_functions(context);
         detail::finish_bindings(active, templates);
         templates.bind_bodies();
-        templates.index_defaults(active);
+        if (previous->target != purpose::full) templates.index_defaults(active);
         for (const auto i : rebound) {
             // Inferred fields can still refine generated constructor
             // signatures until all default and template bodies are bound.

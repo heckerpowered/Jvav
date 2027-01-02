@@ -43,7 +43,7 @@ namespace mamba::detail {
             symbol_id receiver;
             std::optional<source_span> call_site{};
         };
-        using handler = std::function<void(exception_value, const state&)>;
+        using handler = std::function<void(exception_domain, const state&)>;
 
         class initialization {
             compilation_context& context;
@@ -166,7 +166,7 @@ namespace mamba::detail {
                     for (auto& entry : caught) entry = path;
                     if (expression.kind == try_kind::optional) empty_result = path;
                 }
-                visit(at, expression.body, path, [&](exception_value e, const state& site) {
+                visit(at, expression.body, path, [&](exception_domain e, const state& site) {
                     if (expression.kind == try_kind::forced) return;
                     if (expression.kind == try_kind::optional) {
                         empty_result.merge(site);
@@ -174,11 +174,12 @@ namespace mamba::detail {
                     }
                     for (std::size_t i = 0; i < caught.size(); ++i) {
                         const auto& arm = expression.handlers[i];
-                        bool hit = false;
-                        arm.for_each_pattern([&](auto pattern) { hit |= exception_pattern(context, at.source, pattern).contains(exception_code(context, e)); });
-                        if (!hit) continue;
+                        exception_domain filter;
+                        arm.for_each_pattern([&](auto pattern) { filter.unite(exception_filter(context, at.source, pattern)); });
+                        if (e.intersect(filter).empty()) continue;
                         caught[i].merge(site);
-                        if (!arm.guard) return;
+                        if (!arm.guard) e = e.without(filter);
+                        if (e.empty()) return;
                     }
                     if (unwind) unwind(e, site);
                 }, absent);
@@ -218,9 +219,9 @@ namespace mamba::detail {
                             frame->send(node, path);
                         if (known) check_call(at, *call, *id, site, path);
                         if (unwind) {
-                            for (auto e : operation_exceptions(context, source, node, false)) unwind(e, path);
+                            if (auto raised_set = operation_exceptions(context, source, node, false); !raised_set.empty()) unwind(std::move(raised_set), path);
                             if (const auto* raised = std::get_if<throw_statement>(&current.value))
-                                for (auto e : operation_exceptions(context, source, raised->expression, true)) unwind(e, path);
+                                if (auto raised_set = operation_exceptions(context, source, raised->expression, true); !raised_set.empty()) unwind(std::move(raised_set), path);
                         }
                         if (assignment) {
                             if (auto index = field(source, assignment->target, at.receiver)) write(at, *assignment, *index, site, path);
@@ -229,7 +230,7 @@ namespace mamba::detail {
                         if (const auto* value = source.expression_for(node); value && value->noreturn) path.reachable = false;
                         continue;
                     }
-                    if (std::holds_alternative<lambda_expression>(current.value) || std::holds_alternative<noexcept_expression>(current.value) ||
+                    if (std::holds_alternative<lambda_expression>(current.value) || std::holds_alternative<unevaluated_expression>(current.value) ||
                         std::holds_alternative<layout_expression>(current.value)) continue;
                     pending.push_back({ node, true });
                     if (assignment) {
@@ -294,11 +295,13 @@ namespace mamba::detail {
                     handler unwind = outer;
                     if (!block.handlers.empty()) {
                         if (provisional) for (auto arm : block.handlers) merge(arm.target, path);
-                        unwind = [&](exception_value e, const state& site) {
+                        unwind = [&](exception_domain e, const state& site) {
                             for (auto arm : block.handlers) {
-                                if (exception_pattern(context, at.source, arm.pattern).contains(exception_code(context, e))) {
+                                const auto filter = exception_filter(context, at.source, arm.pattern);
+                                if (!e.intersect(filter).empty()) {
                                     merge(arm.target, site);
-                                    return;
+                                    e = e.without(filter);
+                                    if (e.empty()) return;
                                 }
                             }
                             if (outer) outer(e, site);
@@ -325,7 +328,7 @@ namespace mamba::detail {
                     } else if (const auto* raised = std::get_if<throw_terminator>(&term)) {
                         visit(at, raised->expression, path, unwind);
                         if (unwind && path.reachable)
-                            for (auto e : operation_exceptions(context, at.source, raised->expression, true)) unwind(e, path);
+                            if (auto raised_set = operation_exceptions(context, at.source, raised->expression, true); !raised_set.empty()) unwind(std::move(raised_set), path);
                     }
                 }
                 frame = current.outer;

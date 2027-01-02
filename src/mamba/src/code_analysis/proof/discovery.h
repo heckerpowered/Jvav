@@ -10,6 +10,7 @@ namespace mamba::proof {
     // Failure to establish a law leaves the previously proved facts intact.
     void discover(integers& math, const function& fn, const arguments& inputs, bit domain, const word& result, detail_level level, report& output);
 
+    proof_result explain_order(const function& fn, std::vector<symbol_id>& dependencies);
     bool describe_state(const function& fn, report& output);
     bool same_state_update(const function& before, const function& after);
     std::optional<rewrite> redundant_update(const function& fn, std::string_view source);

@@ -553,8 +553,8 @@ fun main(): int { var a = "hello"; val v: string_view = pass(ref a); return v ==
 fun ok(s: string_view): string_view = try { val v: string_view = s; v } catch { string_view("") }
 fun main(): int = ok("hello") == "hello" ? 42 : 1
 """, status=42)
-    # Local scatter arrays retain the loans of every stored element. A span
-    # created before filling the array cannot account for later loans.
+    # Local scatter arrays preserve the storage dependencies of every stored element. A span
+    # created before filling the array cannot account for later references.
     scatter = "import std.io\nimport std.memory\n"
     reject(scatter + """
 fun bad(input: string) {

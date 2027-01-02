@@ -1,10 +1,12 @@
-// jvav:target hosted
+#if target.hosted
 namespace std.utility.uuid
 
+import std.detail.optimization
 import std.memory
 import std.cryptography.primitives.random
 
 /** Generates a version 4 UUID. A system entropy failure throws random_failed. */
+[bootstrap_operation("checked uuid_v4")]
 fun uuid_v4(): uuid {
     var data: byte[16] = {}
     if (!secure_random(span<byte>(data))) throw uuid_error.random_failed
@@ -16,3 +18,4 @@ fun uuid_v4(): uuid {
     }
     return uuid((a & 0xffffffffffff0fff) | 0x4000, (b & 0x3fffffffffffffff) | 0x8000000000000000)
 }
+#endif

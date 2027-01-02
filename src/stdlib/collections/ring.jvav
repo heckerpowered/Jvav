@@ -1,8 +1,11 @@
 namespace std.collections
 
+import std.detail.optimization
+
 enum buffer_error { invalid_capacity }
 
 /** Preallocate a fixed number of slots. A full buffer never overwrites unread items. */
+[bootstrap_operation("allocate 24")]
 class ring_buffer<T> {
     private val items = deque<T>()
     val capacity: usize
@@ -11,7 +14,9 @@ class ring_buffer<T> {
         this.capacity = capacity
         this.items.reserve(capacity)
     }
+    [bootstrap_operation("load 0")]
     fun size(): usize = this.items.size()
+    [bootstrap_operation("empty")]
     fun empty(): bool = this.items.empty()
     fun full(): bool = this.size() == this.capacity
     fun try_push(move value: T): bool {
@@ -39,8 +44,10 @@ struct intrusive_link<T> {
 enum link_error { already_linked }
 
 /** Non-owning, allocation-free forward links. Keep nodes alive and stationary until removed. */
+[bootstrap_operation("allocate 24")]
 class intrusive_list<T> {
     private var head: intrusive_link<T>* = null
+    [bootstrap_operation("empty")]
     fun empty(): bool = this.head == null
     unsafe fun push_front(node: intrusive_link<T>*) {
         unsafe {

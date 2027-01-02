@@ -169,6 +169,9 @@ namespace mamba {
         }
 
         constant_value fold_integer_cast(const constant_value& value, type_symbol type, unsigned offset) {
+            // A numeric address has no constant-heap provenance. Leave the
+            // conversion to runtime instead of truncating it to integer_width(pointer).
+            if (is_pointer(type) || is_function_pointer(type)) return {};
             if (const auto* flag = std::get_if<bool>(&value)) return represent(*flag ? 1 : 0, type, true);
             const auto n = integer_value(value);
             if (!n) return {};

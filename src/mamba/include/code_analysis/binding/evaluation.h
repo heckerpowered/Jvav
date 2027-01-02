@@ -24,37 +24,23 @@ namespace mamba::detail {
 
     constant_value expand_machine(const compilation_context& context, const machine_expansion& expansion, symbol_id member, std::span<const constant_value> arguments);
 
-    inline bool is_named_dependency(std::string_view name) {
-        return name == "std.build.project$package" || name == "std.build.library$package";
-    }
-
-    inline bool is_build_dependency(std::string_view name) {
-        return name == "std.build.project$dependency" || name == "std.build.library$dependency" || is_named_dependency(name);
-    }
-
-    struct local_dependency { constant_string path; };
-    struct git_dependency { constant_string url, revision; };
-    struct named_dependency { constant_string name, revision; };
-    struct product_dependency { constant_string name; };
-    using build_dependency = std::variant<local_dependency, git_dependency, named_dependency, product_dependency>;
-
-    struct build_result {
-        constant_array fields;
-        std::vector<build_dependency> dependencies;
-    };
-
-    // The driver has checked the entry signature and the bundled result class.
-    // Materialize its fields for the host without allocating a runtime object.
-    build_result evaluate_build(const compilation_context& context, symbol_id entry, constant_value argument);
+    // Invoke a bound function on constant arguments. The returned storage is
+    // frozen and can be passed to a later evaluation without copying it.
+    constant_value evaluate_function(const compilation_context& context, symbol_id entry, std::span<const constant_value> arguments);
 
     // Run after cross-file name resolution. Results are separate from local
     // constant folding because a callee body can change without a signature edit.
     void check_memory(compilation_context& context, std::size_t worker_count = 0);
     void check_view_lifetimes(compilation_context& context);
-    constant_value template_constant(const compilation_context& context, const compilation_unit_result& file, node_id node);
+    bool contains_evaluation_storage(const constant_value& value);
+    struct constant_iteration {
+        node_id has_next, next;
+    };
+
+    constant_value template_constant(const compilation_context& context, const compilation_unit_result& file, node_id node, std::optional<symbol_id>* pending_body = nullptr, const constant_iteration* iteration = nullptr);
     // Completion can bind an intact condition while another function in
     // the same source is mid-edit. Callee files must still be valid.
-    constant_value probe_constant(const compilation_context& context, const compilation_unit_result& file, node_id node);
+    constant_value probe_constant(const compilation_context& context, const compilation_unit_result& file, node_id node, std::optional<symbol_id>* pending_body = nullptr, const constant_iteration* iteration = nullptr);
     struct analysis_functions;
     void evaluate_constants(compilation_context& context, const analysis_functions& functions, std::size_t worker_count = 0);
 }

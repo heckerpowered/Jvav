@@ -114,7 +114,7 @@ namespace mamba::proof {
             return line;
         }
 
-        void order(const function& fn, std::size_t k, detail_level level, report& output) {
+        bool order(const function& fn, std::size_t k, detail_level level, report& output, bool explain = false) {
             integers math(level == detail_level::full ? 110000 : 70000);
             execution first(math, fn), second(math, fn);
             const auto x = first.parameters(2, 0);
@@ -128,7 +128,7 @@ namespace mamba::proof {
             else y[k] = second.parameters(2, 1)[k];
             const auto dx = first.domain(fn, x, false), dy = second.domain(fn, y, false);
             const auto pairs = math.both(math.both(dx, dy), math.compare(less, x[k], y[k]));
-            if (!pairs) return;
+            if (!pairs) return false;
             const auto a = first.run(x, dx), b = second.run(y, dy);
             const auto rises = math.both(pairs, math.compare(less, a, b));
             const auto drops = math.both(pairs, math.compare(greater, a, b));
@@ -137,11 +137,16 @@ namespace mamba::proof {
             if (!drops || !rises) {
                 if (fn.arity() == 1) output.properties.emplace_back(language(drops ? msg::proof_nonincreasing : msg::proof_nondecreasing));
                 else output.properties.emplace_back(language(drops ? msg::proof_monotone_down : msg::proof_monotone_up, arg));
-                return;
+                if (explain) {
+                    const auto relation = drops ? "f(x) < f(y)" : "f(x) > f(y)";
+                    output.properties.back() += " " + language(intervals ? msg::sayswho_adjacent : msg::sayswho_pairs, arg, relation);
+                }
+                return true;
             }
             const auto down = change(math, fn, x, y, k, drops, true);
             const auto up = change(math, fn, x, y, k, rises, true);
             section(output, language(msg::proof_nonmonotone, arg) + "\n    " + down + "\n    " + up);
+            return false;
         }
 
         // On the full domain the decision diagram has canonical edges.
@@ -252,6 +257,34 @@ namespace mamba::proof {
                 if (const auto map = homomorphism(fn); !map.empty()) section(output, language(msg::proof_homomorphism, map));
             }
         }
+    }
+
+    proof_result explain_order(const function& fn, std::vector<symbol_id>& dependencies) {
+        if (!fn.effect_free() || !fn.signature.dispatch_targets.empty() || !fn.arity() || fn.arity() > 2 || !is_integer(fn.signature.return_type)) throw incomplete::unsupported;
+        if (!fn.well_formed()) throw incomplete::invalid;
+        // As in discover(), do not silently narrow the advertised domain to
+        // a stricter inferred precondition.
+        integers math(150000);
+        execution query(math, fn);
+        query.record_dependencies(dependencies);
+        const auto inputs = query.parameters();
+        const auto domain = query.domain(fn, inputs);
+        if (!domain) return {false, fn.language()(msg::proof_empty)};
+        if (query.domain(fn, inputs, false) != domain) throw incomplete::partial;
+        query.run(inputs, domain);
+        bool established = true;
+        std::string result;
+        for (std::size_t k = 0; k < inputs.size(); ++k) {
+            if (!is_integer(fn.type(k))) continue;
+            report output;
+            if (!order(fn, k, detail_level::full, output, true)) established = false;
+            if (!result.empty()) result += "\n";
+            if (!output.properties.empty()) result += output.properties.front();
+            else if (!output.mathematics.empty()) result += output.mathematics;
+            else result += fn.language()(msg::sayswho_no_pairs, fn.parameter(k).name);
+        }
+        if (result.empty()) throw incomplete::unsupported;
+        return {established, std::move(result)};
     }
 
     void discover(integers& math, const function& fn, const arguments& inputs, bit domain, const word& result, detail_level level, report& output) {

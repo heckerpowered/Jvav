@@ -88,6 +88,7 @@ namespace mamba::detail {
     [[nodiscard]] constant_value fold_bit_update(const bound_operator& field, const constant_value& storage, const constant_value& replacement);
     [[nodiscard]] constant_value fold_integer_cast(const constant_value& value, type_symbol type, unsigned offset);
     [[nodiscard]] constant_value fold_unary(const bound_operator& op, const constant_value& operand);
+    [[nodiscard]] constant_value fold_unary(const bound_operator& op, const constant_value& operand, const declaration_index& declarations);
     [[nodiscard]] constant_value fold_binary(token_kind operation, const constant_value& left,
                                              const constant_value& right, std::size_t& remaining_concat_bytes);
 } // namespace mamba::detail

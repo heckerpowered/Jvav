@@ -1,5 +1,6 @@
 namespace std.collections
 
+import std.detail.optimization
 import std.utility
 import std.memory
 import std.memory.allocator
@@ -28,7 +29,9 @@ inline fun collection_less<T>(view a: T, view b: T): bool {
 
 /** Iterates without exposing the underlying mutable vector. */
 class entry_iterator<T, A = default_allocator<T>>(private val cursor: vector_iterator<T, A>) : iterator<T> {
+    [bootstrap_operation("forward has_next")]
     fun has_next(): bool = this.cursor.has_next()
+    [bootstrap_operation("forward next")]
     fun next(): T = this.cursor.next()
 }
 
@@ -40,11 +43,13 @@ class map_iterator<K, V, A>(private val entries: vector<map_entry<K, V>, A>,
                             private val revision: usize) : iterator<pair<K, V>> {
     private var position: usize = 0
 
+    [bootstrap_operation("forward has_next")]
     fun has_next(): bool {
         if (this.entries.version() != this.revision) fastfail()
         return this.position < this.entries.size()
     }
 
+    [bootstrap_operation("forward next")]
     inline fun next(): pair<K, V> {
         if (!this.has_next()) fastfail()
         val index = this.position
@@ -91,6 +96,7 @@ using bucket_allocator<Entry, A> = conditional<typeof(A) == typeof(throwing_allo
  * Iteration yields pairs in unspecified order. Adding or removing keys invalidates
  * iterators. Replacing a value preserves the original key and iterator positions.
  */
+[bootstrap_operation("allocate 24")]
 class hash_map<K, V, A = default_allocator<map_entry<K, V>>, B = bucket_allocator<map_entry<K, V>, A>> : iterable<pair<K, V>>, sized {
     private val entries: vector<map_entry<K, V>, A>
     // The index plus one fits below the mask even at 75% load. For
@@ -107,8 +113,11 @@ class hash_map<K, V, A = default_allocator<map_entry<K, V>>, B = bucket_allocato
         this.buckets = vector<usize, B>(move indices)
     }
 
+    [bootstrap_operation("load 0")]
     fun size(): usize = this.entries.size()
+    [bootstrap_operation("empty")]
     fun empty(): bool = this.entries.empty()
+    [bootstrap_operation("forward iterator")]
     fun iterator(): map_iterator<K, V, A> = map_iterator<K, V, A>(this.entries, this.entries.version())
 
     // A rebuild must use the destination mask. An existing nonempty
@@ -136,6 +145,16 @@ class hash_map<K, V, A = default_allocator<map_entry<K, V>>, B = bucket_allocato
         else return index
     }
 
+    // A nonzero odd stride visits every slot of a power-of-two table.
+    // Use different bits for the initial slot and for the step so that
+    // keys colliding on the initial position can take separate paths.
+    private inline fun next_bucket(slot: usize, hash: usize, mask: usize): usize {
+        if constexpr (typeof(K) == typeof(string)) {
+            val stride = ((hash as uint32 >> 16) as usize) | 1
+            return (slot + stride) & mask
+        } else return (slot + 1) & mask
+    }
+
     // Return the bucket slot and a one-based entry index (zero on a miss).
     // Read-only lookups can ignore the slot and drop vacancy tracking.
     private inline fun probe(view key: K, hash: usize): pair<usize, usize> {
@@ -154,7 +173,7 @@ class hash_map<K, V, A = default_allocator<map_entry<K, V>>, B = bucket_allocato
                     if (equal_key(this.entries[index - 1].first, key)) return pair<usize, usize>(slot, index)
                 }
             } else if (this.entries[bucket - 1].first == key) return pair<usize, usize>(slot, bucket)
-            slot = (slot + 1) & mask
+            slot = this.next_bucket(slot, hash, mask)
         }
     }
 
@@ -174,8 +193,9 @@ class hash_map<K, V, A = default_allocator<map_entry<K, V>>, B = bucket_allocato
                 for (var i: usize = 0; i < this.buckets.size(); i += 1) {
                     val value = this.buckets[i]
                     if (value == 0 || value == usize.max_value) continue
-                    var slot = ((value as uint64 >> 32) as usize) & mask
-                    while (slots[slot] != 0) slot = (slot + 1) & mask
+                    val hash = (value as uint64 >> 32) as usize
+                    var slot = hash & mask
+                    while (slots[slot] != 0) slot = this.next_bucket(slot, hash, mask)
                     slots[slot] = (value & previous) | (value & ~mask)
                 }
                 return
@@ -184,7 +204,7 @@ class hash_map<K, V, A = default_allocator<map_entry<K, V>>, B = bucket_allocato
         for (var i: usize = 0; i < this.size(); i += 1) {
             val hash = this.bucket_hash(this.entries[i].first, mask)
             var slot = hash & mask
-            while (slots[slot] != 0) slot = (slot + 1) & mask
+            while (slots[slot] != 0) slot = this.next_bucket(slot, hash, mask)
             slots[slot] = this.bucket_value(i + 1, hash, mask)
         }
     }
@@ -226,27 +246,29 @@ class hash_map<K, V, A = default_allocator<map_entry<K, V>>, B = bucket_allocato
         else this.entries.reserve(count)
     }
 
+    [bootstrap_operation("forward map_contains")]
     fun contains(view key: K): bool = this.index_of(key) != this.size()
 
     /** Returns an absent optional for a missing key. Reading a missing key with [] stops execution. */
+    [bootstrap_operation("forward map_get")]
     fun get(view key: K): V? {
         val index = this.index_of(key)
         if (index == this.size()) return null
         return this.entries[index].second
     }
 
-    private inline fun read_string_bucket(entries: span<map_entry<K, V>>, bucket: usize, mask: usize, hash: usize, view key: K, result: mut V): bool {
-        // A deletion marker decodes to slots.length - 2. With at
-        // least eight slots and at most 75% occupancy that index is
-        // always out of range. One check covers both cases.
-        val index = (bucket & mask) - 1
-        if (((bucket ^ this.string_tag(hash)) & ~mask) != 0 || index >= entries.length) return false
+    private inline fun read_string_bucket(entries: span<map_entry<K, V>>, bucket: usize, tag: usize, view key: K, result: mut V): bool {
+        // A matching tag clears the high bits. Any other tag leaves
+        // the index outside the entries. The deletion marker's low bits
+        // also exceed the 75% occupancy limit for at least eight buckets.
+        val index = (bucket ^ tag) - 1
+        if (index >= entries.length) return false
         if (!equal_key(entries[index].first, key)) return false
         result = entries[index].second
         return true
     }
 
-    // A string lookup never calls user code. Borrow both arrays for
+    // A string lookup never calls user code. Access both arrays directly for
     // the duration of the read, without tracking insertion positions.
     private inline fun lookup_string(view key: K, result: mut V): bool {
         // Only empty tables can have no buckets. A reserved or emptied
@@ -257,15 +279,16 @@ class hash_map<K, V, A = default_allocator<map_entry<K, V>>, B = bucket_allocato
         val mask = slots.length - 1
         val hash = this.bucket_hash(key, mask)
         var slot = hash & mask
+        val tag = this.string_tag(hash) & ~mask
         // Keep a collision-free hit off the probe loop's back edge.
         val first = slots[slot]
         if (first == 0) return false
-        if (this.read_string_bucket(entries, first, mask, hash, key, result)) return true
+        if (this.read_string_bucket(entries, first, tag, key, result)) return true
         while (true) {
-            slot = (slot + 1) & mask
+            slot = this.next_bucket(slot, hash, mask)
             val bucket = slots[slot]
             if (bucket == 0) return false
-            if (this.read_string_bucket(entries, bucket, mask, hash, key, result)) return true
+            if (this.read_string_bucket(entries, bucket, tag, key, result)) return true
         }
     }
 
@@ -319,7 +342,9 @@ class hash_map<K, V, A = default_allocator<map_entry<K, V>>, B = bucket_allocato
         return value
     }
 
+    [bootstrap_operation("lookup_get")]
     operator [](view key: K): V = this.entries[this.index_of(key)].second
+    [bootstrap_operation("lookup_set")]
     operator []=(move key: K, move value: V) { discard this.put(move key, move value) }
 
     /** Inserts or replaces a value. Returns true only when a new key was added. */
@@ -330,15 +355,22 @@ class hash_map<K, V, A = default_allocator<map_entry<K, V>>, B = bucket_allocato
             // owners twice. Custom allocators keep their original requests.
             if constexpr (typeof(K) == typeof(string) && is_trivially_relocatable<V>() && sizeof(map_entry<K, V>) <= 16 && typeof(A) == typeof(allocator<map_entry<K, V>>) && typeof(B) == typeof(allocator<usize>)) {
                 this.rebuild(8, 4)
-                val mask = this.buckets.size() - 1
-                val hash = this.bucket_hash(key, mask)
-                this.entries.push_back(map_entry<K, V>(move key, move value))
-                this.buckets[hash & mask] = this.bucket_value(1, hash, mask)
-                this.used = 1
-                return true
             } else this.rebuild(8, 1)
         }
         var hash = this.bucket_hash(key)
+        if constexpr (typeof(K) == typeof(string) && is_trivially_copyable<V>()) {
+            // Zero ends the probe sequence. Tombstones and occupied buckets
+            // still need the full search to rule out an existing key.
+            val count = this.buckets.size()
+            val mask = count - 1
+            val first = hash & mask
+            if (this.used < count - count / 4 && this.buckets[first] == 0) {
+                this.entries.push_back(map_entry<K, V>(move key, move value))
+                this.buckets[first] = this.bucket_value(this.size(), hash, mask)
+                this.used += 1
+                return true
+            }
+        }
         val found = this.probe(key, hash)
         var slot = found.first
         val index = found.second
@@ -361,7 +393,7 @@ class hash_map<K, V, A = default_allocator<map_entry<K, V>>, B = bucket_allocato
                 // The cached low word no longer covers a wider table.
                 if (mask > 0xffffffff) hash = this.bucket_hash(key, mask)
                 slot = hash & mask
-                while (this.buckets[slot] != 0) slot = (slot + 1) & mask
+                while (this.buckets[slot] != 0) slot = this.next_bucket(slot, hash, mask)
             } else {
                 hash = this.bucket_hash(key)
                 slot = this.probe(key, hash).first
@@ -411,16 +443,20 @@ class hash_map<K, V, A = default_allocator<map_entry<K, V>>, B = bucket_allocato
  * weak ordering under <. Lookup takes logarithmic comparisons. Inserting and
  * erasing keys can move a linear number of pairs and invalidate all iterators.
  */
+[bootstrap_operation("allocate 24")]
 class flat_map<K, V, A = default_allocator<map_entry<K, V>>> : iterable<pair<K, V>>, sized {
     private val entries: vector<map_entry<K, V>, A>
 
     flat_map() : this(A())
     flat_map(pool: A) { this.entries = vector<map_entry<K, V>, A>(move pool) }
 
+    [bootstrap_operation("load 0")]
     fun size(): usize = this.entries.size()
+    [bootstrap_operation("empty")]
     fun empty(): bool = this.entries.empty()
     fun reserve(count: usize) { this.entries.reserve(count) }
     fun clear() { this.entries.clear() }
+    [bootstrap_operation("forward iterator")]
     fun iterator(): map_iterator<K, V, A> = map_iterator<K, V, A>(this.entries, this.entries.version())
 
     // For a nonempty map, keep the last key <= the probe, or the first
@@ -463,12 +499,14 @@ class flat_map<K, V, A = default_allocator<map_entry<K, V>>> : iterable<pair<K, 
     private fun matches(index: usize, view key: K): bool =
         index < this.size() && !collection_less<K>(key, this.entries[index].first)
 
+    [bootstrap_operation("forward map_contains")]
     fun contains(view key: K): bool {
         if constexpr (is_integer<K>()) return !this.empty() && this.entries[this.integer_candidate(key)].first == key
         else return this.matches(this.lower_bound(key), key)
     }
 
     /** Returns an absent optional for a missing key. Reading a missing key with [] stops execution. */
+    [bootstrap_operation("forward map_get")]
     fun get(view key: K): V? {
         if constexpr (is_integer<K>()) {
             if (this.empty()) return null
@@ -499,12 +537,14 @@ class flat_map<K, V, A = default_allocator<map_entry<K, V>>> : iterable<pair<K, 
         return value
     }
 
+    [bootstrap_operation("indexed_get")]
     operator [](view key: K): V {
         val index = this.lower_bound(key)
         if (!this.matches(index, key)) fastfail()
         return this.entries[index].second
     }
 
+    [bootstrap_operation("indexed_set")]
     operator []=(move key: K, move value: V) { discard this.put(move key, move value) }
 
     /** Returns true on insertion. An equivalent key retains its identity and receives the new value. */
@@ -529,62 +569,79 @@ class flat_map<K, V, A = default_allocator<map_entry<K, V>>> : iterable<pair<K, 
 
 /** Visits keys in the same order as the underlying map. */
 class key_iterator<T, C = map_iterator<T, bool, default_allocator<map_entry<T, bool>>>>(private val cursor: C) : iterator<T> {
+    [bootstrap_operation("forward has_next")]
     fun has_next(): bool = this.cursor.has_next()
+    [bootstrap_operation("forward next")]
     fun next(): T = this.cursor.next().first
 }
 
 /** Distinct keys with the same hash and equality requirements as hash_map. */
+[bootstrap_operation("allocate 24")]
 class hash_set<T, A = default_allocator<map_entry<T, bool>>, B = bucket_allocator<map_entry<T, bool>, A>> : iterable<T>, sized {
     private val items: hash_map<T, bool, A, B>
     hash_set() : this(A())
     hash_set(pool: A) { this.items = hash_map<T, bool, A, B>(move pool) }
     hash_set(pool: A, indices: B) { this.items = hash_map<T, bool, A, B>(move pool, move indices) }
 
+    [bootstrap_operation("load 0")]
     fun size(): usize = this.items.size()
+    [bootstrap_operation("empty")]
     fun empty(): bool = this.items.empty()
     fun reserve(count: usize) { this.items.reserve(count) }
     fun clear() { this.items.clear() }
+    [bootstrap_operation("forward map_contains")]
     fun contains(view value: T): bool = this.items.contains(value)
     /** Returns false if an equivalent value is already present. */
     fun insert(move value: T): bool = this.items.put(move value, true)
     fun remove(view value: T): bool = this.items.remove(value)
+    [bootstrap_operation("forward iterator")]
     fun iterator(): key_iterator<T, map_iterator<T, bool, A>> = key_iterator<T, map_iterator<T, bool, A>>(this.items.iterator())
 }
 
 /** Distinct keys in a sorted array. Insertions and removals can shift a linear number of keys. */
+[bootstrap_operation("allocate 24")]
 class flat_set<T, A = default_allocator<map_entry<T, bool>>> : iterable<T>, sized {
     private val items: flat_map<T, bool, A>
     flat_set() : this(A())
     flat_set(pool: A) { this.items = flat_map<T, bool, A>(move pool) }
 
+    [bootstrap_operation("load 0")]
     fun size(): usize = this.items.size()
+    [bootstrap_operation("empty")]
     fun empty(): bool = this.items.empty()
     fun reserve(count: usize) { this.items.reserve(count) }
     fun clear() { this.items.clear() }
+    [bootstrap_operation("forward map_contains")]
     fun contains(view value: T): bool = this.items.contains(value)
     /** Returns false if an equivalent value is already present. */
     fun insert(move value: T): bool = this.items.put(move value, true)
     fun remove(view value: T): bool = this.items.remove(value)
     fun lower_bound(view value: T): usize = this.items.lower_bound(value)
     fun at(index: usize): T = this.items.entry_at(index).first
+    [bootstrap_operation("forward iterator")]
     fun iterator(): key_iterator<T, map_iterator<T, bool, A>> = key_iterator<T, map_iterator<T, bool, A>>(this.items.iterator())
 }
 
 /** Distinct keys in a red-black tree. Lookup, insertion, removal and rank take logarithmic time. */
+[bootstrap_operation("allocate 24")]
 class set<T, A = default_allocator<tree_node<T, bool>>> : iterable<T>, sized {
     private val items: map<T, bool, A>
     set() : this(A())
     set(pool: A) { this.items = map<T, bool, A>(move pool) }
 
+    [bootstrap_operation("load 0")]
     fun size(): usize = this.items.size()
+    [bootstrap_operation("empty")]
     fun empty(): bool = this.items.empty()
     fun reserve(count: usize) { this.items.reserve(count) }
     fun clear() { this.items.clear() }
+    [bootstrap_operation("forward map_contains")]
     fun contains(view value: T): bool = this.items.contains(value)
     /** Returns false if an equivalent value is already present. */
     fun insert(move value: T): bool = this.items.put(move value, true)
     fun remove(view value: T): bool = this.items.remove(value)
     fun lower_bound(view value: T): usize = this.items.lower_bound(value)
     fun at(index: usize): T = this.items.entry_at(index).first
+    [bootstrap_operation("forward iterator")]
     fun iterator(): key_iterator<T, tree_iterator<T, bool, A>> = key_iterator<T, tree_iterator<T, bool, A>>(this.items.iterator())
 }

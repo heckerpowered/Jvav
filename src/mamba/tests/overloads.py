@@ -32,6 +32,43 @@ def emit(text):
 
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
+    enums = """enum Kind { camera, can }
+enum Mode { camera, manual }
+fun select(k: Kind): int = 1
+fun select(m: Mode): int = 2
+"""
+    check(enums + """
+fun current(): Kind = .camera
+fun accept(k: Kind): bool = k == .can
+fun demo(): int {
+    var k: Kind = .camera
+    k = .can
+    if (accept(.can)) return select(.manual)
+    return select(k: .camera)
+}""")
+    check(enums + "fun demo() = select(.camera)", error="Cannot determine the enum type")
+    check(enums + "fun demo() = .camera", error="Cannot determine the enum type")
+    check(enums + "fun demo(): Kind = .manual", error="has no member 'manual'")
+    optional_receiver = enums + """
+struct Adapter {
+    fun support(feature: Kind): bool? = feature == .camera
+    fun choose(k: Kind): int = 1
+    fun choose(m: Mode): int = 2
+}
+fun Adapter.accept(feature: Kind): bool = feature == .can
+fun first(): Adapter? = null
+"""
+    check(optional_receiver + """
+fun test(): bool = first().support(.camera) ?: false
+fun safe(): bool = first()?.support(feature: .can) ?: false
+fun extension(a: Adapter?): bool = a.accept(.can)
+fun chosen(a: Adapter?): int = a.choose(.manual)
+struct Callbacks { val apply: (Kind) -> bool }
+fun invoke(c: Callbacks?): bool = c.apply(.camera)
+""")
+    check(optional_receiver + "fun demo(a: Adapter?): int = a.choose(.camera)", error="Cannot determine the enum type")
+    check(optional_receiver + "fun demo(a: Adapter?): bool? = a.support(.manual)", error="has no member 'manual'")
+
     # Both forward and apparently resolved calls must see all declarations.
     narrow = "fun pick(x: int) = true"
     wide = "fun pick(x: int64) = 42"

@@ -2,6 +2,7 @@ namespace stdlib_tests.collections
 
 import std.algorithm
 import std.collections
+import std.io
 import std.testing
 import std.text
 import std.utility
@@ -132,7 +133,7 @@ fun iterable_callbacks_share_mutable_captures_and_stop_on_failure() {
     var calls = 0
     val count = values.count { count_visit(calls, it, 0) }
     assert_true(count == 4 && calls == 6)
-    val selected = values.filter { (it & 1) == 0 }.map { it + calls }
+    val selected = values.filter_now { (it & 1) == 0 }.map_now { it + calls }
     assert_true(selected.size() == 3 && selected[0] == 8 && selected[2] == 12)
     try {
         discard values.count { count_visit(calls, it, 3) }
@@ -152,24 +153,24 @@ private fun remap_after_reserve(items: mut vector<int>, value: int): int64 {
 [test]
 fun integer_results_preserve_growth_revisions_and_callback_order() {
     val source = vector<int>()
-    assert_true(source.map { it + 1 }.empty())
+    assert_true(source.map_now { it + 1 }.empty())
     for (var i = 0; i < 129; i += 1) source.push_back(i)
-    val none = source.filter { it < 0 }
+    val none = source.filter_now { it < 0 }
     assert_true(none.empty() && none.capacity() == 0 && none.version() == 0)
-    val even = source.filter { (it & 1) == 0 }
+    val even = source.filter_now { (it & 1) == 0 }
     assert_true(even.size() == 65 && even.capacity() == 128 && even.version() == 65)
     for (var i: usize = 0; i < even.size(); i += 1) assert_equals(i as int * 2, even[i])
     var shared = source
-    val mapped = source.map { remap_after_reserve(shared, it) }
+    val mapped = source.map_now { remap_after_reserve(shared, it) }
     assert_true(mapped.size() == 129 && mapped.capacity() == 129 && mapped.version() == 129)
     assert_true(mapped[0] == 1 && mapped[1] == 42 && mapped[128] == 129)
     assert_true(source.version() == 129)
     val texts = vector<string>()
     texts.push_back("a")
     texts.push_back("abc")
-    val lengths = texts.map { it.size() }
+    val lengths = texts.map_now { it.size() }
     assert_true(lengths[0] == 1 && lengths[1] == 3 && lengths.version() == 2)
-    assert_equals("abc", texts.filter { it.size() > 1 }[0])
+    assert_equals("abc", texts.filter_now { it.size() > 1 }[0])
 }
 
 [test]
@@ -178,13 +179,13 @@ fun failed_integer_collection_stops_at_the_throwing_item() {
     for (var i = 1; i <= 96; i += 1) values.push_back(i)
     var calls = 0
     try {
-        discard values.filter { count_visit(calls, it, 70) }
+        discard values.filter_now { count_visit(calls, it, 70) }
         fail()
     } catch (factory_error.failed) {}
     assert_equals(70, calls)
     calls = 0
     try {
-        discard values.map { count_visit(calls, it, 33) ? 1 : 0 }
+        discard values.map_now { count_visit(calls, it, 33) ? 1 : 0 }
         fail()
     } catch (factory_error.failed) {}
     assert_equals(33, calls)
@@ -288,12 +289,19 @@ fun short_text_keys_survive_bucket_reuse_and_compaction() {
             val k = (pass + i) & 7
             assert_true(table.put(keys[k], k))
         }
-        assert_true(table.remove(keys[pass & 7]))
+        val removed = keys[pass & 7]
+        assert_true(table.remove(removed))
+        var found = -1
+        assert_true(!table.try_get(removed, found))
+        assert_equals(-1, found)
         table.reserve(6)
         for (var i = 1; i < 6; i += 1) {
             val k = (pass + i) & 7
-            assert_equals(k, table[keys[k]])
-            assert_true(table.remove(keys[k]))
+            val key = keys[k]
+            assert_true(table.try_get(key, found))
+            assert_equals(k, found)
+            assert_equals(k, table[key])
+            assert_true(table.remove(key))
         }
         assert_true(table.empty())
     }
@@ -660,4 +668,64 @@ fun combinations_visit_each_omitted_index_in_reverse_order() {
         for (var i: usize = 0; i < k; i += 1) assert_true(indices[i] == i)
         assert_true(indices.version() == version)
     }
+}
+
+[test]
+fun consecutive_integer_keys_keep_membership_and_rank_across_gaps() {
+    val keys = set<int>()
+    assert_false(keys.contains(0))
+    assert_true(keys.lower_bound(0) == 0)
+    for (var i = 0; i < 512; i += 1) assert_true(keys.insert(i * 181 % 512 - 256))
+    for (var i = -257; i <= 256; i += 1) {
+        assert_true(keys.contains(i) == (i >= -256 && i < 256))
+        val rank = i < -256 ? 0 : i + 256
+        assert_true(keys.lower_bound(i) == rank as usize)
+    }
+    assert_true(keys.remove(-1))
+    assert_false(keys.contains(-1))
+    assert_true(keys.lower_bound(0) == 255)
+    assert_true(keys.insert(-1))
+    assert_true(keys.contains(-1) && keys.lower_bound(0) == 256)
+    assert_true(keys.remove(-256) && keys.remove(255))
+    assert_false(keys.contains(-256) || keys.contains(255))
+    assert_true(keys.lower_bound(255) == 510)
+}
+
+[test]
+fun ordered_ranges_at_integer_limits_do_not_wrap() {
+    val low = set<int64>()
+    val high = map<uint64, int>()
+    val zero: int64 = 0
+    val unsigned_zero: uint64 = 0
+    val one: uint64 = 1
+    val low_limit: int64 = int64.min_value
+    val max_signed: int64 = int64.max_value
+    val high_limit: uint64 = uint64.max_value
+    for (var i = 0; i < 256; i += 1) {
+        assert_true(low.insert(low_limit + i as int64))
+        assert_true(high.put(high_limit - i as uint64, i))
+    }
+    assert_true(low.contains(low_limit) && low.lower_bound(max_signed) == 256)
+    assert_true(high.contains(high_limit) && high.lower_bound(high_limit) == 255)
+    assert_false(low.contains(max_signed) || high.contains(unsigned_zero))
+    assert_true(low.insert(max_signed) && high.put(unsigned_zero, 0))
+    assert_false(low.contains(zero) || high.contains(one))
+    assert_true(low.lower_bound(zero) == 256 && high.lower_bound(one) == 1)
+}
+
+[test]
+fun copied_entries_keep_dynamic_keys_after_removal() {
+    val table = hash_map<string, int>()
+    val ordered = map<string, int>()
+    assert_true(table.put(format("hash-", 42), 1))
+    assert_true(ordered.put(format("tree-", 42), 2))
+    val entry = table.iterator().next()
+    val other = ordered.iterator().next()
+    val first = entry.first.size()
+    val second = other.first.size()
+    table.clear()
+    ordered.clear()
+    assert_true(first == 7 && second == 7)
+    assert_true(entry.first == "hash-42" && entry.second == 1)
+    assert_true(other.first == "tree-42" && other.second == 2)
 }
