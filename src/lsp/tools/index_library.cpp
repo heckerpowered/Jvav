@@ -852,9 +852,11 @@ int main(int argc, char** argv) try {
     }
     for (const auto& key : index.variadic)
         if (!index.mixed.contains(key) && checked.contains(key.first)) calls.insert(key);
+    // Avoid spending the compiler's constexpr step budget measuring every string in the table.
     for (const auto& key : calls) {
         const bool variadic = index.variadic.contains(key) && !index.mixed.contains(key);
-        output << "    {" << literal(key.first) << ", " << literal(key.second) << ", " << variadic << "},\n";
+        output << "    {{" << literal(key.first) << ", " << key.first.size() << "}, {"
+               << literal(key.second) << ", " << key.second.size() << "}, " << variadic << "},\n";
     }
     output << "};\nstatic const library_members receivers[] = {\n";
     for (const auto& [uri, pages] : index.members)
