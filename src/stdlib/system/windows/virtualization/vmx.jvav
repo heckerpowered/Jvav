@@ -1,4 +1,4 @@
-// jvav:target windows
+#if target.windows
 namespace std.system.windows.virtualization.detail
 
 import std.intrinsic.x86_64
@@ -312,3 +312,4 @@ private unsafe naked fun enter_vmx(resume: int, guest_ax: int): int {
     mov(eax, -1)
     ret()
 }
+#endif

@@ -1,0 +1,6 @@
+#if target.linux && target.aarch64
+namespace std.detail.native
+
+// AArch64 aligns epoll_event.data to eight bytes.
+constexpr val epoll_key_word: usize = 2
+#endif

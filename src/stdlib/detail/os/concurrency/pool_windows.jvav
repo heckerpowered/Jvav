@@ -1,0 +1,30 @@
+#if target.windows
+namespace std.detail.os.concurrency.pool
+
+import std.concurrency.thread
+import std.system.windows.kernel32
+import std.system.windows.synchapi
+import std.runtime
+
+fun open_permits(): uintptr {
+    unsafe {
+        val handle = CreateSemaphoreExW(null, 0, int.max_value, null, 0, 0x100002)
+        if (handle == 0) throw thread_error.start_failed
+        return handle
+    }
+}
+fun wait_permit(handle: uintptr) { unsafe { if (kernel32.WaitForSingleObject(handle, uint32.max_value) != 0) fastfail() } }
+fun post_permit(handle: uintptr) { unsafe { if (ReleaseSemaphore(handle, 1, null) == 0) fastfail() } }
+fun close_permits(handle: uintptr) { unsafe { discard CloseHandle(handle) } }
+
+fun open_source(frame: uintptr): uintptr {
+    unsafe {
+        val event = kernel32.CreateEventW(null, 1, 0, null)
+        if (event == 0) throw thread_error.wait_failed
+        return event
+    }
+}
+fun release_source(source: uintptr) { unsafe { discard CloseHandle(source) } }
+fun notification(source: uintptr, registration: uintptr): uintptr = source
+fun post_result(key: uintptr) { unsafe { if (kernel32.SetEvent(key) == 0) fastfail() } }
+#endif

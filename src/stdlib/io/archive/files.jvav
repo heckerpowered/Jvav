@@ -1,6 +1,7 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.io.archive
 
+import std.detail.os.io.archive
 import std.memory.buffer
 import std.collections
 import std.io
@@ -82,8 +83,10 @@ private fun stage_tree(archive: zip_archive, root: fs_descriptor, prefix: string
         while (at < n) {
             progress.check()
             var consumed: usize = 0
-            val name = unsafe entry_name(buffer.bytes.subspan(at, n - at), &consumed)
+            val component = unsafe entry_path(buffer.bytes.subspan(at, n - at), &consumed)
             at += consumed
+            if (!component.has_text) throw zip_error.invalid_name
+            val name = component.text
             if (name == "." || name == "..") continue
             val info = native_info(base, checked_path(base, name))
             if (info.is_directory()) {
@@ -226,7 +229,7 @@ fun zip_archive.extract_to(destination: string, password: string? = null, progre
         var parent = root
         var start: usize = 0
         for (var pos: usize = 0; pos < name.size(); pos += 1) {
-            if (name[pos] != 47) continue
+            if (name[pos] != '/') continue
             val part = string(name.slice(start, pos))
             val key = string(name.slice(0, pos + 1))
             var folder = created.get(key)
@@ -289,12 +292,14 @@ private fun execute_zip(shared: mutex<zip_operation>) {
     }
 }
 
+private async fun wait_zip_worker(worker: thread_handle<void>): awaitable<void> { await worker }
+
 // The token belongs to the caller's event loop. Only atomic progress and
 // cancellation cross threads. Always join before reporting cancellation.
 async fun zip_run(op: zip_operation, token: cancellation_token?) {
     if (token != null) token.throw_if_cancelled()
     val shared = mutex(op)
-    val worker = thread { execute_zip(shared) }
+    val worker = wait_zip_worker(thread { execute_zip(shared) })
     if (token != null) {
         if (await when_any(worker, token.wait()) == 1) op.progress.cancel()
     }
@@ -308,3 +313,4 @@ fun zip_archive.save_async(destination: string, level: int = -1, password: strin
 
 fun zip_archive.extract_to_async(destination: string, password: string? = null, progress: zip_progress = zip_progress(), token: cancellation_token? = null): awaitable<void> =
     zip_run(zip_operation(this, "", destination, -1, password, 1, progress, zip64: false, extracting: true, limit: 0), token)
+#endif

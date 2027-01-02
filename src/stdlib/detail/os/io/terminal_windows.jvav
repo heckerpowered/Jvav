@@ -1,0 +1,118 @@
+#if target.windows
+namespace std.io.terminal.device
+
+import std.system
+import std.io
+import std.system.windows.kernel32
+import std.system.windows.consoleapi
+import std.system.windows.consoleapi2
+import std.memory
+import std.memory.buffer
+import std.io.terminal
+
+private fun handle(channel: stream): uintptr {
+    val id = channel == stream.input ? -10 : (channel == stream.output ? -11 : -12)
+    unsafe { return GetStdHandle(id as uint32) }
+}
+fun connected(channel: stream): bool {
+    var mode: uint32 = 0
+    unsafe { return kernel32.GetConsoleMode(handle(channel), &mode) != 0 }
+}
+fun supports_ansi(channel: stream): bool {
+    var mode: uint32 = 0
+    unsafe { return channel != stream.input && kernel32.GetConsoleMode(handle(channel), &mode) != 0 && (mode & 4) != 0 }
+}
+fun dimensions(channel: stream): terminal_size {
+    val data = byte[](sizeof(CONSOLE_SCREEN_BUFFER_INFO))
+    unsafe {
+        val info = data.writable.data as void* as CONSOLE_SCREEN_BUFFER_INFO*
+        if (GetConsoleScreenBufferInfo(handle(channel), info) == 0) throw terminal_error.unavailable
+        val rect = info.srWindow
+        return terminal_size(rect.Right as int - rect.Left + 1, rect.Bottom as int - rect.Top + 1)
+    }
+}
+struct input_guard {
+    val device: uintptr
+    val saved: uint32
+    ~input_guard() { unsafe { discard SetConsoleMode(device, saved) } }
+}
+private fun unit(device: uintptr): int {
+    var code: uint16 = 0
+    var count: uint32 = 0
+    unsafe { if (ReadConsoleW(device, &code as void*, 1, &count, null) == 0 || count != 1) throw terminal_error.input_failed }
+    return code as int
+}
+fun key(echo: bool): char32 {
+    val device = handle(stream.input)
+    var saved: uint32 = 0
+    unsafe {
+        if (kernel32.GetConsoleMode(device, &saved) == 0 || SetConsoleMode(device, saved & ~(6 as uint32)) == 0) throw terminal_error.unavailable
+    }
+    val guard = input_guard(device, saved)
+    var code = unit(device)
+    if (code >= 0xd800 && code <= 0xdbff) {
+        val low = unit(device)
+        if (low < 0xdc00 || low > 0xdfff) throw terminal_error.input_failed
+        code = 65536 + (code - 0xd800) * 1024 + low - 0xdc00
+    } else if (code >= 0xdc00 && code <= 0xdfff) throw terminal_error.input_failed
+    if (echo && !(print(code as char32) && flush(stdout()))) throw terminal_error.output_failed
+    return code as char32
+}
+
+private fun native_key(code: int, text: int): terminal_key {
+    if (code >= 112 && code <= 135) return unsafe bit_cast_unchecked<terminal_key>(bit_cast<int>(terminal_key.f1) + code - 112)
+    return match (code) {
+        8 -> terminal_key.backspace
+        9 -> terminal_key.tab
+        13 -> terminal_key.enter
+        19 -> terminal_key.pause
+        27 -> terminal_key.escape
+        33 -> terminal_key.page_up
+        34 -> terminal_key.page_down
+        35 -> terminal_key.end
+        36 -> terminal_key.home
+        37 -> terminal_key.arrow_left
+        38 -> terminal_key.arrow_up
+        39 -> terminal_key.arrow_right
+        40 -> terminal_key.arrow_down
+        44 -> terminal_key.print_screen
+        45 -> terminal_key.insert
+        46 -> terminal_key.delete_key
+        93 -> terminal_key.menu
+        145 -> terminal_key.scroll_lock
+        else -> text == 0 ? terminal_key.unknown : terminal_key.character
+    }
+}
+
+fun read_event(escape_timeout_ms: int): key_event {
+    val device = handle(stream.input)
+    var mode: uint32 = 0
+    unsafe { if (kernel32.GetConsoleMode(device, &mode) == 0) throw terminal_error.unavailable }
+    var high = -1
+    while (true) {
+        // INPUT_RECORD contains the 16-byte KEY_EVENT_RECORD at offset 4.
+        var data: uint32[5] = {}
+        var count: uint32 = 0
+        unsafe {
+            if (ReadConsoleInputW(device, &data[0] as void*, 1, &count) == 0 || count != 1) throw terminal_error.input_failed
+        }
+        if ((data[0] & 0xffff) != 1) continue
+        val code = (data[2] >> 16) as int
+        var text = (data[3] >> 16) as int
+        if (data[1] == 0 && !(code == 18 && text != 0)) continue
+        if (text == 0 && (code == 16 || code == 17 || code == 18 || code == 91 || code == 92)) continue
+        if (high >= 0) {
+            if (text < 0xdc00 || text > 0xdfff) throw terminal_error.input_failed
+            text = 65536 + (high - 0xd800) * 1024 + text - 0xdc00
+        } else if (text >= 0xd800 && text <= 0xdbff) {
+            high = text
+            continue
+        } else if (text >= 0xdc00 && text <= 0xdfff) throw terminal_error.input_failed
+        val flags = data[4]
+        val current = native_key(code, text)
+        var scalar: char32? = null
+        if (current == terminal_key.character) scalar = text as char32
+        return key_event(current, scalar, (flags & 16) != 0, (flags & 3) != 0, (flags & 12) != 0, false, data[2] & 0xffff, code)
+    }
+}
+#endif

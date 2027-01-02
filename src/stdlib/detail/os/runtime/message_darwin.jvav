@@ -1,0 +1,16 @@
+#if target.darwin
+namespace std.detail.native
+
+extern "C" {
+    fun strerror_r(code: int, output: uint8*, capacity: usize): int
+}
+
+unsafe noexcept fun describe_system_error(code: uintptr, output: uint8*, capacity: usize): usize {
+    unsafe {
+        if (code > 2147483647 || strerror_r(code as int, output, capacity) != 0) return 0
+        var count: usize = 0
+        while (count < capacity && output[count] != '\0') count += 1
+        return count < capacity ? count : 0
+    }
+}
+#endif

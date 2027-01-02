@@ -1,8 +1,11 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.concurrency.thread
 
 import std.concurrency.thread.device
 import std.time
+
+/** Requested scheduling preference. This does not guarantee a particular CPU or frequency. */
+enum thread_qos { automatic, performance, efficiency }
 
 enum thread_access { host }
 constexpr val thread = thread_access.host
@@ -35,8 +38,13 @@ struct current_thread {
     mut var affinity: thread_affinity
         get() = read_affinity()
         set(value) { write_affinity(value) }
-    /** Darwin QoS class. Other systems report unavailable. */
-    mut var qos: uint32
+    /** Uses the host scheduler. Unsupported requests raise unavailable. */
+    mut var qos: thread_qos
+        get() = current_qos()
+        set(value) { apply_qos(value) }
+
+    /** Raw Darwin QoS class. Other systems report unavailable. */
+    mut var native_qos: uint32
         get() = read_qos()
         set(value) { write_qos(value) }
 
@@ -58,10 +66,11 @@ struct this_thread {
     static fun set_priority(priority: int) { thread.current.priority = priority }
     static fun affinity(): thread_affinity = thread.current.affinity
     static fun set_affinity(value: thread_affinity) { thread.current.affinity = value }
-    static fun qos(): uint32 = thread.current.qos
-    static fun set_qos(value: uint32) { thread.current.qos = value }
+    static fun qos(): uint32 = thread.current.native_qos
+    static fun set_qos(value: uint32) { thread.current.native_qos = value }
 
     static fun id(): uintptr = thread.current.id
     static fun sleep(delay: duration) { thread.current.sleep(delay) }
     static fun yield() = thread.current.yield()
 }
+#endif

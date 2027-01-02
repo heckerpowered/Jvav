@@ -1,7 +1,8 @@
-// jvav:target provider
+#if target.freestanding
 namespace std.system.x86_64.interrupt
 
 import std.intrinsic.x86_64
+import std.detail.system.fault
 
 /** Saved kernel registers, valid only until the handler returns. The CPU restores the last five fields. */
 struct interrupt_frame {
@@ -31,12 +32,51 @@ struct interrupt_frame {
 using interrupt_handler = (interrupt_frame*) -> void
 using exception_handler = (interrupt_frame*, uint64) -> void
 
+/** Offer an unresolved ring-zero CPU exception to a protected Jvav operation.
+ * Pass the actual IDT vector. Try normal paging first. On success return
+ * immediately from the handler. On failure the frame is unchanged.
+ */
+noalloc unsafe noexcept fun dispatch_fault(frame: interrupt_frame*, vector: uint8): bool {
+    unsafe {
+        if ((frame.cs & 3) != 0) return false
+        var pc = frame.rip
+        var kinds = fault_native
+        var code: uint64 = 0
+        if (vector == 14) {
+            val error = frame.error_code
+            // Only supervisor data faults with ordinary page-table entries.
+            if ((error >> 2) != 0) return false
+            kinds |= (error & 2) == 0 ? fault_read : fault_write
+            code = (error & 1) == 0 ? fault_missing : fault_protection
+        } else if (vector == 13 && frame.error_code == 0) {
+            kinds |= fault_read | fault_write
+            code = fault_access
+        } else if (vector == 17 && frame.error_code == 0) {
+            kinds |= fault_read | fault_write
+            code = fault_alignment
+        } else if (vector == 6) {
+            code = fault_instruction
+        } else if (vector == 0) {
+            code = fault_divide
+        } else if (vector == 3 && pc != 0) {
+            // INT3 saves the address following the breakpoint.
+            pc -= 1
+            code = fault_break
+        } else return false
+        val resume = fault_resume(pc, kinds)
+        if (resume == 0) return false
+        frame.rax = code
+        frame.rip = resume
+        return true
+    }
+}
+
 private constexpr fun pushes_error(vector: uint8): bool {
     return vector == 8 || (vector >= 10 && vector <= 14) || vector == 17 || vector == 21 || vector == 29 || vector == 30
 }
 
-// Normalize the error slot before saving registers. RBX is preserved by
-// the System V handler and holds the pre-alignment stack pointer.
+// RBX preserves the pre-alignment stack pointer across both calling
+// conventions. UEFI x64 callers also reserve 32 bytes of home space.
 private noalloc unsafe naked fun interrupt_entry(constexpr handler: interrupt_handler) {
     push(0)
     push(rax)
@@ -56,8 +96,14 @@ private noalloc unsafe naked fun interrupt_entry(constexpr handler: interrupt_ha
     push(r15)
     cld()
     mov(rbx, rsp)
+#if target.uefi
+    mov(rcx, rsp)
+    and(rsp, -16)
+    sub(rsp, 32)
+#else
     mov(rdi, rsp)
     and(rsp, -16)
+#endif
     call(symbol_of(handler))
     mov(rsp, rbx)
     pop(r15)
@@ -97,9 +143,16 @@ private noalloc unsafe naked fun exception_entry(constexpr handler: exception_ha
     push(r15)
     cld()
     mov(rbx, rsp)
+#if target.uefi
+    mov(rcx, rsp)
+    mov(rdx, qword([rsp + 120]))
+    and(rsp, -16)
+    sub(rsp, 32)
+#else
     mov(rdi, rsp)
     mov(rsi, qword([rsp + 120]))
     and(rsp, -16)
+#endif
     call(symbol_of(handler))
     mov(rsp, rbx)
     pop(r15)
@@ -127,9 +180,21 @@ pack(1) struct idt_descriptor {
 }
 
 private unsafe naked fun load_idt(descriptor: idt_descriptor*) {
+#if target.uefi
+    lidt([rcx])
+#else
     lidt([rdi])
+#endif
     ret()
 }
+
+#if target.uefi
+// A firmware GDT has no fixed index for the active kernel code segment.
+private noalloc unsafe naked fun current_selector(): uint16 {
+    mov(ax, cs)
+    ret()
+}
+#endif
 
 /** Read the faulting linear address before another page fault can change it. */
 noalloc unsafe naked fun read_cr2(): uintptr {
@@ -157,7 +222,13 @@ struct interrupt_table(private val storage: idt_storage*) {
 
     /** Install a vector for which the CPU supplies no error code. IST zero keeps the current stack. */
     unsafe fun install(constexpr vector: uint8, constexpr handler: interrupt_handler) {
+#if target.uefi
+        constexpr { assert(!pushes_error(vector), "This exception pushes an error code.") }
+        val address = unsafe __entry_address(interrupt_entry(handler))
+        unsafe this.set_gate(vector, address, current_selector(), 0)
+#else
         unsafe this.install_gate(vector, handler, 8, 0)
+#endif
     }
 
     unsafe fun install_gate(constexpr vector: uint8, constexpr handler: interrupt_handler, constexpr selector: uint16, constexpr ist: uint8 = 0) {
@@ -171,7 +242,13 @@ struct interrupt_table(private val storage: idt_storage*) {
 
     /** Install an exception whose error code is also passed as the second argument. */
     unsafe fun install(constexpr vector: uint8, constexpr handler: exception_handler) {
+#if target.uefi
+        constexpr { assert(pushes_error(vector), "This vector does not push an error code.") }
+        val address = unsafe __entry_address(exception_entry(handler))
+        unsafe this.set_gate(vector, address, current_selector(), 0)
+#else
         unsafe this.install_gate(vector, handler, 8, 0)
+#endif
     }
 
     unsafe fun install_gate(constexpr vector: uint8, constexpr handler: exception_handler, constexpr selector: uint16, constexpr ist: uint8 = 0) {
@@ -189,3 +266,4 @@ struct interrupt_table(private val storage: idt_storage*) {
         unsafe load_idt(&descriptor)
     }
 }
+#endif

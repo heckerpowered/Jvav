@@ -1,6 +1,7 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.io
 
+import std.detail.optimization
 import std.io.file
 import std.io.file.device
 import std.memory
@@ -71,11 +72,11 @@ nodiscard fun write_some<output_file>(output: output_file, src: span<view byte>)
     }
 }
 
-/** Buffers formatted output for a borrowed file handle. */
+/** Buffers formatted output without taking ownership of the file handle. */
 struct file_print_buffer {
     /** Points to the file owner's handle slot. Keep the owner alive during writes. */
     val slot: uintptr*
-    /** Points to the start of the borrowed output buffer. */
+    /** Points to the start of the caller's output buffer. */
     val data: byte*
     /** Gets the total number of writable bytes in the buffer. */
     val capacity: usize
@@ -97,10 +98,7 @@ private noexcept fun print_file<T...>(file: output_file, newline: bool, items: v
     if (!file.is_open()) return false
     var bytes: byte[4096] = {}
     var output = file_print_buffer(file.slot, &bytes[0], bytes.length, 0)
-    unsafe {
-        if (!print_buffered(&output, newline, items...)) return false
-        return drain_print_buffer(&output)
-    }
+    unsafe { return memory_print_buffer.write_record(&output, newline, items...) }
 }
 
 /**
@@ -109,6 +107,8 @@ private noexcept fun print_file<T...>(file: output_file, newline: bool, items: v
  * **Returns** `true` on success, or `false` if the file is closed or a write fails. The file
  * may already contain part of the output.
  */
+[bootstrap_operation("print_to")]
+[shell_output("status")]
 fun print<output_file, T...>(output: output_file, items: view T...): bool =
     print_file(output, false, items...)
 
@@ -118,6 +118,8 @@ fun print<output_file, T...>(output: output_file, items: view T...): bool =
  * **Returns** `true` on success, or `false` if the file is closed or a write fails. The file
  * may already contain part of the output.
  */
+[bootstrap_operation("println_to")]
+[shell_output("status")]
 fun println<output_file, T...>(output: output_file, items: view T...): bool =
     print_file(output, true, items...)
 
@@ -127,6 +129,7 @@ fun println<output_file, T...>(output: output_file, items: view T...): bool =
  * **Returns** `true` on success, or `false` if the file is closed or a write fails. The file
  * may already contain part of the output.
  */
+[bootstrap_operation("print_to")]
 fun output_file.print<T...>(items: view T...): bool = print(this, items...)
 
 /**
@@ -135,4 +138,6 @@ fun output_file.print<T...>(items: view T...): bool = print(this, items...)
  * **Returns** `true` on success, or `false` if the file is closed or a write fails. The file
  * may already contain part of the output.
  */
+[bootstrap_operation("println_to")]
 fun output_file.println<T...>(items: view T...): bool = println(this, items...)
+#endif

@@ -1,0 +1,90 @@
+#if target.desktop
+namespace std.detail.native
+
+import std.memory
+import std.runtime
+import std.text.utf8
+
+// Provider tags are local to the native ABI (see exception_cause.h).
+#if target.posix
+extern "C" {
+    fun gai_strerror(status: int): view uint8*
+}
+#endif
+
+private unsafe noexcept fun describe_cause(code: uintptr, provider: int, output: uint8*, capacity: usize): usize {
+    unsafe {
+        if (provider == 0) return describe_system_error(code, output, capacity)
+#if target.posix
+        if (provider == 1) {
+            val text = gai_strerror(code as int)
+            if (text == null) return 0
+            var n: usize = 0
+            while (n < capacity && text[n] != '\0') {
+                output[n] = text[n]
+                n += 1
+            }
+            return n < capacity ? n : 0
+        }
+#endif
+#if target.linux
+        // ALSA uses negative errno for ordinary operating-system failures.
+        if (provider == 2 && (code as int) < 0 && (code as int) >= -133) return describe_system_error((-(code as int)) as uintptr, output, capacity)
+#endif
+        // No retained library handle or non-owning error buffer is available.
+        return 0
+    }
+}
+
+// Format only at observation. Fall back to the member description if needed.
+unsafe noexcept fun system_message(code: uintptr, provider: int): object_header* {
+    var text: uint8[4096] = {}
+    unsafe {
+        val n = describe_cause(code, provider, &text[0], 4096)
+        if (n == 0 || n > 4096 || !is_valid_utf8(span<view byte>(&text[0], n))) return null
+        var status = 0
+        return try_new_string(&text[0], n as uint64, &status)
+    }
+}
+
+unsafe noexcept fun report_system_error(code: uintptr, provider: int) {
+    if (code == 0) return
+    var text: uint8[4096] = {}
+    var digits: uint8[24] = {}
+    var pos: usize = 22
+    val negative = provider != 0 && provider < 5 && (code as int) < 0
+    var remaining = negative ? (0x100000000 as uint64 - code as uint64) as uintptr : code
+    // A 64-bit code has at most 20 digits. Reserve space for a separator.
+    while (remaining != 0) {
+        if (pos <= 1) return
+        pos -= 1
+        if (pos >= 24) return
+        digits[pos] = ('0' + remaining % '\n') as uint8
+        remaining /= 10
+    }
+    if (negative) {
+        if (pos == 0) return
+        pos -= 1
+        if (pos >= 24) return
+        digits[pos] = '-'
+    }
+    unsafe {
+        if (provider != 0) {
+            val prefix: string_view = provider == 1 ? "getaddrinfo " : provider == 2 ? "ALSA " : provider == 3 ? "OSStatus " : provider == 4 ? "Npcap " : provider == 5 ? "NTSTATUS " : provider == 6 ? "SIGBUS " : provider == 7 ? "SIGSEGV " : provider == 8 ? "SIGILL " : provider == 9 ? "SIGTRAP " : provider == 10 ? "SIGFPE " : "SIGSYS "
+            val bytes = prefix.as_bytes()
+            report_uncaught_exception(bytes.data, bytes.length)
+        }
+        val n = describe_cause(code, provider, &text[0], 4096)
+        if (n != 0 && n <= 4096 && is_valid_utf8(span<view byte>(&text[0], n))) {
+            report_uncaught_exception(&text[0], n)
+            if (pos == 0) return
+            pos -= 1
+            if (pos >= 24) return
+            digits[pos] = ' '
+        }
+        digits[22] = '\n'
+        if (pos >= 23) return
+        report_uncaught_exception(&digits[pos], 23 - pos)
+    }
+}
+#endif

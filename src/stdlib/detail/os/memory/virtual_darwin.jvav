@@ -1,0 +1,7 @@
+#if target.darwin
+namespace std.detail.os.memory.virtual
+
+using residency_byte = char
+constexpr val large_flags = 0
+constexpr val large_fd = 2 << 16 // VM_FLAGS_SUPERPAGE_SIZE_2MB
+#endif

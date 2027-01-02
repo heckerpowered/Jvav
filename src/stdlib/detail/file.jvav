@@ -1,24 +1,36 @@
-// jvav:target desktop
+#if target.desktop
 import std.detail.native
 import std.detail.file
 
 // Only successful nonempty mappings transfer ownership to the caller.
 unsafe noexcept fun jvav_open_file_mapping(path: view uint8*, loading: int, data: uint8**, length: usize*, status: int*): object_header* {
+    var cause: uintptr = 0
+    unsafe { return __jvav_open_file_mapping_with_cause(path, loading, data, length, status, &cause) }
+}
+
+unsafe noexcept fun __jvav_open_file_mapping_with_cause(path: view uint8*, loading: int, data: uint8**, length: usize*, status: int*, cause: uintptr*): object_header* {
     unsafe {
         *data = null
         *length = 0
-        *status = map_path(path, loading, data, length)
+        *cause = 0
+        *status = map_path(path, loading, data, length, cause)
         if (*status != 0 || *length == 0) return null
         return adopt_mapping(data, length)
     }
 }
 
-// Borrow an already opened handle. The mapping survives closing the handle.
+// Use a handle owned by the caller. The mapping survives closing the handle.
 unsafe noexcept fun jvav_map_descriptor(handle: uintptr, data: uint8**, length: usize*, status: int*): object_header* {
+    var cause: uintptr = 0
+    unsafe { return __jvav_map_descriptor_with_cause(handle, data, length, status, &cause) }
+}
+
+unsafe noexcept fun __jvav_map_descriptor_with_cause(handle: uintptr, data: uint8**, length: usize*, status: int*, cause: uintptr*): object_header* {
     unsafe {
         *data = null
         *length = 0
-        *status = map_file(handle, 0, data, length)
+        *cause = 0
+        *status = map_file(handle, 0, data, length, cause)
         if (*status != 0 || *length == 0) return null
         return adopt_mapping(data, length)
     }
@@ -45,10 +57,16 @@ private noexcept fun release_file(data: void*, length: usize) {
 
 // Explicit close and the last owner share the same descriptor slot.
 unsafe noexcept fun jvav_create_file(path: view uint8*, slot: uintptr**, status: int*): object_header* {
+    var cause: uintptr = 0
+    unsafe { return __jvav_create_file_with_cause(path, slot, status, &cause) }
+}
+
+unsafe noexcept fun __jvav_create_file_with_cause(path: view uint8*, slot: uintptr**, status: int*, cause: uintptr*): object_header* {
     var handle: uintptr = 0
     unsafe {
         *slot = null
-        *status = create_path(path, &handle)
+        *cause = 0
+        *status = create_path(path, &handle, cause)
         if (*status != 0) return null
         return jvav_adopt_output(handle, slot)
     }
@@ -87,3 +105,4 @@ unsafe noexcept fun jvav_write_file(slot: view uintptr*, data: view uint8*, coun
         return write_file(*slot, data, count, sent)
     }
 }
+#endif

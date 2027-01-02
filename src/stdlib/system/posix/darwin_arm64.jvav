@@ -1,4 +1,4 @@
-// jvav:target darwin_arm64
+#if target.darwin && target.aarch64
 namespace std.system.posix
 
 // Kernel ABI for darwin arm64. No libc symbols are involved.
@@ -67,3 +67,6 @@ constexpr val stat_size_offset: usize = 96
 constexpr val stat_mtime_offset: usize = 48
 constexpr val fchmod_number: syscall_number = 124
 constexpr val futimes_number: syscall_number = 139
+constexpr val stat_uid_offset: usize = 16
+constexpr val midi_alignment: usize = 4
+#endif

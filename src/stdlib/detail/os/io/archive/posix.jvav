@@ -1,0 +1,26 @@
+#if target.desktop && target.posix
+namespace std.detail.os.io.archive
+
+import std.io.archive
+import std.io.filesystem
+import std.system.posix
+
+fun zip_metadata(fd: uintptr): zip_attributes {
+    var record: uint64[32] = {}
+    unsafe {
+        val address = &record[0] as uintptr
+        val status = __syscall3(fstat_number, fd, address, 0)
+        if (status < 0) throw __system_error(file_error.read_failed, (-status) as uintptr)
+        val mode = *((address + stat_mode_offset) as uint16*) & 0x1ff
+        return zip_attributes(*((address + stat_mtime_offset) as int64*), mode as int)
+    }
+}
+
+fun zip_restore(fd: uintptr, modified: int64, permissions: int) {
+    if (modified >= 0) zip_set_time(fd, modified)
+    if (permissions >= 0) unsafe {
+        val status = __syscall3(fchmod_number, fd, permissions as usize & 0x1ff, 0)
+        if (status < 0) throw __system_error(file_error.write_failed, (-status) as uintptr)
+    }
+}
+#endif

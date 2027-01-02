@@ -1,5 +1,6 @@
 namespace std.concurrency.sync
 
+import std.detail.optimization
 import std.concurrency.atomic
 
 /** An allocation-free nonrecursive lock for short critical sections. A
@@ -27,13 +28,15 @@ struct spin_mutex {
         return spin_guard(ref this.word)
     }
 
+    [handle_policy("critical_section")]
     mut fun with_lock<R, F: () -> R>(action: F): R {
         val guard = this.lock()
         return action()
     }
 }
 
-/** Borrows the lock word and releases it when this scope ends. */
+/** Refers to the lock word and releases the lock when this scope ends. */
+[handle_policy("guard")]
 struct spin_guard {
     private mut ref word: uint32
     friend(spin_mutex) private spin_guard(mut ref word: uint32) { this.word = ref word }

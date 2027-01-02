@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.system
 
 import std.system.host
@@ -28,7 +28,7 @@ private inline fun validate_variable(name: string_view) {
         i += 8
     }
     while (i < bytes.length) {
-        if (bytes[i] == 0 || bytes[i] == '=') throw environment_error.invalid_name
+        if (bytes[i] == '\0' || bytes[i] == '=') throw environment_error.invalid_name
         i += 1
     }
 }
@@ -40,7 +40,7 @@ inline fun process_environment.get(name: string_view): string? {
 }
 inline fun process_environment.set(name: string_view, value: string_view) {
     validate_variable(name)
-    for (var i: usize = 0; i < value.size(); i += 1) if (value[i] == 0) throw environment_error.invalid_value
+    for (var i: usize = 0; i < value.size(); i += 1) if (value[i] == '\0') throw environment_error.invalid_value
     write_variable(name, value)
 }
 inline fun process_environment.remove(name: string_view) {
@@ -78,3 +78,4 @@ private var requested_exit_code = 0
 /** Status to return from main. An explicit main return always controls the exit status. */
 val process_environment.exit_code: int = requested_exit_code
 fun process_environment.set_exit_code(code: int) { requested_exit_code = code }
+#endif

@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.concurrency.completion
 
 import std.collections
@@ -177,3 +177,4 @@ fun withdraw_exit(watch: mut exit_watch) {
     watch.subscribers -= 1
     if (watch.subscribers == 0) detach_key(watch.key, delivered: false)
 }
+#endif

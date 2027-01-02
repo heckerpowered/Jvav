@@ -1,4 +1,4 @@
-// jvav:target windows
+#if target.windows
 namespace std.system.windows
 
 /** A 32-bit Win32 Boolean. Zero means false. */
@@ -15,7 +15,7 @@ using LONG = int
 using WCHAR = char16
 /** A pointer-sized handle. Check the producing API for its failure value and release operation. */
 using HANDLE = uintptr
-/** A borrowed window handle. Do not pass it to `CloseHandle`. */
+/** A non-owning window handle. Do not pass it to `CloseHandle`. */
 using HWND = uintptr
 /** A module handle. Only release references you acquired. */
 using HMODULE = uintptr
@@ -62,7 +62,7 @@ struct UNICODE_STRING {
     var Length: uint16
     /** Buffer capacity in bytes, including space for any terminator. */
     var MaximumLength: uint16
-    /** Borrowed UTF-16 data. A trailing zero is optional. */
+    /** A view of UTF-16 data. A trailing zero is optional. */
     var Buffer: view char16*
 }
 
@@ -81,3 +81,4 @@ struct RTL_OSVERSIONINFOW {
     /** Zero-terminated service pack description, possibly empty. */
     var szCSDVersion: char16[128]
 }
+#endif

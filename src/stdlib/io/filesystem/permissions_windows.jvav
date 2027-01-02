@@ -1,0 +1,10 @@
+#if target.windows
+namespace std.io.filesystem.windows
+
+import std.io.filesystem
+import std.detail.os.io.permissions
+
+/** The discretionary ACL in Windows SDDL. Owner, group and audit policy are separate. */
+val random_file.acl: string get() = read_acl(unsafe this.native_handle())
+fun random_file.set_acl(text: string_view) { write_acl(unsafe this.native_handle(), text) }
+#endif

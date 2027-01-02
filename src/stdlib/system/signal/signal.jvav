@@ -1,23 +1,44 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.system.signal
 
+import std.detail.os.system.signal
 import std.concurrency.async
 import std.concurrency.completion
 import std.concurrency.atomic
+import std.memory
 
-enum system_signal { interrupt, terminate, control_break }
+/** Catchable asynchronous notifications. Synchronous faults and forced
+ * process termination are outside the listener contract. */
+enum system_signal {
+    interrupt, terminate, control_break, hangup, quit, user1, user2, child, continued, terminal_stop,
+    background_read, background_write, broken_pipe, alarm, virtual_alarm, profiling, cpu_limit, file_size_limit,
+    urgent, io_ready, window_changed, power_failure, status_request
+}
 enum signal_error { already_listening, unavailable, busy, closed, read_failed }
 
 private var claimed = atomic<int>(0)
+
+private fun requested_signal(value: system_signal): uint32 {
+    val number = native_signal(value)
+    if (number < 0) throw signal_error.unavailable
+    return (1 as uint32) << number
+}
+
+private fun requested_signals(values: span<view system_signal>): uint32 {
+    if (values.length == 0) throw signal_error.unavailable
+    var mask: uint32 = 0
+    for (var i: usize = 0; i < values.length; i += 1) mask = mask | requested_signal(values[i])
+    return mask
+}
 
 class signal_state {
     val device = signal_device()
     mut var closed = true
     mut var watch: socket_watch? = null
 
-    fun open() {
+    fun open(mask: uint32 = default_signals) {
         if (claimed.exchange(1) != 0) throw signal_error.already_listening
-        if (!this.device.install()) {
+        if (!this.device.install(mask)) {
             claimed.store(0)
             throw signal_error.unavailable
         }
@@ -38,11 +59,16 @@ class signal_state {
 }
 
 /** Own the process-wide signal subscription on one scheduler. POSIX delivers
- * SIGINT and SIGTERM. Windows delivers console Ctrl+C and Ctrl+Break.
- * Delivery can coalesce. Application code always runs outside the OS callback. */
+ * SIGINT and SIGTERM by default. Windows defaults to Ctrl+C and Ctrl+Break.
+ * Explicit selections replace the defaults. Empty and unsupported selections
+ * fail before any handlers change. Delivery can coalesce. Application code
+ * always runs outside the OS callback. */
 class signal_listener {
     private val state = signal_state()
     signal_listener() { this.state.open() }
+    signal_listener(value: system_signal) { this.state.open(requested_signal(value)) }
+    signal_listener(values: span<view system_signal>) { this.state.open(requested_signals(values)) }
+    static fun supports(value: system_signal): bool = native_signal(value) >= 0
     ~signal_listener() { this.close() }
 
     /** Restore the previous handlers. A pending wait fails with signal_error.closed. */
@@ -74,3 +100,4 @@ private async fun wait_signal(state: signal_state, token: cancellation_token?): 
     }
     throw signal_error.closed
 }
+#endif

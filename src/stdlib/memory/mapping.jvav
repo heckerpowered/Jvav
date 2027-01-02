@@ -1,24 +1,26 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.memory.mapping
 
-import std.io.file
+import std.io.filesystem
 import std.io.filesystem.device
 import std.memory
 import std.memory.buffer
-import std.memory.mapping.detail
+import std.detail.os.memory.mapping
 
 /** Read-only views reject writes. Private writable pages never change the file. */
 enum mapping_access { read_only, read_write, copy_on_write }
 
 /** A whole existing regular file. Copies share the view. Keep an owner alive while
- * using a borrowed span and do not truncate the file while it is mapped. */
+ * using a span into the mapping and do not truncate the file while it is mapped. */
 class file_view {
     private val storage: mapping_storage
+    private val prefix: usize
     val access: mapping_access
 
-    private file_view(storage: mapping_storage, access: mapping_access) {
+    private file_view(storage: mapping_storage, access: mapping_access, prefix: usize = 0) {
         this.storage = storage
         this.access = access
+        this.prefix = prefix
     }
 
     /** Open without creating or resizing the file. An empty file gives an empty view. */
@@ -29,9 +31,61 @@ class file_view {
         return file_view(storage, access)
     }
 
-    val bytes: span<view byte> get() = this.storage.bytes
+    // Reserve the range on the same handle used for mapping. Windows already
+    // excludes other writers via the sharing mode used by open_output.
+    friend(std.io.filesystem.file) private static fun extend(path: string_view, size: usize, append: bool): file_view {
+        if (size > isize.max_value as usize) throw file_error.too_large
+        val name = checked_path(working_directory, path)
+        val storage = mapping_storage()
+        val handle = storage.open_output(name, append)
+        val info = descriptor_info(handle)
+        if (!info.is_file()) throw file_error.not_regular
+        val start = info.size
+        if (start > int64.max_value as uint64 - size as uint64) throw file_error.too_large
+        if (size == 0) return file_view(storage, mapping_access.read_write)
+        val alignment = storage.granularity()
+        val prefix = (start % alignment as uint64) as usize
+        if (size > isize.max_value as usize - prefix) throw file_error.too_large
+        val result = file_view(storage, mapping_access.read_write, prefix)
+        val end = start + size as uint64
+        resize_file(handle, end)
+        try {
+            storage.map_output(start - prefix as uint64, prefix + size)
+        } catch (e) {
+            // Skip rollback if an unrelated writer has changed the file length.
+            if (descriptor_info(handle).size == end) resize_file(handle, start)
+            throw e
+        }
+        return result
+    }
+
+    val bytes: span<view byte> get() {
+        val data = this.storage.bytes
+        return data.subspan(this.prefix, data.length - this.prefix)
+    }
     /** Throws file_error.access_denied for a read-only mapping. */
-    val writable: span<byte> get() = this.storage.writable
+    val writable: span<byte> get() {
+        val data = this.storage.writable
+        return data.subspan(this.prefix, data.length - this.prefix)
+    }
+
+    /** Copy data.length bytes starting at offset into a disjoint buffer. A failed
+     * read can leave part of data modified. The whole range must fit the view. */
+    fun read_at(offset: usize, data: span<byte>) {
+        val source = this.bytes.subspan(offset, data.length)
+        val status = unsafe __fault_transfer(data.data, source.data, data.length)
+        if (status == usize.max_value) throw file_error.unsupported
+        if (status != 0) throw __system_error(file_error.read_failed, status)
+    }
+
+    /** Copy a disjoint buffer into the view. The whole range must fit. A failed
+     * write can change a prefix. Use flush() separately for shared writeback. */
+    fun write_at(offset: usize, data: span<view byte>) {
+        val target_bytes = this.writable.subspan(offset, data.length)
+        val status = unsafe __fault_transfer(target_bytes.data, data.data, data.length)
+        if (status == usize.max_value) throw file_error.unsupported
+        if (status != 0) throw __system_error(file_error.write_failed, status)
+    }
 
     /** Synchronize shared writes with the backing file. Only read_write mappings can
      * flush. A failed flush throws file_error.write_failed and keeps the mapping live. */
@@ -42,7 +96,7 @@ class file_view {
 }
 
 /** Named, local shared bytes. Coordinate concurrent access with the other processes.
- * Copies share ownership. A borrowed span expires with the last local owner. */
+ * Copies share ownership. A span into this storage expires with the last local owner. */
 class shared_memory {
     private val storage: mapping_storage
     private shared_memory(storage: mapping_storage) { this.storage = storage }
@@ -71,3 +125,4 @@ class shared_memory {
     /** Throws file_error.access_denied for a read-only mapping. */
     val writable: span<byte> get() = this.storage.writable
 }
+#endif

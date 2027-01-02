@@ -1,8 +1,9 @@
-// jvav:target freestanding
+#if target.freestanding || target.wasm
 namespace std.io.filesystem.syntax
 
-fun separator(c: byte): bool = c == 47
+fun separator(c: byte): bool = c == '/'
 fun drive(s: string_view): bool = false
 fun slash(): string = "/"
 fun absolute_root(size: usize): bool = size != 0
 fun unc_root(s: string_view): usize = 1
+#endif

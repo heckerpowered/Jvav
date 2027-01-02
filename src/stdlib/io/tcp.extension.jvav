@@ -1,6 +1,7 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.io
 
+import std.detail.optimization
 import std.network.tcp
 import std.network.tcp.device
 import std.memory
@@ -29,21 +30,29 @@ nodiscard fun write_some<tcp_socket>(output: tcp_socket, src: span<view byte>): 
 
 // One call owns the storage. A full buffer can be sent before formatting
 // finishes, so failure never implies that the peer received no bytes.
-/** Buffers formatted output for a borrowed TCP connection. */
+/** Buffers formatted output without taking ownership of the TCP connection. */
 struct tcp_print_buffer {
     /** Identifies the socket that receives buffered bytes. */
     val handle: uintptr
-    /** Points to the start of the borrowed output buffer. */
+    /** Points to the start of the caller's output buffer. */
     val data: byte*
     /** Gets the total number of writable bytes in the buffer. */
     val capacity: usize
     /** Counts the bytes currently buffered, starting at `data`. */
     var used: usize
+    val stream: tcp_socket? = null
 }
 
 /** Sends a prefix of `src` over TCP and reports the byte count and error status. */
 unsafe fun write_print_chunk<tcp_print_buffer*>(output: tcp_print_buffer*, src: span<view byte>): io_result
     unsafe requires __exclusive(output) {
+    val channel = unsafe output.stream
+    if (val stream = channel) {
+        try {
+            val part = stream.write_some(src)
+            return io_result(part.bytes, part.error)
+        } catch { return io_result(0, -1) }
+    }
     var sent: usize = 0
     unsafe {
         val status = __tcp_write(output.handle, src.data, src.length, &sent)
@@ -54,11 +63,8 @@ unsafe fun write_print_chunk<tcp_print_buffer*>(output: tcp_print_buffer*, src: 
 private noexcept fun print_tcp<T...>(client: tcp_socket, newline: bool, items: view T...): bool {
     if (!client.is_open()) return false
     var bytes: byte[4096] = {}
-    var output = tcp_print_buffer(client.handle, &bytes[0], bytes.length, 0)
-    unsafe {
-        if (!print_buffered(&output, newline, items...)) return false
-        return drain_print_buffer(&output)
-    }
+    var output = tcp_print_buffer(client.handle, &bytes[0], bytes.length, 0, client.is_native ? null : client)
+    unsafe { return memory_print_buffer.write_record(&output, newline, items...) }
 }
 
 /**
@@ -68,6 +74,7 @@ private noexcept fun print_tcp<T...>(client: tcp_socket, newline: bool, items: v
  * **Returns** `true` after sending all bytes, or `false` if the socket is closed or sending
  * fails. Send from one caller at a time.
  */
+[shell_output("status")]
 fun print<tcp_socket, T...>(client: tcp_socket, items: view T...): bool =
     print_tcp(client, false, items...)
 
@@ -78,6 +85,7 @@ fun print<tcp_socket, T...>(client: tcp_socket, items: view T...): bool =
  * **Returns** `true` after sending all bytes, or `false` if the socket is closed or sending
  * fails. Send from one caller at a time.
  */
+[shell_output("status")]
 fun println<tcp_socket, T...>(client: tcp_socket, items: view T...): bool =
     print_tcp(client, true, items...)
 
@@ -98,3 +106,4 @@ fun tcp_socket.print<T...>(items: view T...): bool = print(this, items...)
  * fails. Send from one caller at a time.
  */
 fun tcp_socket.println<T...>(items: view T...): bool = println(this, items...)
+#endif

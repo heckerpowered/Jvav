@@ -1,8 +1,8 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.io.temporary
 
 import std.io.filesystem
-import std.io.temporary.detail
+import std.detail.os.io.temporary
 import std.memory.buffer
 import std.cryptography
 
@@ -13,6 +13,7 @@ fun temporary_file(): random_file {
 }
 fun temporary_file(folder: string_view): random_file {
     val bytes = random_number_generator.get_bytes(24)
-    for (var i: usize = 0; i < bytes.size(); i += 1) bytes.writable[i] = (97 + bytes.bytes[i] % 26) as byte
+    for (var i: usize = 0; i < bytes.size(); i += 1) bytes.writable[i] = ('a' + bytes.bytes[i] % 26) as byte
     return random_file.create(path.join(folder, "jvav-" + bytes.as_string()).text, temporary: true)
 }
+#endif

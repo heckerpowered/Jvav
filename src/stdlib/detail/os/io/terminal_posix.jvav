@@ -1,0 +1,196 @@
+#if target.desktop && target.posix
+namespace std.io.terminal.device
+
+import std.detail.optimization
+import std.system
+import std.system.posix
+import std.system.posix.unistd
+import std.system.posix.types
+import std.system.posix.poll
+import std.io.terminal
+import std.memory
+
+private val non_ascii_bit: int = 0x80
+private val first_non_ascii_scalar: int = 0x80
+private val first_lead: int = 0xC2
+private val three_byte_prefix: int = 0xE0
+private val four_byte_prefix: int = 0xF0
+private val last_lead: int = 0xF4
+private val continuation_mask: int = 0xC0
+private val continuation_prefix: int = 0x80
+private val continuation_payload: int = 0x3F
+
+private fun descriptor(channel: stream): int = channel == stream.input ? 0 : (channel == stream.output ? 1 : 2)
+private fun request(fd: int, code: uint64, address: uintptr): bool {
+    unsafe {
+        var result = __syscall3(ioctl_number, fd as uint64, code, address)
+        while (result == -4) result = __syscall3(ioctl_number, fd as uint64, code, address)
+        return result == 0
+    }
+}
+fun connected(channel: stream): bool {
+    var settings: uint64[9] = {}
+    unsafe { return request(descriptor(channel), get_termios_request, &settings[0] as uintptr) }
+}
+[bootstrap_operation("forward supports_ansi")]
+fun supports_ansi(channel: stream): bool = channel != stream.input && connected(channel) && (try? (environment.get("TERM") ?: "") ?: "") != "dumb"
+[bootstrap_operation("forward dimensions")]
+fun dimensions(channel: stream): terminal_size {
+    var size: uint16[4] = {}
+    unsafe {
+        if (!request(descriptor(channel), get_size, &size[0] as uintptr)) throw terminal_error.unavailable
+    }
+    return terminal_size(size[1] as int, size[0] as int)
+}
+
+struct input_guard {
+    val saved: uintptr
+    ~input_guard() { discard request(0, set_settings, saved) }
+}
+private fun read_byte(): int {
+    var value: byte = 0
+    unsafe { if (read(0, &value as void*, 1) != 1) throw terminal_error.input_failed }
+    return value as int
+}
+private fun enter_input(saved: mut uint64[9], echo: bool) {
+    unsafe {
+        if (!request(0, get_termios_request, &saved[0] as uintptr)) throw terminal_error.unavailable
+        var mode: uint64[9] = {}
+        for (var i: usize = 0; i < mode.length; i += 1) mode[i] = saved[i]
+        immediate(span<uint64>(mode), echo)
+        if (!request(0, set_settings, &mode[0] as uintptr)) throw terminal_error.unavailable
+    }
+}
+
+private fun decode_scalar(first: int): char32 {
+    if (first < non_ascii_bit) return first as char32
+    if (first < first_lead || first > last_lead) throw terminal_error.input_failed
+    var count = first < three_byte_prefix ? 1 : (first < four_byte_prefix ? 2 : 3)
+    val minimum = count == 1 ? first_non_ascii_scalar : (count == 2 ? 2048 : 65536)
+    var code = first & (continuation_payload >> count)
+    while (count > 0) {
+        val next = read_byte()
+        if ((next & continuation_mask) != continuation_prefix) throw terminal_error.input_failed
+        code = code * 64 + (next & continuation_payload)
+        count -= 1
+    }
+    if (code < minimum || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) throw terminal_error.input_failed
+    return code as char32
+}
+
+fun key(echo: bool): char32 {
+    var saved: uint64[9] = {}
+    enter_input(saved, echo)
+    val guard = unsafe input_guard(&saved[0] as uintptr)
+    return decode_scalar(read_byte())
+}
+
+private fun ready(delay: int): bool {
+    var event = pollfd(0, POLLIN as int16, 0)
+    val status = unsafe poll(&event, 1, delay)
+    if (status == 0) return false
+    if (status < 0 || (event.revents as int & POLLIN) == 0) throw terminal_error.input_failed
+    return true
+}
+
+private fun text_event(first: int, alt: bool): key_event {
+    if (first == '\x1B') return key_event(terminal_key.escape, alt: alt)
+    if (first == '\t') return key_event(terminal_key.tab, alt: alt)
+    if (first == '\n' || first == '\r') return key_event(terminal_key.enter, alt: alt)
+    if (first == '\b' || first == '\x7F') return key_event(terminal_key.backspace, alt: alt)
+    return key_event(terminal_key.character, decode_scalar(first), false, alt, first < ' ')
+}
+
+private fun tilde_key(value: int): terminal_key = match (value) {
+    1, 7 -> terminal_key.home
+    2 -> terminal_key.insert
+    3 -> terminal_key.delete_key
+    4, 8 -> terminal_key.end
+    5 -> terminal_key.page_up
+    6 -> terminal_key.page_down
+    11 -> terminal_key.f1
+    12 -> terminal_key.f2
+    13 -> terminal_key.f3
+    14 -> terminal_key.f4
+    15 -> terminal_key.f5
+    17 -> terminal_key.f6
+    18 -> terminal_key.f7
+    19 -> terminal_key.f8
+    20 -> terminal_key.f9
+    21 -> terminal_key.f10
+    23 -> terminal_key.f11
+    24 -> terminal_key.f12
+    25 -> terminal_key.f13
+    26 -> terminal_key.f14
+    28 -> terminal_key.f15
+    29 -> terminal_key.f16
+    31 -> terminal_key.f17
+    32 -> terminal_key.f18
+    33 -> terminal_key.f19
+    34 -> terminal_key.f20
+    else -> terminal_key.unknown
+}
+
+private fun escape_key(code: int, parameter: int): terminal_key = match (code) {
+    'A' -> terminal_key.arrow_up
+    'B' -> terminal_key.arrow_down
+    'C' -> terminal_key.arrow_right
+    'D' -> terminal_key.arrow_left
+    'F' -> terminal_key.end
+    'H' -> terminal_key.home
+    'P' -> terminal_key.f1
+    'Q' -> terminal_key.f2
+    'R' -> terminal_key.f3
+    'S' -> terminal_key.f4
+    'Z' -> terminal_key.tab
+    '~' -> tilde_key(parameter)
+    else -> terminal_key.unknown
+}
+
+// Xterm CSI and SS3 sequences encode modifiers as one plus a bit mask.
+private fun sequence_event(introducer: int, delay: int): key_event {
+    var fields: int[3] = {}
+    var index: usize = 0
+    var supported = true
+    for (var i = 0; i < 32; i += 1) {
+        if (!ready(delay)) {
+            if (i == 0) return text_event(introducer, true)
+            return key_event(terminal_key.unknown)
+        }
+        val code = read_byte()
+        if (code >= '0' && code <= '9') {
+            if (index < fields.length) {
+                if (fields[index] > 111411) supported = false
+                else fields[index] = fields[index] * 10 + code - '0'
+            } else supported = false
+        } else if (code == ';' && index < 2) index += 1
+        else if (code >= '@' && code <= '~') {
+            if (!supported) return key_event(terminal_key.unknown)
+            val bits = fields[1] > 0 ? fields[1] - 1 : 0
+            val shift = (bits & 1) != 0 || code == 'Z'
+            val alt = (bits & 2) != 0
+            val control = (bits & 4) != 0
+            val meta = (bits & 8) != 0
+            if (code == 'u' || (code == '~' && fields[0] == 27 && index == 2)) {
+                val value = code == 'u' ? fields[0] : fields[2]
+                if (value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)) return key_event(terminal_key.unknown)
+                return key_event(terminal_key.character, value as char32, shift, alt, control, meta)
+            }
+            return key_event(escape_key(code, fields[0]), null, shift, alt, control, meta)
+        } else supported = false
+    }
+    return key_event(terminal_key.unknown)
+}
+
+fun read_event(escape_timeout_ms: int): key_event {
+    var saved: uint64[9] = {}
+    enter_input(saved, false)
+    val guard = unsafe input_guard(&saved[0] as uintptr)
+    val first = read_byte()
+    if (first != '\x1B') return text_event(first, false)
+    if (!ready(escape_timeout_ms)) return key_event(terminal_key.escape)
+    val second = read_byte()
+    if (second == '[' || second == 'O') return sequence_event(second, escape_timeout_ms)
+    return text_event(second, true)
+}
+#endif

@@ -1,5 +1,6 @@
-// jvav:target ios
+#if target.ios
 namespace std.system.posix
 
-/** Borrows the calling thread's errno slot until that thread exits. */
+/** Returns a pointer to the calling thread's errno slot. The pointer is valid until the thread exits. */
 extern "C" import "libSystem.dylib!__error" fun errno_location(): int*
+#endif

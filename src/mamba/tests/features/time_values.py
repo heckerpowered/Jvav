@@ -153,6 +153,8 @@ fun main(): int {
     if (!verify(-1000000, "-1ms") || !verify(1020300, "1.0203ms") || !verify(999999999, "999.999999ms")) return 3
     if (!verify(-1000000000, "-1s") || !verify(1010000000, "1.01s") || !verify(1000000001, "1.000000001s")) return 4
     if (!verify(int64.max_value, "9223372036.854775807s") || !verify(int64.min_value, "-9223372036.854775808s")) return 5
+    if (!verify(9223372036000000000, "9223372036s") || !verify(-9223372036000000000, "-9223372036s")) return 7
+    if (format("t=", 345.seconds, "/", (-72).seconds) != "t=345s/-72s") return 8
     // A single duration and the generic multi-value path must agree.
     var word: uint64 = 0xd1762484
     for (var i = 0; i < 8192; i += 1) {

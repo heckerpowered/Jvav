@@ -1,0 +1,48 @@
+#if target.desktop && target.posix
+namespace std.system.command_line
+
+import std.detail.optimization
+import std.collections
+import std.memory
+import std.text.encoding
+
+[bootstrap_status("arguments")]
+enum argument_error {
+    invalid_utf8,
+    unavailable
+}
+
+extern "C" unsafe fun strlen(text: view char8*): usize
+
+// Native startup owns the argument strings for the lifetime of the process.
+var process_count: int = 0
+var process_values: view char8** = null
+
+[entry_hook("arguments")]
+private noexcept fun capture_arguments(argc: int, argv: view char8**) {
+    process_count = argc
+    process_values = argv
+}
+
+/**
+ * Copies UTF-8 process arguments in order, excluding the program name.
+ * Empty arguments are preserved. Call from main or later. Invalid UTF-8 throws
+ * argument_error.invalid_utf8 before any partial result is returned.
+ */
+[bootstrap_operation("checked arguments")]
+nodiscard fun arguments(): vector<string> {
+    if (process_values == null || process_count < 0) throw argument_error.unavailable
+    val result = vector<string>()
+    unsafe {
+        val args = span<view char8*>(process_values, process_count as usize)
+        if (args.length > 1) result.reserve(args.length - 1)
+        for (var i: usize = 1; i < args.length; i += 1) {
+            val text = args[i]
+            val n = strlen(text)
+            try { result.push_back(decode_utf8(span<view byte>(text as view void* as view uint8*, n))) }
+            catch (encoding_error.invalid_unicode) { throw argument_error.invalid_utf8 }
+        }
+    }
+    return result
+}
+#endif

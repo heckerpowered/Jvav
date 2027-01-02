@@ -1,4 +1,4 @@
-// jvav:target darwin_x86_64
+#if target.darwin && target.x86_64
 namespace std.system.posix
 
 // Kernel ABI for darwin x86_64. No libc symbols are involved.
@@ -67,3 +67,6 @@ constexpr val stat_size_offset: usize = 96
 constexpr val stat_mtime_offset: usize = 48
 constexpr val fchmod_number: syscall_number = 0x0200007c
 constexpr val futimes_number: syscall_number = 0x0200008b
+constexpr val stat_uid_offset: usize = 16
+constexpr val midi_alignment: usize = 1
+#endif

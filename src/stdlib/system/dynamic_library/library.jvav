@@ -1,6 +1,7 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.system.dynamic_library
 
+import std.detail.os.system.dynamic_library
 import std.memory
 import std.memory.buffer
 
@@ -82,6 +83,7 @@ class library_symbol {
 
     ~library_symbol() { unsafe { this.owner.release_symbol() } }
 
-    /** Borrowed address. Keep the symbol alive for every native access and match the export ABI. */
+    /** Non-owning address. Keep the symbol alive for every native access and match the export ABI. */
     unsafe fun address(): void* { unsafe { return this.pointer as void* } }
 }
+#endif

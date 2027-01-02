@@ -1,0 +1,172 @@
+#if target.desktop || target.freestanding
+namespace std.system.fault
+
+import std.detail.optimization
+
+/** Native fault categories. Catch system_fault to handle recoverable synchronous faults in the try body and its callees. mapped_span raises only in_page_error and unavailable. */
+[status_domain("mapping")]
+enum system_fault {
+    /** The system could not service a page of the requested mapping. */
+    in_page_error,
+    /** The process cannot install the required fault handler. No bytes were copied. */
+    unavailable,
+
+    // Memory and storage
+    /** An instruction accessed memory without the required rights or at an invalid address. */
+    access_violation,
+    /** The address has no mapping. */
+    address_not_mapped,
+    /** The mapping does not permit this access. */
+    protection_violation,
+    /** An access reached a guard page. */
+    guard_page_violation,
+    /** The address does not satisfy the instruction's alignment requirement. */
+    datatype_misalignment,
+    /** The address has no corresponding physical storage. */
+    bus_address_error,
+    /** The object backing the address reported an error. */
+    bus_object_error,
+    /** An instruction detected an out-of-bounds index. */
+    array_bounds_exceeded,
+    /** A memory protection key denied the access. */
+    protection_key_violation,
+    /** The mapping does not have application data integrity enabled. */
+    adi_not_enabled,
+    /** An ADI version mismatch caused a disrupting exception. */
+    adi_disrupting_error,
+    /** An ADI version mismatch caused a precise exception. */
+    adi_precise_error,
+    /** The processor reported a memory tag mismatch asynchronously. */
+    asynchronous_tag_check,
+    /** A memory tag check failed at the faulting instruction. */
+    synchronous_tag_check,
+    /** The processor detected a control protection violation. */
+    control_protection,
+    /** A hardware memory error requires immediate action. */
+    machine_check_required,
+    /** The system reported a hardware memory error without requiring immediate action. */
+    machine_check_optional,
+    /** The system reported a multiple-fault violation. */
+    multiple_fault_violation,
+
+    // Instructions and system calls
+    /** The processor cannot execute this instruction. */
+    illegal_instruction,
+    /** The instruction has an invalid operand. */
+    illegal_operand,
+    /** The instruction uses an invalid addressing mode. */
+    illegal_addressing_mode,
+    /** The instruction requested an invalid trap. */
+    illegal_trap,
+    /** The instruction requires a higher privilege level. */
+    privileged_instruction,
+    /** The instruction accessed a privileged register. */
+    privileged_register,
+    /** The coprocessor reported an error. */
+    coprocessor_error,
+    /** The processor reported an internal stack error. */
+    internal_stack_error,
+    /** The processor does not implement this instruction address. */
+    unimplemented_instruction_address,
+    /** The processor encountered an illegal break instruction. */
+    illegal_break,
+    /** The processor encountered an instruction bundle being modified. */
+    bundle_modification,
+    /** The instruction uses an invalid lock sequence. */
+    invalid_lock_sequence,
+    /** The system service number is invalid. */
+    invalid_system_service,
+    /** A system call filter trapped this call. */
+    blocked_system_call,
+    /** User dispatch trapped a system call. */
+    system_call_dispatch,
+
+    // Arithmetic
+    /** An integer operation divided by zero. */
+    integer_divide_by_zero,
+    /** The integer result exceeded its representable range. */
+    integer_overflow,
+    /** A floating-point operand was subnormal. */
+    float_denormal_operand,
+    /** A floating-point operation divided by zero. */
+    float_divide_by_zero,
+    /** The floating-point result required rounding. */
+    float_inexact_result,
+    /** The floating-point operation was invalid for its operands. */
+    float_invalid_operation,
+    /** The floating-point result overflowed. */
+    float_overflow,
+    /** The floating-point register stack overflowed or underflowed. */
+    float_stack_check,
+    /** The floating-point result underflowed. */
+    float_underflow,
+    /** The processor reported multiple floating-point faults. */
+    float_multiple_faults,
+    /** The processor reported multiple floating-point traps. */
+    float_multiple_traps,
+    /** The system could not identify the floating-point exception. */
+    float_unknown,
+    /** The decimal result overflowed. */
+    decimal_overflow,
+    /** A decimal operation divided by zero. */
+    decimal_divide_by_zero,
+    /** The processor reported a packed decimal error. */
+    packed_decimal_error,
+    /** The operand contains an invalid ASCII digit. */
+    invalid_ascii_digit,
+    /** The operand contains an invalid decimal digit. */
+    invalid_decimal_digit,
+    /** An arithmetic trap condition was met. */
+    conditional_trap,
+
+    // Debugging
+    /** Execution reached a breakpoint. */
+    breakpoint,
+    /** The processor reported a single-step trap. */
+    single_step,
+    /** Tracing a branch triggered a trap. */
+    branch_trap,
+    /** A hardware breakpoint or watchpoint triggered. */
+    hardware_breakpoint,
+    /** The system reported a trap of unspecified origin. */
+    unknown_trap,
+    /** A performance monitoring event triggered a trap. */
+    performance_event,
+
+    // Stack, process integrity and exception dispatch
+    /** The thread exhausted its stack. */
+    stack_overflow,
+    /** The system reported a stack buffer overrun or a fast-fail condition. */
+    stack_buffer_overrun,
+    /** The system detected a control stack violation. */
+    control_stack_violation,
+    /** The system detected heap corruption. */
+    heap_corruption,
+    /** A native assertion failed. */
+    assertion_failure,
+    /** The process requested immediate failure. */
+    fail_fast_exception,
+    /** The system received an invalid handle. */
+    invalid_handle,
+    /** The C runtime rejected an argument. */
+    invalid_cruntime_parameter,
+    /** The system detected a possible deadlock. */
+    possible_deadlock,
+    /** The communication port was disconnected. */
+    port_disconnected,
+    /** The application verifier stopped execution. */
+    verifier_stop,
+    /** An unhandled exception escaped a user callback. */
+    fatal_user_callback_exception,
+    /** A handler tried to resume a noncontinuable exception. */
+    noncontinuable_exception,
+    /** An exception handler returned an invalid disposition. */
+    invalid_disposition,
+    /** The system rejected the exception handler. */
+    invalid_exception_handler,
+    /** Exception dispatch encountered an invalid stack. */
+    bad_stack,
+    /** The stack unwind target is invalid. */
+    invalid_unwind_target
+}
+#endif

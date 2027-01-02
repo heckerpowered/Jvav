@@ -1,0 +1,72 @@
+#if target.linux
+namespace std.io.filesystem.device
+
+import std.io.filesystem
+import std.format
+import std.text.encoding
+import std.memory.buffer
+import std.system.linux.sys.inotify
+import std.system.posix
+import std.system.posix.types
+import std.system.posix.poll
+
+extern "C" import "libc.so.6!__errno_location" fun watch_errno(): int*
+
+// statx has one layout on both Linux targets. Without STATX_BTIME
+// keep the metadata, but decline to join names across snapshots.
+fun detailed_entry(base: uintptr, name: byte[], info: file_info): entry_snapshot? {
+    var data: uint64[32] = {}
+    unsafe {
+        if (__syscall6(fs_statx, base, name.bytes.data as uintptr, fs_no_follow, 0xfff, &data[0] as uintptr, 0) < 0) return null
+    }
+    val mask = data[0] & 0xffff
+    if ((mask & 0x21f) != 0x21f || (mask & 0x40) == 0) return null
+    var id = ""
+    if ((mask & 0x900) == 0x900) id = watch_identity(data[17], data[4], 0, data[10], data[11] & 0xffffffff)
+    val mode = data[3] & 0xffff0000
+    val owner = (data[2] >> 32) | (data[3] << 32)
+    val size = info.kind == file_kind.regular ? data[5] : 0
+    return entry_snapshot(info.kind, size, data[14], data[15] & 0xffffffff, id, mode, owner, data[2] & 0xffffffff)
+}
+
+/** One inotify queue per blocking wait. Closing it releases all descendant watches. */
+class directory_notifications {
+    private var fd: int = -1
+    private val root: string
+    private val recursive: bool
+
+    directory_notifications(handle: uintptr, recursive: bool) {
+        this.recursive = recursive
+        this.root = "/proc/self/fd/" + decimal(handle as int64)
+        this.fd = unsafe inotify_init1(0x80800)
+        if (this.fd < 0) throw file_error.open_failed
+        try { this.add(this.root, 0) } catch {
+            discard native_close(this.fd as uintptr)
+            this.fd = -1
+            throw file_error.open_failed
+        }
+    }
+    ~directory_notifications() { if (this.fd >= 0) discard native_close(this.fd as uintptr) }
+
+    private fun add(name: string, flags: uint32) {
+        val path = (name + "\0").to_utf8()
+        // Modify, attribute, move, creation, deletion and root invalidation.
+        unsafe {
+            if (inotify_add_watch(this.fd, path.bytes.data as view void* as view char*, 0x01000fc6 | flags) >= 0) return
+            // A child can disappear while walking the tree. Its parent is already watched.
+            if (flags != 0 && *watch_errno() == 2) return
+            throw file_error.open_failed
+        }
+    }
+    fun needs_entries(): bool = this.recursive
+    fun track(item: directory_entry) {
+        if (item.is_directory()) this.add(this.root + "/" + item.location.text, 0x02000000)
+    }
+    fun wait(timeout_ms: int): bool {
+        var event = pollfd(this.fd, POLLIN as int16, 0)
+        val n = unsafe poll(&event, 1, timeout_ms)
+        if (n < 0 || (n > 0 && (event.revents & 1) == 0)) throw file_error.read_failed
+        return n > 0
+    }
+}
+#endif

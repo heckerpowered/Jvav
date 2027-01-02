@@ -1,4 +1,4 @@
-// jvav:target windows
+#if target.windows
 namespace std.system.windows.ntdll
 
 import std.system.windows
@@ -13,8 +13,9 @@ extern "system" import "ntdll.dll" {
     fun NtQueryDirectoryFile(handle: HANDLE, event: HANDLE, apc: extern "system" (void*, void*, uint32) -> void, context: void*, io: void*, buffer: void*, length: uint32, kind: uint32, single: uint8, pattern: UNICODE_STRING*, restart: uint8): NTSTATUS
     /** Writes the running Windows version. Set the size field to `sizeof(RTL_OSVERSIONINFOW)` first. Returns `STATUS_SUCCESS` on success. */
     fun RtlGetVersion(info: RTL_OSVERSIONINFOW*): NTSTATUS
-    /** Borrows a zero-terminated UTF-16 string without copying. Keep the source alive and limit it to 32766 code units before the terminator. */
+    /** Refers to a zero-terminated UTF-16 string without copying. Keep the source alive and limit it to 32766 code units before the terminator. */
     fun RtlInitUnicodeString(destination: UNICODE_STRING*, source: view char16*)
     /** Maps an NT status to a Win32 error. Returns `ERROR_MR_MID_NOT_FOUND` if no mapping exists. */
     fun RtlNtStatusToDosError(status: NTSTATUS): DWORD
 }
+#endif

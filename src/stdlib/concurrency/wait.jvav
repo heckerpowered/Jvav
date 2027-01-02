@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.concurrency.sync
 
 import std.concurrency.atomic
@@ -22,3 +22,4 @@ fun atomic<T>.wait<T: atomic_value<T>>(expected: T) {
 
 fun atomic<T>.notify_one<T: atomic_value<T>>() { signal_sleep(unsafe &this as uintptr, false) }
 fun atomic<T>.notify_all<T: atomic_value<T>>() { signal_sleep(unsafe &this as uintptr, true) }
+#endif

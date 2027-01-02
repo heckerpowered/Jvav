@@ -1,4 +1,4 @@
-// jvav:target windows
+#if target.windows
 namespace std.system.windows.kernel32
 
 import std.system.windows
@@ -59,7 +59,7 @@ extern "system" import "kernel32.dll" {
     fun GetLastError(): DWORD
     /** Sets the calling thread's last error code. */
     fun SetLastError(code: DWORD)
-    /** Borrows a standard handle. Zero means absent and `INVALID_HANDLE_VALUE` indicates failure. */
+    /** Returns a standard handle without transferring ownership. Zero means absent and `INVALID_HANDLE_VALUE` indicates failure. */
     fun GetStdHandle(which: DWORD): HANDLE
     /** Writes console mode flags. Zero indicates failure, including redirected handles. */
     fun GetConsoleMode(handle: HANDLE, mode: DWORD*): BOOL
@@ -91,13 +91,13 @@ extern "system" import "kernel32.dll" {
     fun MultiByteToWideChar(page: DWORD, flags: DWORD, input: view uint8*, bytes: int, output: char16*, capacity: int): int
     /** Converts UTF-16 code units to bytes. Zero capacity queries the byte count. For UTF-8 pass null for both final arguments. */
     fun WideCharToMultiByte(page: DWORD, flags: DWORD, wide: view char16*, length: int, dest: uint8*, capacity: int, replacement: void*, replaced: void*): int
-    /** Borrows the process command line as zero-terminated UTF-16. Do not modify or free it. */
+    /** Returns a pointer to the process command line as zero-terminated UTF-16. Do not modify or free it. */
     fun GetCommandLineW(): view char16*
     /** Releases a local allocation. Null indicates success. */
     fun LocalFree(block: void*): void*
     /** Capacity counts UTF-16 code units. Success excludes the terminator, insufficient space returns the size including it. Check the last error on zero. */
     fun GetEnvironmentVariableW(name: view char16*, buffer: char16*, capacity: DWORD): DWORD
-    /** Borrows a loaded module. Null selects the executable. Do not release this handle with `FreeLibrary`. */
+    /** Returns the handle of a loaded module without increasing its reference count. Null selects the executable. Do not release this handle with `FreeLibrary`. */
     fun GetModuleHandleW(name: view char16*): HMODULE
     /** Looks up a case-sensitive export by its zero-terminated narrow name. Null indicates failure. The module must stay loaded. */
     fun GetProcAddress(module: HMODULE, name: view char*): void*
@@ -136,3 +136,4 @@ extern "system" import "kernel32.dll" {
     /** Replaces the process-wide unhandled exception filter and returns the previous filter. */
     fun SetUnhandledExceptionFilter(filter: LPTOP_LEVEL_EXCEPTION_FILTER): LPTOP_LEVEL_EXCEPTION_FILTER
 }
+#endif

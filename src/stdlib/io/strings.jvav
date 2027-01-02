@@ -1,5 +1,6 @@
 namespace std.io
 
+import std.detail.optimization
 import std.memory
 import std.format.integer
 import std.runtime
@@ -9,31 +10,14 @@ import std.detail.string_storage
 
 struct string_output(val data: byte*, val capacity: usize, var used: usize)
 
-// Exact plain-text byte count. A printer without a size must run just once.
-inline fun __print_value_size<T>(item: view T): usize {
-    if constexpr (typeof(T) == typeof(string) || typeof(T) == typeof(string_view)) return item.size()
-    else if constexpr (typeof(T) == typeof(integer_format)) return formatted_size(item)
-    else if constexpr (typeof(T) == typeof(bool)) return item ? 4 : 5
-    else if constexpr (typeof(T) == typeof(char8)) return 1
-    else if constexpr (typeof(T) == typeof(uint64)) {
-        if (item > int64.max_value as uint64) return 1 + formatted_size(dec((item / 10) as int64))
-        return formatted_size(dec(item as int64))
-    } else if constexpr (typeof(T).kind == "integer" && requires { dec(item) }) return formatted_size(dec(item))
-    else return usize.max_value
-}
-
 private inline fun required_bytes<T...>(newline: bool, items: view T...): usize {
-    var count: usize = newline ? 1 : 0
-    for (item in items) {
-        val n = __print_value_size(item)
-        if (n == usize.max_value) return n
-        if (n > usize.max_value - count) string_size_overflow()
-        count += n
-    }
-    return count
+    if (val count = memory_print_buffer.required_size(newline, items...)) return count
+    string_size_overflow()
+    return usize.max_value
 }
 
 /** Unsynchronized UTF-8 output. Copies share the buffer. Snapshots are independent of later mutations. */
+[bootstrap_operation("allocate 24")]
 class string_buffer {
     private mut var storage: string = ""
     private mut var address: uintptr = 0
@@ -72,6 +56,7 @@ class string_buffer {
         shared = true
         return storage
     }
+    [bootstrap_operation("identity")]
     inline view fun to_string(): string {
         if (length == 0) return ""
         this.finish_chunks()
@@ -79,6 +64,7 @@ class string_buffer {
         unsafe { copy_string_fragment(allocate_string_storage(length, &text), address as view byte*, length) }
         return text
     }
+    [bootstrap_operation("forward take")]
     inline fun take(): string {
         if (length == capacity) {
             this.finish_chunks()
@@ -110,7 +96,7 @@ class string_buffer {
         partial_utf8 = false
     }
 
-    friend(write_print_chunk) private view fun append_chunk(src: span<view byte>, partial: bool = false): bool {
+    friend(write_print_chunk) private inline view fun append_chunk(src: span<view byte>, partial: bool = false): bool {
         if (src.length > usize.max_value - length) return false
         this.grow(src.length)
         unsafe { copy_bytes((address + length) as byte*, src.data, src.length) }
@@ -119,21 +105,37 @@ class string_buffer {
         return true
     }
 
-    private view fun append_stream<T...>(newline: bool, items: view T...): bool {
-        var scratch: byte[256] = {}
+    private inline view fun append_stream<T...>(newline: bool, items: view T...): bool {
+        var scratch: byte[128] = {}
         unsafe {
-            var output = string_stream(&scratch[0], scratch.length, 0, string_buffer())
+            var output = staged_output(&scratch[0], scratch.length, 0, null)
             if (!print_buffered(&output, newline, items...)) return false
-            if (output.target.size == 0) {
+            if (output.spill == null) {
                 if (output.used == 0) return true
                 return this.append_chunk(span<view byte>(output.data, output.used))
             }
             if (!drain_print_buffer(&output)) return false
-            return this.append_chunk(span<view byte>(output.target.address as byte*, output.target.size))
+            val spill = output.spill!!
+            return this.append_chunk(span<view byte>(spill.address as byte*, spill.size))
+        }
+    }
+
+    // Only commit validated output. A null result leaves the buffer unchanged.
+    private inline view fun try_append<T...>(newline: bool, items: view T...): bool? {
+        unsafe {
+            val start = length
+            val dst = span<byte>(address as byte*, capacity)
+            var pos = start
+            if (!memory_print_buffer.append_reserved(dst, pos, newline, items...)) return null
+            if (pos > start && !valid_string_fragment(span<view byte>((address + start) as byte*, pos - start))) return false
+            length = pos
+            return true
         }
     }
 
     inline view fun append<T...>(newline: bool, items: view T...): bool {
+        val done = this.try_append(newline, items...)
+        if (done != null) return done ?: false
         val count = required_bytes(newline, items...)
         val start = length
         if (count == usize.max_value) {
@@ -142,7 +144,7 @@ class string_buffer {
                 return false
             }
             unsafe {
-                if (is_valid_utf8(span<view byte>((address + start) as byte*, length - start))) return true
+                if (valid_string_fragment(span<view byte>((address + start) as byte*, length - start))) return true
             }
             length = start
             return false
@@ -191,15 +193,24 @@ class string_buffer {
         }
         return true
     }
+    [bootstrap_operation("append")]
+    [shell_output("status")]
     inline fun print<T...>(items: view T...): bool = this.append(false, items...)
+    [bootstrap_operation("append_line")]
+    [shell_output("status")]
     inline fun println<T...>(items: view T...): bool = this.append(true, items...)
 }
 
+[bootstrap_operation("append")]
+[shell_output("status")]
 fun print<string_buffer, T...>(buffer: string_buffer, items: view T...): bool = buffer.append(false, items...)
+[bootstrap_operation("append_line")]
+[shell_output("status")]
 fun println<string_buffer, T...>(buffer: string_buffer, items: view T...): bool = buffer.append(true, items...)
 
 // A single integer always produces ASCII and never spills to another
 // chunk. Write straight into the exact-size payload.
+[bootstrap_operation("format")]
 inline fun format<integer_format>(item: integer_format): string {
     val n = formatted_size(item)
     if (n == 0) return ""
@@ -215,13 +226,14 @@ inline fun format<integer_format>(item: integer_format): string {
 // unchanged so that the original printer can handle the value once.
 unsafe forceinline fun __format_text<T>(output: string_output*, item: view T): bool
     unsafe requires __exclusive(output) {
-    if constexpr (typeof(T) == typeof(string) || typeof(T) == typeof(string_view)) {
+    if constexpr (requires { ::std.io.print_scatter(item) }) {
+        val text = ::std.io.print_scatter(item)
         unsafe {
-            val size = item.size()
+            val size = text.size()
             if (output.used > output.capacity || size > output.capacity - output.used) fastfail()
             if (size != 0) {
                 val dst = span<byte>(output.data, output.capacity).subspan(output.used, size)
-                copy_string_fragment(dst.data, item.as_bytes().data, size)
+                copy_string_fragment(dst.data, text.as_bytes().data, size)
                 output.used += size
             }
         }
@@ -229,6 +241,7 @@ unsafe forceinline fun __format_text<T>(output: string_output*, item: view T): b
     } else return false
 }
 
+[bootstrap_operation("format")]
 inline fun format<T...>(items: view T...): string {
     val count = required_bytes(false, items...)
     if (count == 0) return ""
@@ -238,7 +251,7 @@ inline fun format<T...>(items: view T...): string {
             val data = allocate_string_storage(count, &text)
             var output = string_output(data, count, 0)
             for (item in items) {
-                if (!__format_text(&output, item) && !print_value_nolock(&output, item)) fastfail()
+                if (!::std.io.__format_text(&output, item) && !::std.io.print_value_nolock(&output, item)) fastfail()
             }
             if (output.used != count) fastfail()
             if (!valid_string_fragment(span<view byte>(data, count))) fastfail()
@@ -251,14 +264,14 @@ inline fun format<T...>(items: view T...): string {
 // Unknown sizes must be printed once. Keep short results in the local
 // buffer and collect chunks only after the first overflow.
 private fun format_stream<T...>(items: view T...): string {
-    var scratch: byte[256] = {}
+    var scratch: byte[128] = {}
     unsafe {
-        var output = string_stream(&scratch[0], scratch.length, 0, string_buffer())
+        var output = staged_output(&scratch[0], scratch.length, 0, null)
         if (!print_buffered(&output, false, items...)) fastfail()
-        if (output.target.size != 0) {
+        if (output.spill != null) {
             if (!drain_print_buffer(&output)) fastfail()
             // Some chunks can split a scalar. Validate the complete result.
-            return output.target.to_string()
+            return output.spill!!.to_string()
         }
         if (output.used == 0) return ""
         val bytes = span<view byte>(scratch).subspan(0, output.used)
@@ -273,6 +286,24 @@ fun build_string(write: string_buffer.() -> void): string {
     val buffer = string_buffer()
     buffer.write()
     return buffer.take()
+}
+
+// Keep the staging area independent of the destination, including during
+// reentrant formatters. Only allocate an owner when the first chunk spills.
+struct staged_output {
+    val data: byte*
+    val capacity: usize
+    var used: usize
+    var spill: string_buffer?
+}
+
+unsafe fun write_print_chunk<staged_output*>(output: staged_output*, src: span<view byte>): io_result
+    unsafe requires __exclusive(output) {
+    unsafe {
+        if (output.spill == null) output.spill = string_buffer()
+        if (!output.spill!!.append_chunk(src, true)) return io_result(0, -5)
+        return io_result(src.length, 0)
+    }
 }
 
 struct string_stream {

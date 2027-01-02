@@ -6,6 +6,29 @@ def verify(run, reject):
 import std.time
 
 fun main(): int {
+    val leap = calendar_date(2000, 2, 29)
+    for (var y = -1999; y < 8000; y += 1) {
+        val shifted = leap + y.years
+        val year = 2000 + y
+        val last = year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) ? 29 : 28
+        if (shifted.year != year || shifted.month != 2 || shifted.day != last) return 1
+    }
+    val same = leap + 0.months
+    if (same.year != 2000 || same.month != 2 || same.day != 29) return 2
+    val crossed = calendar_date(2000, 3, 31) + calendar_period(-1, 1)
+    if (crossed.year != 2000 || crossed.month != 3 || crossed.day != 1) return 3
+    try { discard leap + (-2000).years; return 4 } catch (time_error.overflow) {}
+    try { discard leap + 8000.years; return 5 } catch (time_error.overflow) {}
+    try { discard leap + months(int64.max_value); return 6 } catch (time_error.overflow) {}
+    try { discard leap + months(int64.min_value); return 7 } catch (time_error.overflow) {}
+    return 0
+}
+""")
+
+    run(r"""
+import std.time
+
+fun main(): int {
     if ((calendar_date(2024, 1, 31) + 1.months).day != 29) return 1
     if ((calendar_date(2024, 2, 29) + 1.years).day != 28) return 2
     val epoch = timestamp.from_unix_seconds(-1, 123)
@@ -204,6 +227,33 @@ fun main(): int {
     if (zone.offset_at(timestamp.from_unix_seconds(1, 5)).seconds != -120) return 8
     if (zone.offset_at(timestamp.from_unix_seconds(2)).seconds != -120) return 9
     try { zone.transition(timestamp.from_unix_seconds(1, 5), utc_offset(10)); return 10 } catch (calendar_error.invalid_transition) {}
+    return 0
+}
+""")
+
+    run(r"""
+import std.time
+
+fun main(): int {
+    val start = calendar_date(2000, 2, 29)
+    var sum: uint64 = 0
+    var expected: uint64 = 0
+    for (var i = 0; i < 512; i += 1) {
+        val weeks = i % 53 - 26
+        val days = i % 29 - 14
+        val shifted = start + weeks.calendar_weeks + days.calendar_days
+        val day = start.unix_days + weeks * 7 + days
+        val other = calendar_date.from_unix_days(day)
+        if (shifted.year != other.year || shifted.month != other.month || shifted.day != other.day) return 1
+        sum += shifted.unix_days as uint64
+        expected += day as uint64
+    }
+    if (sum != expected) return 2
+    val last = calendar_date(9999, 12, 31)
+    if ((last + calendar_period(-1, 31)).unix_days != last.unix_days) return 3
+    try { discard last + calendar_period(-1, 32); return 4 } catch (time_error.overflow) {}
+    try { discard start + calendar_days(int64.max_value); return 5 } catch (time_error.overflow) {}
+    try { discard start + calendar_days(int64.min_value); return 6 } catch (time_error.overflow) {}
     return 0
 }
 """)

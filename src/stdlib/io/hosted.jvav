@@ -1,10 +1,13 @@
-// jvav:target hosted
+#if target.hosted
 namespace std.io
 
+import std.detail.optimization
 import std.system
 
 // Native main has already computed its result. Applications that need to
 // report a write failure must check flush before returning.
+[entry_hook("cleanup")]
 private noexcept fun finish_standard_output() {
     discard flush(stdout())
 }
+#endif

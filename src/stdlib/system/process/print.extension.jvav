@@ -1,6 +1,7 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.io
 
+import std.detail.optimization
 import std.system.process
 import std.memory
 
@@ -20,11 +21,11 @@ private noexcept fun print_pipe<T...>(pipe: process_input, newline: bool, items:
     if (!pipe.is_open()) return false
     var bytes: byte[4096] = {}
     var output = process_print_buffer(pipe, &bytes[0], bytes.length, 0)
-    unsafe {
-        if (!print_buffered(&output, newline, items...)) return false
-        return drain_print_buffer(&output)
-    }
+    unsafe { return memory_print_buffer.write_record(&output, newline, items...) }
 }
 
+[shell_output("status")]
 fun print<process_input, T...>(pipe: process_input, items: view T...): bool = print_pipe(pipe, false, items...)
+[shell_output("status")]
 fun println<process_input, T...>(pipe: process_input, items: view T...): bool = print_pipe(pipe, true, items...)
+#endif

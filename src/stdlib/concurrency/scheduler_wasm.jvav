@@ -1,0 +1,15 @@
+#if target.wasm
+namespace std.concurrency.async
+
+import std.detail.executor
+
+// The WebAssembly instance owns the event loop. Resolve its operations
+// through ordinary calls so user imports keep their own host bindings.
+unsafe noexcept fun jvav_async_open(): uintptr = unsafe std.detail.executor.jvav_async_open()
+unsafe noexcept fun jvav_async_close(id: uintptr) = unsafe std.detail.executor.jvav_async_close(id)
+unsafe noexcept fun jvav_async_enter(id: uintptr): uintptr = unsafe std.detail.executor.jvav_async_enter(id)
+unsafe noexcept fun jvav_async_step(block: int): int = unsafe std.detail.executor.jvav_async_step(block)
+unsafe noexcept fun jvav_async_clock(callback: clock_callback) = unsafe std.detail.executor.jvav_async_clock(callback)
+unsafe noexcept fun jvav_async_wait(callback: wait_callback) = unsafe std.detail.executor.jvav_async_wait(callback)
+unsafe noexcept fun jvav_async_join_one(task: view void*): int = unsafe std.detail.executor.jvav_async_join_one(task)
+#endif

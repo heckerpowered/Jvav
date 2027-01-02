@@ -1,6 +1,6 @@
 namespace std.time
 
-import std.time.clock
+import std.detail.os.time.clock
 
 /** A Unix time point. Seconds round down, so half a second before the epoch is (-1, 500000000). */
 struct timestamp {

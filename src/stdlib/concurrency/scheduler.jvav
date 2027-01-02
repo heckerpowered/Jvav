@@ -5,16 +5,6 @@ import std.memory.allocator
 using clock_callback = () -> uint64
 using wait_callback = (uint64) -> void
 
-extern "C" {
-    fun jvav_async_open(): uintptr
-    fun jvav_async_close(id: uintptr)
-    fun jvav_async_enter(id: uintptr): uintptr
-    fun jvav_async_step(block: int): int
-    fun jvav_async_clock(callback: clock_callback)
-    fun jvav_async_wait(callback: wait_callback)
-    fun jvav_async_join_one(task: view void*): int
-}
-
 enum scheduler_error { blocking_join, invalid_concurrency }
 
 private fun open_scheduler(): uintptr {

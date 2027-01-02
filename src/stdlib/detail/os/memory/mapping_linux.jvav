@@ -1,0 +1,6 @@
+#if target.linux
+namespace std.detail.os.memory.mapping
+
+constexpr val ms_sync: int = 4
+extern "C" import "libc.so.6!__errno_location" fun mapping_errno(): int*
+#endif

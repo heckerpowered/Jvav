@@ -1,4 +1,4 @@
-// jvav:target freestanding
+#if target.freestanding || target.wasm
 namespace std.io.device
 
 import std.system
@@ -11,7 +11,7 @@ using read_callback = extern "system" (stream, byte*, usize) -> isize
 /** Writes up to the requested byte count and returns the number accepted. */
 using write_callback = extern "system" (stream, view byte*, usize) -> usize
 
-// Matches system/stream.h. A borrowed stream is one pointer to this record.
+// Matches system/stream.h. A non-owning stream is one pointer to this record.
 /**
  * Describes the stream state owned by the system provider. Hold its lock while changing buffered
  * data.
@@ -19,7 +19,7 @@ using write_callback = extern "system" (stream, view byte*, usize) -> usize
 struct stream_layout {
     /** Stores the synchronization word shared by all users of the stream. */
     var lock: uint32
-    /** Points to the stream's borrowed byte buffer. */
+    /** Points to the stream's byte buffer. */
     val buffer: byte*
     /** Gets the total size of the stream buffer in bytes. */
     val capacity: usize
@@ -44,7 +44,7 @@ fun __stream_lock_word(channel: stream): uint32* {
     unsafe { return &state(channel).lock }
 }
 /**
- * Returns the stream's borrowed buffer pointer, or a null pointer if unbuffered. Hold the stream
+ * Returns the stream's buffer pointer, or a null pointer if unbuffered. Hold the stream
  * lock while using the buffer.
  */
 fun __stream_buffer(channel: stream): byte* {
@@ -125,7 +125,7 @@ unsafe fun stream_write(channel: stream, data: view byte*, count: usize): usize 
 }
 
 /**
- * Borrows the output buffer while the caller holds the stream lock. Returns an empty span if no
+ * Returns a view of the output buffer valid while the caller holds the stream lock. Returns an empty span if no
  * buffer is available.
  */
 unsafe fun __stream_output_buffer(channel: stream): span<byte> {
@@ -143,3 +143,4 @@ unsafe fun stream_writev(channel: stream, batch: span<view io_vector>): usize {
     if (batch.length == 0) return 0
     unsafe { return stream_write(channel, batch[0].data, batch[0].length) }
 }
+#endif

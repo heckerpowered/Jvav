@@ -1,7 +1,16 @@
-// jvav:target non_wasm
+#if !target.wasm
 namespace std.io
 
+import std.detail.optimization
 import std.system
+
+// Keep the first argument available to destination-specific constraints.
+[bootstrap_operation("print")]
+[shell_output("status")]
+inline fun print(): bool = print(stdout())
+[bootstrap_operation("println")]
+[shell_output("status")]
+inline fun println(): bool = println(stdout())
 
 /**
  * Writes the values to standard output without adding a newline. No separators are inserted.
@@ -14,7 +23,9 @@ import std.system
  *
  * The stream stays locked for the entire call.
  */
-inline fun print<T...>(items: view T...): bool = print(stdout(), items...)
+[bootstrap_operation("print")]
+[shell_output("status")]
+inline fun print<First, T...>(first: First, items: view T...): bool = print(stdout(), first, items...)
 
 /**
  * Writes the values to standard output and appends a line feed (LF). No separators are
@@ -28,4 +39,7 @@ inline fun print<T...>(items: view T...): bool = print(stdout(), items...)
  *
  * The stream stays locked for the entire call, including the line feed.
  */
-inline fun println<T...>(items: view T...): bool = println(stdout(), items...)
+[bootstrap_operation("println")]
+[shell_output("display")]
+inline fun println<First, T...>(first: First, items: view T...): bool = println(stdout(), first, items...)
+#endif

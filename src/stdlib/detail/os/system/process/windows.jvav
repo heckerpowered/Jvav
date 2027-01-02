@@ -1,0 +1,507 @@
+#if target.windows
+namespace std.detail.os.system.process
+
+import std.system.process
+import std.collections
+import std.io
+import std.memory
+import std.memory.buffer
+import std.system.windows
+import std.system.windows.kernel32
+import std.system.windows.processthreadsapi
+import std.system.windows.handleapi
+import std.system.windows.namedpipeapi
+import std.system.windows.processenv
+import std.system.windows.winternl
+import std.system.windows.winbase
+import std.system.windows.winnt
+import std.time
+import std.utility
+
+extern "system" import "kernel32.dll!CompareStringOrdinal" fun CompareStringOrdinal(a: view char16*, n: int, b: view char16*, m: int, ignore_case: int): int
+
+fun pause_wait() { unsafe { Sleep(1) } }
+fun close_pipe(handle: uintptr) { unsafe { discard kernel32.CloseHandle(handle) } }
+
+fun pipe_write(handle: uintptr, src: span<view byte>): io_result {
+    var sent: uint32 = 0
+    var size = src.length
+    if (size > 65536) size = 65536
+    unsafe {
+        if (size != 0 && WriteFile(handle, src.data, size as uint32, &sent, null) == 0) return io_result(0, -1)
+    }
+    return io_result(sent as usize, 0)
+}
+
+fun pipe_read(handle: uintptr, dst: span<byte>): io_result {
+    var received: uint32 = 0
+    var size = dst.length
+    if (size > 65536) size = 65536
+    unsafe {
+        if (size != 0 && ReadFile(handle, dst.data, size as uint32, &received, null) == 0 && GetLastError() != 109) return io_result(0, -1)
+    }
+    return io_result(received as usize, 0)
+}
+
+fun pipe_ready(handle: uintptr): bool {
+    var available: uint32 = 0
+    unsafe {
+        if (PeekNamedPipe(handle, null, 0, null, &available, null) != 0) return available != 0
+        val code = GetLastError()
+        if (code == 109) return true
+        throw __system_error(process_error.pipe_failed, code as uintptr)
+    }
+}
+
+fun wait_pipes(output: uintptr, error: uintptr): pair<bool, bool> {
+    while (true) {
+        val out_ready = output != 0 && pipe_ready(output)
+        val err_ready = error != 0 && pipe_ready(error)
+        if (out_ready || err_ready) return pair<bool, bool>(out_ready, err_ready)
+        pause_wait()
+    }
+}
+
+class native_child {
+    val id: uint32
+    val wait_source: uintptr get() = this.handle
+    private val handle: uintptr
+    friend(launch) private native_child(pid: uint32, handle: uintptr) {
+        this.id = pid
+        this.handle = handle
+    }
+    ~native_child() { close_pipe(this.handle) }
+
+    fun status(block: bool): process_result? {
+        var timeout: uint32 = 0
+        if (block) timeout = uint32.max_value
+        unsafe {
+            val result = WaitForSingleObject(this.handle, timeout)
+            if (result == 258) return null
+            var code: uint32 = 0
+            if (result == uint32.max_value) throw __system_error(process_error.wait_failed, GetLastError() as uintptr)
+            if (result != 0) throw process_error.wait_failed
+            if (GetExitCodeProcess(this.handle, &code) == 0) throw __system_error(process_error.wait_failed, GetLastError() as uintptr)
+            return process_result(code as int)
+        }
+    }
+
+    fun terminate() {
+        unsafe {
+            if (TerminateProcess(this.handle, 1) == 0) {
+                val code = GetLastError()
+                if (WaitForSingleObject(this.handle, 0) != 0) throw __system_error(process_error.kill_failed, code as uintptr)
+            }
+        }
+    }
+}
+
+private fun wide(bytes: span<view byte>, trailing: usize): byte[] {
+    if (bytes.length == 0) return byte[](trailing)
+    if (bytes.length > int.max_value as usize) throw process_error.invalid_argument
+    unsafe {
+        val n = MultiByteToWideChar(65001, 8, bytes.data, bytes.length as int, null, 0)
+        if (n <= 0) throw process_error.invalid_encoding
+        val result = byte[](n as usize * 2 + trailing)
+        if (MultiByteToWideChar(65001, 8, bytes.data, bytes.length as int, result.writable.data as void* as char16*, n) != n) throw __system_error(process_error.invalid_encoding, GetLastError() as uintptr)
+        return result
+    }
+}
+
+private fun terminated(text: string_view): byte[] = wide(text.as_bytes(), 2)
+private fun wide_key(text: string_view): byte[] = wide(text.as_bytes(), 0)
+
+// Quote every argument for the Windows C runtime. Double a run of
+// backslashes only before a literal quote or the closing delimiter.
+private fun command_line(program: string_view, args: vector<string>): byte[] {
+    // Reject batch files rather than letting CreateProcess select cmd.exe.
+    val n = program.size()
+    // At most three UTF-8 bytes per UTF-16 unit. Bound the input before
+    // allocation, then check the actual quoted UTF-16 line including its NUL.
+    val max_bytes: usize = 32766 * 3
+    if (n > max_bytes - 2) throw process_error.invalid_argument
+    if (n >= 4 && program[n - 4] == '.') {
+        val suffix = program.slice(n - 4, n)
+        if (same_env_key(suffix, ".bat") || same_env_key(suffix, ".cmd")) throw process_error.invalid_argument
+    }
+    var remaining = max_bytes - (n + 2)
+    var capacity = n + 2
+    for (arg in args) {
+        if (remaining < 3 || arg.size() > remaining - 3) throw process_error.invalid_argument
+        remaining -= 3 + arg.size()
+        capacity += 3 + 2 * arg.size()
+    }
+    val storage = byte[](capacity)
+    val dst = storage.writable
+    dst[0] = '"'
+    for (var i: usize = 0; i < program.size(); i += 1) {
+        if (program[i] == '"') throw process_error.invalid_argument
+        dst[i + 1] = program[i] as uint8
+    }
+    dst[program.size() + 1] = '"'
+    var used = program.size() + 2
+    for (arg in args) {
+        dst[used] = ' '
+        dst[used + 1] = '"'
+        used += 2
+        val bytes = arg.as_bytes()
+        var slashes: usize = 0
+        for (var i: usize = 0; i <= bytes.length; i += 1) {
+            if (i < bytes.length && bytes[i] == '\\') {
+                slashes += 1
+                continue
+            }
+            if (i == bytes.length || bytes[i] == '"') {
+                slashes *= 2
+                if (i < bytes.length) slashes += 1
+            }
+            while (slashes != 0) {
+                dst[used] = '\\'
+                used += 1
+                slashes -= 1
+            }
+            if (i == bytes.length) dst[used] = '"'
+            else dst[used] = bytes[i]
+            used += 1
+        }
+    }
+    val line = wide(storage.bytes.subspan(0, used), 2)
+    if (line.size() > 65534) throw process_error.invalid_argument
+    return line
+}
+
+private fun compare_keys(a: byte[], b: byte[]): int {
+    unsafe {
+        val left = a.bytes.data as view void* as view char16*
+        val right = b.bytes.data as view void* as view char16*
+        val result = CompareStringOrdinal(left, (a.size() / 2) as int, right, (b.size() / 2) as int, 1)
+        if (result == 0) throw process_error.start_failed
+        return result - 2
+    }
+}
+
+fun same_env_key(a: string_view, b: string_view): bool = compare_keys(wide_key(a), wide_key(b)) == 0
+
+class environment_snapshot {
+    val address: char16*
+    ~environment_snapshot() { unsafe { discard FreeEnvironmentStringsW(this.address) } }
+}
+
+// Preserve inherited UTF-16 (including drive-specific entries) verbatim.
+// Insert overrides in case-insensitive ordinal order and keep the final NUL.
+private fun environment_block(keys: vector<string>, values: vector<string>): byte[] {
+    val names = vector<byte[]>()
+    val entries = vector<byte[]>()
+    unsafe {
+        val raw = GetEnvironmentStringsW()
+        if (raw == null) throw process_error.start_failed
+        val snapshot = environment_snapshot(raw)
+        var index: usize = 0
+        while (snapshot.address[index] != '\0') {
+            val start = index
+            index += 1
+            while (raw[index] != '\0' && raw[index] != '=') index += 1
+            val key_length = index - start
+            while (raw[index] != '\0') index += 1
+            val bytes = span<view byte>(&raw[start] as view void* as view uint8*, (index - start + 1) * 2)
+            names.push_back(copy_of(bytes.subspan(0, key_length * 2)))
+            entries.push_back(copy_of(bytes))
+            index += 1
+        }
+    }
+    for (var i: usize = 0; i < keys.size(); i += 1) {
+        val name = wide_key(keys[i])
+        val entry = terminated(keys[i] + "=" + values[i])
+        var pos: usize = 0
+        while (pos < names.size() && compare_keys(names[pos], name) < 0) pos += 1
+        if (pos == names.size() || compare_keys(names[pos], name) != 0) {
+            names.push_back(name)
+            entries.push_back(entry)
+            for (var j = names.size() - 1; j > pos; j -= 1) {
+                names[j] = names[j - 1]
+                entries[j] = entries[j - 1]
+            }
+            names[pos] = name
+        }
+        entries[pos] = entry
+    }
+    var size: usize = 2
+    for (entry in entries) size += entry.size()
+    val result = byte[](size)
+    var used: usize = 0
+    for (entry in entries) {
+        result.put(used, entry.bytes)
+        used += entry.size()
+    }
+    return result
+}
+
+struct extended_startup(var info: STARTUPINFOW, var attributes: void*)
+
+class spawn_handles {
+    var input: uintptr = 0
+    var output: uintptr = 0
+    var error: uintptr = 0
+    var attributes: byte[]? = null
+    ~spawn_handles() {
+        val storage = this.attributes
+        if (storage != null) unsafe { DeleteProcThreadAttributeList(storage.writable.data as void*) }
+        if (this.input != 0) close_pipe(this.input)
+        if (this.output != 0) close_pipe(this.output)
+        if (this.error != 0) close_pipe(this.error)
+    }
+}
+
+private fun redirect_handle(mode: redirect, index: int, streams: mut process_streams): uintptr {
+    unsafe {
+        if (mode == redirect.pipe) {
+            var reader: uintptr = 0
+            var writer: uintptr = 0
+            if (CreatePipe(&reader, &writer, null, 0) == 0) throw __system_error(process_error.pipe_failed, GetLastError() as uintptr)
+            var child = writer
+            if (index == 0) child = reader
+            if (handleapi.SetHandleInformation(child, 1, 1) == 0) {
+                close_pipe(reader)
+                close_pipe(writer)
+                throw process_error.pipe_failed
+            }
+            if (index == 0) streams.input.attach(writer)
+            else if (index == 1) streams.output.attach(reader)
+            else streams.error.attach(reader)
+            return child
+        }
+        if (mode == redirect.inherit) {
+            val original = kernel32.GetStdHandle((-10 - index) as uint32)
+            if (original != 0 && original != uintptr.max_value) {
+                val current = kernel32.GetCurrentProcess()
+                var duplicate: uintptr = 0
+                if (DuplicateHandle(current, original, current, &duplicate, 0, 1, 2) == 0) throw __system_error(process_error.pipe_failed, GetLastError() as uintptr)
+                return duplicate
+            }
+        }
+        val name = terminated("NUL")
+        val file = CreateFileW(name.bytes.data as view void* as view char16*, 0xc0000000, 3, null, 3, 0, 0)
+        if (file == uintptr.max_value) throw __system_error(process_error.pipe_failed, GetLastError() as uintptr)
+        if (handleapi.SetHandleInformation(file, 1, 1) == 0) {
+            close_pipe(file)
+            throw process_error.pipe_failed
+        }
+        return file
+    }
+}
+
+fun launch(program: string, args: vector<string>, directory: string, keys: vector<string>, values: vector<string>, stdin: redirect, stdout: redirect, stderr: redirect, streams: mut process_streams): native_child {
+    val line = command_line(program, args)
+    val cwd = terminated(directory)
+    val handles = spawn_handles()
+    handles.input = redirect_handle(stdin, 0, streams)
+    handles.output = redirect_handle(stdout, 1, streams)
+    handles.error = redirect_handle(stderr, 2, streams)
+    unsafe {
+        // Restrict inheritance to these three handles, even in a host with
+        // other inheritable files or simultaneous redirected launches.
+        var size: uintptr = 0
+        discard InitializeProcThreadAttributeList(null, 1, 0, &size)
+        if (size == 0) throw process_error.start_failed
+        val storage = byte[](size)
+        val attributes = storage.writable.data as void*
+        if (InitializeProcThreadAttributeList(attributes, 1, 0, &size) == 0) throw __system_error(process_error.start_failed, GetLastError() as uintptr)
+        handles.attributes = storage
+        var list: uintptr[3] = {handles.input, handles.output, handles.error}
+        if (UpdateProcThreadAttribute(attributes, 0, 0x20002, &list[0] as void*, 3 * sizeof(uintptr), null, null) == 0) throw __system_error(process_error.start_failed, GetLastError() as uintptr)
+        var startup = extended_startup(STARTUPINFOW(sizeof(extended_startup) as uint32, null, null, null, 0, 0, 0, 0, 0, 0, 0, 256, 0, 0, null, handles.input, handles.output, handles.error), null)
+        startup.attributes = attributes
+        var info = PROCESS_INFORMATION(0, 0, 0, 0)
+        var path: view char16* = null
+        if (directory.size() != 0) path = cwd.bytes.data as view void* as view char16*
+        var environment: byte[]? = null
+        var block: void* = null
+        if (keys.size() != 0) {
+            environment = environment_block(keys, values)
+            block = environment!!.writable.data as void*
+        }
+        if (CreateProcessW(null, line.writable.data as void* as char16*, null, null, 1, 0x80400, block, path, &startup.info, &info) == 0) throw __system_error(process_error.start_failed, GetLastError() as uintptr)
+        close_pipe(info.hThread)
+        return native_child(info.dwProcessId, info.hProcess)
+    }
+}
+
+fun own_pid(): uint32 { unsafe { return kernel32.GetCurrentProcessId() } }
+
+private fun image_name(name: string_view): string {
+    val n = name.size()
+    if (n > 4 && same_env_key(name.slice(n - 4, n), ".exe")) return string(name.slice(0, n - 4))
+    return string(name)
+}
+
+fun same_process_name(a: string_view, b: string_view): bool {
+    if (a.empty() || b.empty()) return a.empty() && b.empty()
+    return same_env_key(a, image_name(b))
+}
+
+private unsafe fun process_utf8(data: view char16*, units: uint32): string {
+    if (units == 0) return ""
+    val bytes = byte[](units as usize * 3)
+    unsafe {
+        val n = WideCharToMultiByte(65001, 0, data, units as int, bytes.writable.data, bytes.size() as int, null, null)
+        if (n <= 0) throw process_error.invalid_encoding
+        return string(string_view(bytes.bytes.data as view void* as view char8*, n as usize))
+    }
+}
+
+// Fixed prefix of SYSTEM_PROCESS_INFORMATION on Windows x64 and ARM64.
+// Traverse NextEntryOffset to skip thread records and variable-length names.
+struct process_header {
+    var next: uint32
+    var threads: uint32
+    var private_working_set: uint64
+    var hard_faults: uint32
+    var peak_threads: uint32
+    var cycles: uint64
+    var created: uint64
+    var user: uint64
+    var kernel: uint64
+    var image: UNICODE_STRING
+    var priority: int
+    var pid: uintptr
+    var parent: uintptr
+    var handles: uint32
+    var session: uint32
+    var key: uintptr
+    var peak_virtual: usize
+    var virtual_size: usize
+    var faults: uint32
+    var peak_resident: usize
+    var resident: usize
+}
+
+private fun process_table(): byte[] {
+    var size: uint32 = 262144
+    while (true) {
+        val data = byte[](size as usize)
+        var needed: uint32 = 0
+        unsafe {
+            val status = NtQuerySystemInformation(5, data.writable.data as void*, size, &needed)
+            if (status == 0) return data
+            if (status as uint32 == 0xc0000022) throw process_error.access_denied
+            if (status as uint32 != 0xc0000004 || size > 1073741824) throw process_error.query_failed
+        }
+        size = needed > size ? needed : size * 2
+    }
+}
+
+private fun query_processes(id: uint32): vector<process_sample> {
+    val samples = vector<process_sample>()
+    val data = process_table()
+    var offset: usize = 0
+    unsafe {
+        while (true) {
+            if (data.size() - offset < sizeof(process_header)) throw process_error.query_failed
+            val entry = &data.bytes.data[offset] as view void* as view process_header*
+            if (entry.pid != 0 && (id == 0 || entry.pid == id as uintptr)) {
+                val name = image_name(process_utf8(entry.image.Buffer, entry.image.Length as uint32 / 2))
+                val ticks = entry.created
+                val started = timestamp.from_unix_seconds((ticks / 10000000) as int64 - 11644473600, ((ticks % 10000000) * 100) as int)
+                val cpu = checked_duration((entry.kernel as bitint(128) + entry.user) * 100)
+                val usage = process_usage(cpu, entry.resident as uint64, entry.virtual_size as uint64, entry.threads)
+                samples.push_back(process_sample(entry.pid as uint32, entry.parent as uint32, name, started, ticks, 0, usage, false))
+                if (id != 0) break
+            }
+            if (entry.next == 0) break
+            if (entry.next as usize > data.size() - offset) throw process_error.query_failed
+            offset += entry.next as usize
+        }
+    }
+    return samples
+}
+
+fun list_processes(): vector<process_sample> = query_processes(0)
+fun read_process(id: uint32): process_sample {
+    val samples = query_processes(id)
+    if (samples.empty()) throw process_error.not_found
+    return samples[0]
+}
+
+class observed_handle(val handle: uintptr) {
+    ~observed_handle() { unsafe { discard kernel32.CloseHandle(this.handle) } }
+}
+
+private fun fail_query(code: uint32) {
+    throw __system_error(query_error(code), code as uintptr)
+}
+
+private fun query_error(code: uint32): process_error {
+    if (code == 5) return process_error.access_denied
+    if (code == 87 || code == 1168) return process_error.not_found
+    return process_error.query_failed
+}
+
+// Check creation time on the same handle used for the operation. Request
+// PROCESS_TERMINATE only for an explicit kill, never during enumeration.
+private fun checked_handle(info: process_sample, access: uint32): observed_handle {
+    unsafe {
+        val handle = OpenProcess(access | 0x1000, 0, info.id)
+        if (handle == 0) fail_query(GetLastError())
+        val owner = observed_handle(handle)
+        var created = FILETIME(0, 0)
+        var ended = FILETIME(0, 0)
+        var kernel = FILETIME(0, 0)
+        var user = FILETIME(0, 0)
+        if (GetProcessTimes(owner.handle, &created, &ended, &kernel, &user) == 0) fail_query(GetLastError())
+        val ticks = (created.dwHighDateTime as uint64 << 32) | created.dwLowDateTime as uint64
+        if (ticks != info.birth) throw process_error.not_found
+        return owner
+    }
+}
+
+fun still_running(info: process_sample): bool {
+    val owner = checked_handle(info, 0x100000)
+    unsafe {
+        val status = WaitForSingleObject(owner.handle, 0)
+        if (status == 258) return true
+        if (status == 0) return false
+        throw process_error.wait_failed
+    }
+}
+
+fun process_image(info: process_sample): string {
+    val owner = checked_handle(info, 0)
+    val data = byte[](65536)
+    var units: uint32 = 32768
+    unsafe {
+        val buffer = data.writable.data as void* as char16*
+        if (QueryFullProcessImageNameW(owner.handle, 0, buffer, &units) == 0) fail_query(GetLastError())
+        return process_utf8(buffer, units)
+    }
+}
+
+fun terminate_observed(info: process_sample) {
+    val owner = checked_handle(info, 1)
+    unsafe {
+        if (TerminateProcess(owner.handle, 1) != 0) return
+        val code = GetLastError()
+        if (code == 5) throw __system_error(process_error.access_denied, code as uintptr)
+        throw __system_error(process_error.kill_failed, code as uintptr)
+    }
+}
+
+fun native_priority(info: process_sample): int {
+    val owner = checked_handle(info, 0)
+    val priority = unsafe GetPriorityClass(owner.handle)
+    if (priority == 0) throw __system_error(process_error.query_failed, unsafe GetLastError() as uintptr)
+    return priority as int
+}
+fun native_io(info: process_sample): process_io {
+    val owner = checked_handle(info, 0)
+    var data = IO_COUNTERS(0, 0, 0, 0, 0, 0)
+    unsafe { if (GetProcessIoCounters(owner.handle, &data) == 0) throw __system_error(process_error.query_failed, GetLastError() as uintptr) }
+    return process_io(data.ReadTransferCount, data.WriteTransferCount)
+}
+fun native_limits(info: process_sample): process_limits {
+    val owner = checked_handle(info, 0x400)
+    var low: uintptr = 0
+    var high: uintptr = 0
+    unsafe { if (GetProcessWorkingSetSize(owner.handle, &low, &high) == 0) throw __system_error(process_error.query_failed, GetLastError() as uintptr) }
+    return process_limits(null, null, resource_limit(low as uint64, high as uint64))
+}
+#endif

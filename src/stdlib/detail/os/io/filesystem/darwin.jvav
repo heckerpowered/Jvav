@@ -1,0 +1,32 @@
+#if target.darwin
+namespace std.io.filesystem.device
+
+import std.io.filesystem
+// Darwin uses the 64-bit stat and dirent ABIs.
+constexpr val working_directory: uintptr = -2 as uintptr
+constexpr val fs_open: usize = 463
+constexpr val fs_stat: usize = 470
+constexpr val fs_unlink: usize = 472
+constexpr val fs_mkdir: usize = 475
+constexpr val fs_rename: usize = 488
+constexpr val fs_entries: usize = 344
+constexpr val fs_no_follow: usize = 0x20
+constexpr val fs_remove_dir: usize = 0x80
+constexpr val fs_no_replace: usize = 4
+constexpr val fs_directory_flags: usize = 0x01100000
+constexpr val fs_link_flag: usize = 0x100
+constexpr val fs_read_flags: usize = 0x01020004
+constexpr val fs_write_flags: usize = 0x01000201
+constexpr val fs_exclusive: usize = 0x800
+constexpr val fs_truncate: usize = 0x400
+constexpr val fs_append: usize = 8
+constexpr val fs_name_offset: usize = 21
+
+fun platform_error(status: isize): file_error {
+    if (status == -66) return file_error.directory_not_empty
+    if (status == -63) return file_error.invalid_path
+    if (status == -78 || status == -45) return file_error.unsupported
+    return file_error.open_failed
+}
+constexpr val mtime_index = 6
+#endif

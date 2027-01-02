@@ -1,5 +1,6 @@
 namespace std.memory.allocator
 
+import std.detail.optimization
 import std.memory.resource
 import std.runtime
 
@@ -12,6 +13,7 @@ enum allocation_error { out_of_memory, size_overflow, invalid_alignment, checkpo
  * Use a nonempty type that supports a writable native pointer. This allocator has no per-instance
  * state.
  */
+[storage_model("default_storage")]
 struct allocator<T> {
     /**
      * Reserves aligned storage for `count` elements of type `T` without initializing them.
@@ -19,6 +21,7 @@ struct allocator<T> {
      * **Returns** A pointer to the storage, or `null` for zero elements. Invalid element
      * sizes, arithmetic overflow and allocation failure stop execution.
      */
+    [storage_operation("allocate")]
     nodiscard noexcept fun allocate(count: usize): T* {
         if (count == 0) return null
         val bytes = allocation_bytes(count, sizeof(T))
@@ -35,6 +38,7 @@ struct allocator<T> {
      * A replacement heap must provide `try_allocate_bytes` to support this operation.
      * Release a successful allocation with `deallocate` and the original count.
      */
+    [storage_operation("try_allocate")]
     nodiscard noexcept fun try_allocate(count: usize): T* {
         if (count == 0 || sizeof(T) == 0 || count > ~(0 as usize) / sizeof(T)) return null
         unsafe {
@@ -51,12 +55,14 @@ struct allocator<T> {
      * Starts an element lifetime in uninitialized, aligned storage. The caller
      * must provide writable space for one T with no live element.
      */
+    [storage_operation("construct_at")]
     unsafe noexcept fun construct_at(address: T*, move value: T) {}
 
     /**
      * Ends the element lifetime without releasing storage. The caller must
      * supply a live element and must not read it again after this operation.
      */
+    [storage_operation("destroy_at")]
     unsafe noexcept fun destroy_at(address: T*) {}
 
     /**
@@ -66,6 +72,7 @@ struct allocator<T> {
      * Pass the original address and element count exactly once, after all uses end. A null
      * address with a count of zero has no effect.
      */
+    [storage_operation("deallocate")]
     unsafe noexcept fun deallocate(address: T*, count: usize) {
         if (count == 0 && address == null) return
         if (address == null || count == 0) fastfail()
@@ -80,6 +87,7 @@ struct allocator<T> {
  */
 struct throwing_allocator<T> {
     /** Throws size_overflow for an unrepresentable count and out_of_memory if no storage is available. */
+    [storage_operation("allocate")]
     nodiscard fun allocate(count: usize): T* {
         if (count == 0) return null
         if (sizeof(T) == 0 || count > usize.max_value / sizeof(T)) throw allocation_error.size_overflow
@@ -89,6 +97,7 @@ struct throwing_allocator<T> {
     }
 
     /** Release the original allocation once, after destroying its live elements. */
+    [storage_operation("deallocate")]
     unsafe noexcept fun deallocate(address: T*, count: usize) {
         unsafe { allocator<T>().deallocate(address, count) }
     }

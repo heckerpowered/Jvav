@@ -1,0 +1,24 @@
+#if target.mobile
+namespace std.detail.os.memory.pages
+
+import std.runtime
+import std.system.posix.sys.mman
+
+unsafe noexcept fun reserve_pages(bytes: usize): void* {
+    unsafe {
+        val result = mmap(null, bytes, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0)
+        if (result == null || result as uintptr == ~(0 as uintptr)) return null
+        return result
+    }
+}
+
+/**
+ * Releases a region obtained from `map_pages`. Supply the original address and byte count after
+ * all uses end.
+ */
+unsafe noexcept fun release_pages(address: void*, bytes: usize) {
+    unsafe {
+        if (munmap(address, bytes) != 0) fastfail()
+    }
+}
+#endif

@@ -4,6 +4,11 @@ import std.memory
 import std.math.bit
 import std.io.compression.detail
 
+private val gzip_id1: byte = 0x1F
+private val gzip_id2: byte = 0x8B
+private val gzip_deflate: byte = 0x08
+private val octet_mask: byte = 0xFF
+
 // A complete match has at least three bytes. For disjoint ranges copy
 // both ends, never reading or writing past the logical end of the match.
 private inline fun copy_disjoint(dst: span<byte>, pos: usize, src: span<byte>, from: usize, n: usize) {
@@ -84,7 +89,7 @@ private val match_distances: uint16[30] = {
 // For literals the distance base is zero and the low byte is the value.
 private fun build_match_prefixes(table: span<view uint16>, pairs: span<uint32>, bits: int) {
     for (var i: usize = 0; i < pairs.length; i += 1) {
-        val entry = table[i & 255] as int
+        val entry = table[i & octet_mask] as int
         pairs[i] = entry as uint32
         val code = entry & 511
         val head = entry >> 12
@@ -111,7 +116,7 @@ private fun build_match_prefixes(table: span<view uint16>, pairs: span<uint32>, 
 private fun extend_matches(pairs: span<uint32>, counts: span<view uint16>, codes: span<view byte>) {
     val prefix = counts[0] as int
     val first = (prefix >> 8) << 1
-    val slot = (prefix & 255) as usize
+    val slot = (prefix & octet_mask) as usize
     val packed = counts[9] as int
     val count = packed & 511
     for (var i = 0; i < count; i += 1) {
@@ -153,7 +158,7 @@ private fun long_entry(bits: uint64, counts: span<view uint16>, codes: span<view
     // prefix width. Resume at the first unresolved canonical code.
     val prefix = counts[0] as int
     var first = (prefix >> 8) << 1
-    var offset = (prefix & 255) as usize
+    var offset = (prefix & octet_mask) as usize
     val start = dist ? 7 : 9
     val reversed = reverse_bits(bits as uint32)
     for (var width = start; width <= 15; width += 1) {
@@ -323,7 +328,7 @@ struct decompressor(private val format: compression_format = compression_format.
             // particular a short end marker may precede another raw stream.
             val more = this.input < src.length
             val bits = more ? this.bits | (src[this.input] as int << this.available) : this.bits
-            val key = dist ? 256 + (bits & 63) : bits & 255
+            val key = dist ? 256 + (bits & 63) : bits & octet_mask
             val entry = span<view uint16>(this.symbols)[key as usize] as int
             if (entry != 0) {
                 val width = dist ? (entry >> 11) - ((entry >> 7) & 15) : (entry >> 12) - ((entry >> 9) & 7)
@@ -398,14 +403,14 @@ struct decompressor(private val format: compression_format = compression_format.
             return
         }
         if (this.phase == inflate_phase.header_crc) {
-            if (n != ((~this.header_crc >> (this.index * 8)) & 255) as int) { this.failed = true; return }
+            if (n != ((~this.header_crc >> (this.index * 8)) & octet_mask) as int) { this.failed = true; return }
             this.index += 1
             if (this.index == 2) this.phase = inflate_phase.block
             return
         }
         this.header_crc = update_crc(this.header_crc, n as byte)
         if (this.phase == inflate_phase.header) {
-            if ((this.index == 0 && n != 31) || (this.index == 1 && n != 139) || (this.index == 2 && n != 8)) { this.failed = true; return }
+            if ((this.index == 0 && n != gzip_id1) || (this.index == 1 && n != gzip_id2) || (this.index == 2 && n != gzip_deflate)) { this.failed = true; return }
             if (this.index == 3) {
                 if (n >= 32) { this.failed = true; return }
                 this.flags = n
@@ -446,7 +451,7 @@ struct decompressor(private val format: compression_format = compression_format.
             val word = this.index < 4 ? ~this.checksum : this.total as uint32
             expected = word >> (8 * (this.index & 3))
         }
-        if (n != (expected & 255) as int) { this.failed = true; return }
+        if (n != (expected & octet_mask) as int) { this.failed = true; return }
         this.index += 1
         if (this.index == (this.format == compression_format.zlib ? 4 : 8)) this.phase = inflate_phase.done
     }
@@ -655,7 +660,7 @@ struct decompressor(private val format: compression_format = compression_format.
                 loaded = true
             }
             val bits = word >> skip
-            val key = (bits & 255) as usize
+            val key = (bits & octet_mask) as usize
             val token = paired ? pairs[(bits as usize) & (pairs.length - 1)] : (fixed ? fixed_literal(bits) as uint32 : table[key] as uint32)
             var width = (token >> 27) as int
             var n: usize = 0
@@ -670,7 +675,7 @@ struct decompressor(private val format: compression_format = compression_format.
                 }
                 val more = ((token >> 23) & 15) as int
                 distance = (base + (((bits >> (width - more)) as int) & ((1 << more) - 1))) as usize
-                n = ((token & 255) + 3) as usize
+                n = ((token & octet_mask) + 3) as usize
             } else {
                 val first = token as int
                 val entry = first != 0 ? first : long_entry(bits, span<view uint16>(this.literals.counts), span<view byte>(this.lengths), false)

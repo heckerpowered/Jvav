@@ -1,0 +1,19 @@
+#if target.windows
+namespace std.detail.native
+
+extern "system" {
+    fun FormatMessageW(flags: uint32, source: void*, code: uint32, language: uint32, text: uint16*, units: uint32, arguments: void*): uint32
+    fun WideCharToMultiByte(page: uint32, flags: uint32, input: view uint16*, units: int, output: uint8*, bytes: int, fallback: void*, used: void*): int
+}
+
+unsafe noexcept fun describe_system_error(code: uintptr, output: uint8*, capacity: usize): usize {
+    var wide: uint16[1024] = {}
+    unsafe {
+        // FROM_SYSTEM | IGNORE_INSERTS. No variadic arguments are available.
+        var n = FormatMessageW(0x1200, null, code as uint32, 0, &wide[0], 1024, null)
+        if (n == 0 || n > 1024) return 0
+        while (n > 0 && (wide[n - 1] == '\r' || wide[n - 1] == '\n')) n -= 1
+        return WideCharToMultiByte(65001, 0, &wide[0], n as int, output, capacity as int, null, null) as usize
+    }
+}
+#endif

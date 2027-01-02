@@ -1,5 +1,0 @@
-// jvav:target linux_x86_64
-namespace std.concurrency.sync.device
-
-constexpr val lock_uid_offset: usize = 28
-constexpr val flock_number: usize = 73

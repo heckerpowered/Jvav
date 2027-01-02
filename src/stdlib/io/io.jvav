@@ -1,5 +1,6 @@
 namespace std.io
 
+import std.detail.optimization
 import std.type_traits
 import std.system
 import std.io.device
@@ -152,6 +153,7 @@ unsafe fun flush_nolock(channel: stream): bool
  * **Returns** `true` on success or `false` on failure. Bytes that were not sent remain
  * buffered for the next flush.
  */
+[bootstrap_operation("constant 1")]
 nodiscard fun flush(channel: stream): bool {
     lock_stream(channel)
     val ok = flush_nolock(channel)
@@ -316,15 +318,50 @@ unsafe fun print_unbuffered_nolock(channel: stream, item: integer_format, size: 
 }
 
 /**
- * Writes one value to the stream without taking the lock. Specialize this function in
- * `std.io` to support a custom type.
+ * Writes one value to the stream without taking the lock. Use `formattable` for
+ * custom values and specialize this function only for stream-specific behavior.
  *
  * The caller has exclusive access. Use only nonthrowing `_nolock` operations on this stream.
  * Return `false` if a write fails.
  */
 unsafe inline fun print_one_nolock<T>(channel: stream, item: T): bool
     unsafe requires __exclusive(channel) {
-    return print_value_nolock(channel, item)
+    // Forward the caller's exclusive stream access alongside the value passed by reference.
+    unsafe { return ::std.io.print_value_nolock(channel, item) }
+}
+
+// The source is private scratch, disjoint from the destination. Keep
+// byte semantics (including split UTF-8) until the owning text buffer
+// validates the complete record.
+private unsafe inline fun print_staged_nolock<Output>(channel: value Output, src: span<view byte>): bool
+    unsafe requires __exclusive(channel) {
+    for (var i: usize = 0; i < src.length; i += 1) {
+        if (!::std.io.print_value_nolock(channel, src[i] as char8)) return false
+    }
+    return true
+}
+
+private unsafe inline fun print_staged_nolock<stream>(channel: stream, src: span<view byte>): bool
+    unsafe requires __exclusive(channel) {
+    var accepted: usize = 0
+    unsafe { return write_nolock(channel, src.data, src.length, &accepted) }
+}
+
+private unsafe inline fun print_staged_nolock<Buffer*>(channel: Buffer*, src: span<view byte>): bool
+    unsafe requires __exclusive(channel) {
+    unsafe {
+        var offset: usize = 0
+        while (offset < src.length) {
+            if (channel.used == channel.capacity && !drain_print_buffer(channel)) return false
+            if (channel.used >= channel.capacity) return false
+            var n = src.length - offset
+            if (n > channel.capacity - channel.used) n = channel.capacity - channel.used
+            copy_string_fragment(channel.data + channel.used, src.data + offset, n)
+            channel.used += n
+            offset += n
+        }
+        return true
+    }
 }
 
 // Divide a little-endian magnitude by 10^8 in place. The remainder and
@@ -343,22 +380,23 @@ private fun take_decimal_block(words: span<uint32>): uint32 {
 
 // The minimum signed value has no positive counterpart at its signed
 // width. Negate its bit pattern in the unsigned type of the same width.
-private inline fun unsigned_magnitude<N: int>(value: bitint(N)): ubitint(N) {
+private inline fun unsigned_magnitude<val N: int>(value: bitint(N)): ubitint(N) {
     val bits = value as ubitint(N)
     if (value < 0) return -bits
     return bits
 }
 
-private unsafe fun print_large_decimal_nolock<Output, N: int, Capacity: int>(channel: value Output, value: ubitint(N)): bool
+private unsafe fun print_large_decimal_nolock<Output, val N: int, val Capacity: int>(channel: value Output, value: ubitint(N)): bool
     unsafe requires __exclusive(channel) {
     var storage: uint32[Capacity] = {}
     val words = span<uint32>(storage)
     var count: usize = 0
-    while (value != 0) {
+    var remaining = value
+    while (remaining != 0) {
         if (count >= words.length) return false
-        words[count] = value as uint32
+        words[count] = remaining as uint32
         count += 1
-        value >>= 32
+        remaining >>= 32
     }
 
     // Keep the shrinking quotient at the front and fill the tail with
@@ -373,8 +411,7 @@ private unsafe fun print_large_decimal_nolock<Output, N: int, Capacity: int>(cha
     }
     if (!print_value_nolock(channel, dec(words[first]))) return false
     first += 1
-    // Pad every subsequent block to eight digits. Batch stream writes
-    // even when the stream has no buffer of its own.
+    // Pad every subsequent block to eight digits and submit whole chunks.
     var digits: byte[256] = {}
     val bytes = span<byte>(digits)
     while (first < words.length) {
@@ -384,19 +421,12 @@ private unsafe fun print_large_decimal_nolock<Output, N: int, Capacity: int>(cha
             first += 1
             used += 8
         }
-        if constexpr (is_same<Output, stream>()) {
-            var accepted: usize = 0
-            if (used > digits.length || !write_nolock(channel, &digits[0], used, &accepted)) return false
-        } else {
-            for (var i: usize = 0; i < used; i += 1) {
-                if (!print_value_nolock(channel, bytes[i] as char8)) return false
-            }
-        }
+        if (!print_staged_nolock(channel, bytes.subspan(0, used))) return false
     }
     return true
 }
 
-private unsafe fun print_unsigned_nolock<Output, N: int>(channel: value Output, value: ubitint(N)): bool
+private unsafe fun print_unsigned_nolock<Output, val N: int>(channel: value Output, value: ubitint(N)): bool
     unsafe requires __exclusive(channel) {
     if constexpr (N <= 64) return print_value_nolock(channel, value as uint64)
     else {
@@ -427,15 +457,100 @@ private unsafe fun print_address_nolock<Output>(channel: value Output, pointer: 
 // An output supplies three operations: one byte, a UTF-8 view and an
 // integer format. All outputs share the conversions into those forms.
 
+/** Receives successive parts of one formatted value, in order, without adding a separator. */
+concept interface output_buffer {
+    view fun print<Items...>(items: view Items...)
+}
+
 /**
- * Writes the text representation of `item` to the output without locking it. The caller must
- * have exclusive access.
- *
+ * Write the representation once to the supplied destination. Use `out.print` for nested
+ * values. The destination is accessible only during this call. Do not reacquire the stream lock.
+ */
+concept interface formattable {
+    view fun format_to<Output: output_buffer>(out: Output)
+}
+
+concept reserve_printable<T>(dst: span<byte>, item: T) = requires { print_reserve_size(item) } && requires { print_reserve_define(dst, item) }
+concept print_to_output<Output, T>(out: Output, item: T) = requires { print_to(out, item) }
+
+// Encode the reference in the type. A formatter cannot retain an unlocked channel or
+// the address of a stack buffer. All writes go through the existing printer.
+struct format_output<Channel> : output_buffer {
+    private ref channel: Channel
+    private mut var failed = false
+
+    friend(print_value_nolock) private format_output(ref channel: Channel) {
+        this.channel = ref channel
+    }
+    format_output(view other: format_output<Channel>) = delete
+
+    inline view fun print<Items...>(items: view Items...) {
+        if (this.failed) return
+        for (item in items) {
+            unsafe {
+                if (!::std.io.print_value_nolock(this.channel, item)) {
+                    this.failed = true
+                    return
+                }
+            }
+        }
+    }
+
+    friend(print_value_nolock) private inline view fun succeeded(): bool = !this.failed
+}
+
+// A formatter can reenter its caller. Hand it only temporary storage and
+// publish the initialized prefix once, after checking the returned length.
+private unsafe inline fun print_custom_nolock<Output, T>(channel: value Output, dst: span<byte>, item: view T): bool
+    unsafe requires __exclusive(channel) {
+    val used: usize = print_reserve_define(dst, item)
+    if (used > dst.length) return false
+    return print_staged_nolock(channel, dst.subspan(0, used))
+}
+
+/**
+ * Writes one value without locking. The caller holds exclusive access.
+ * After destination specializations and `formattable`, look up `print_scatter`
+ * or the pair `print_reserve_size` and `print_reserve_define`, then `print_to` by argument type.
  * Returns `false` on failure. An unsupported type produces a compile-time error.
  */
 unsafe fun print_value_nolock<Output, T>(channel: value Output, item: T): bool
     unsafe requires __exclusive(channel) {
-    if constexpr (requires { unsigned_magnitude(item) }) {
+    if constexpr (T is formattable) {
+        val out = format_output<Output>(ref channel)
+        try { item.format_to(out) } catch { return false }
+        return out.succeeded()
+    } else if constexpr (requires { print_scatter(item) }) {
+        try {
+            val text: string_view = print_scatter(item)
+            return ::std.io.print_value_nolock(channel, text)
+        } catch { return false }
+    } else if constexpr (reserve_printable<T>) {
+        try {
+            val width: usize = print_reserve_size(item)
+            if (width <= 256) {
+                var scratch: byte[256] = {}
+                val dst = span<byte>(scratch).subspan(0, width)
+                unsafe { return print_custom_nolock(channel, dst, item) }
+            }
+            if (width > isize.max_value as usize) return false
+            val storage = byte[](width)
+            return print_custom_nolock(channel, span<byte>(storage), item)
+        } catch { return false }
+    } else if constexpr (print_to_output<format_output<Output>, T>) {
+        val out = format_output<Output>(ref channel)
+        try { print_to(out, item) } catch { return false }
+        return out.succeeded()
+    } else if constexpr (is_enum<T>()) {
+        return print_value_nolock(channel, item.name)
+    } else if constexpr (typeof(T).variant_name != "") {
+        // A concrete case is a struct and can have a payload field named `name`.
+        return print_value_nolock(channel, typeof(T).variant_name)
+    } else if constexpr (is_floating_point<T>()) {
+        return __print_float_nolock(channel, floating_format<T>(item, false, -1))
+    } else if constexpr (requires { __print_float_nolock(channel, item) }) {
+        return __print_float_nolock(channel, item)
+    } else if constexpr (requires { unsigned_magnitude(item) }) {
         if (item < 0 && !print_value_nolock(channel, '-')) return false
         return print_unsigned_nolock(channel, unsigned_magnitude(item))
     } else if constexpr (requires { print_unsigned_nolock(channel, item) }) {
@@ -444,7 +559,7 @@ unsafe fun print_value_nolock<Output, T>(channel: value Output, item: T): bool
         return print_address_nolock(channel, item)
     } else {
         constexpr {
-            assert(false, "{function} cannot print argument {position} of type '{type}' directly. Convert the value to text first.", item, zh: "{function} 无法直接输出第 {position} 个实参（类型为 {type}）。请先将该值转换为文本。")
+            assert(false, "{function} cannot print argument {position} of type '{type}' directly. Implement std.io.formattable or define print_to, print_scatter or the print_reserve_size and print_reserve_define pair in the type's namespace.", item, zh: "{function} 无法直接输出第 {position} 个实参（类型为 {type}）。请实现 std.io.formattable，或在类型的命名空间中定义 print_to、print_scatter，或同时定义 print_reserve_size 和 print_reserve_define。")
         }
         return false
     }
@@ -477,89 +592,23 @@ unsafe fun print_value_nolock<stream, integer_format>(channel: stream, item: int
     return true
 }
 
-/**
- * Writes the integer in decimal without a trailing newline.
- *
- * The caller needs exclusive access. On failure, a prefix may already have been written.
- */
-unsafe inline fun print_value_nolock<Output, int8>(channel: value Output, item: int8): bool
-    unsafe requires __exclusive(channel) {
-    return print_value_nolock(channel, dec(item))
-}
-/**
- * Writes the integer in decimal without a trailing newline.
- *
- * The caller needs exclusive access. On failure, a prefix may already have been written.
- */
-unsafe inline fun print_value_nolock<Output, int16>(channel: value Output, item: int16): bool
-    unsafe requires __exclusive(channel) {
-    return print_value_nolock(channel, dec(item))
-}
-/**
- * Writes the integer in decimal without a trailing newline.
- *
- * The caller needs exclusive access. On failure, a prefix may already have been written.
- */
-unsafe inline fun print_value_nolock<Output, int>(channel: value Output, item: int): bool
-    unsafe requires __exclusive(channel) {
-    return print_value_nolock(channel, dec(item))
-}
-/**
- * Writes the integer in decimal without a trailing newline.
- *
- * The caller needs exclusive access. On failure, a prefix may already have been written.
- */
-unsafe inline fun print_value_nolock<Output, int64>(channel: value Output, item: int64): bool
-    unsafe requires __exclusive(channel) {
-    return print_value_nolock(channel, dec(item))
-}
-/**
- * Writes the integer in decimal without a trailing newline.
- *
- * The caller needs exclusive access. On failure, a prefix may already have been written.
- */
-unsafe inline fun print_value_nolock<Output, byte>(channel: value Output, item: byte): bool
-    unsafe requires __exclusive(channel) {
-    return print_value_nolock(channel, dec(item))
-}
-/**
- * Writes the integer in decimal without a trailing newline.
- *
- * The caller needs exclusive access. On failure, a prefix may already have been written.
- */
-unsafe inline fun print_value_nolock<Output, uint8>(channel: value Output, item: uint8): bool
-    unsafe requires __exclusive(channel) {
-    return print_value_nolock(channel, dec(item))
-}
-/**
- * Writes the integer in decimal without a trailing newline.
- *
- * The caller needs exclusive access. On failure, a prefix may already have been written.
- */
-unsafe inline fun print_value_nolock<Output, uint16>(channel: value Output, item: uint16): bool
-    unsafe requires __exclusive(channel) {
-    return print_value_nolock(channel, dec(item))
-}
-/**
- * Writes the integer in decimal without a trailing newline.
- *
- * The caller needs exclusive access. On failure, a prefix may already have been written.
- */
-unsafe inline fun print_value_nolock<Output, uint32>(channel: value Output, item: uint32): bool
-    unsafe requires __exclusive(channel) {
-    return print_value_nolock(channel, dec(item))
-}
-/**
- * Writes the integer in decimal without a trailing newline.
- *
- * The caller needs exclusive access. On failure, a prefix may already have been written.
- */
-unsafe fun print_value_nolock<Output, uint64>(channel: value Output, item: uint64): bool
-    unsafe requires __exclusive(channel) {
-    if ((item >> 63) == 0) return print_value_nolock(channel, dec(item as int64))
+// Decimal conversion stays in the destination-specific integer_format printers.
+inline view fun int8.format_to<Output: output_buffer>(out: Output) { out.print(dec(this)) }
+inline view fun int16.format_to<Output: output_buffer>(out: Output) { out.print(dec(this)) }
+inline view fun int.format_to<Output: output_buffer>(out: Output) { out.print(dec(this)) }
+inline view fun int64.format_to<Output: output_buffer>(out: Output) { out.print(dec(this)) }
+inline view fun byte.format_to<Output: output_buffer>(out: Output) { out.print(dec(this)) }
+inline view fun uint8.format_to<Output: output_buffer>(out: Output) { out.print(dec(this)) }
+inline view fun uint16.format_to<Output: output_buffer>(out: Output) { out.print(dec(this)) }
+inline view fun uint32.format_to<Output: output_buffer>(out: Output) { out.print(dec(this)) }
+
+view fun uint64.format_to<Output: output_buffer>(out: Output) {
+    if ((this >> 63) == 0) {
+        out.print(dec(this as int64))
+        return
+    }
     // Dropping the last decimal digit puts even UINT64_MAX in int64 range.
-    if (!print_value_nolock(channel, dec((item / 10) as int64))) return false
-    return print_value_nolock(channel, ('0' + (item % 10) as int) as char8)
+    out.print(dec((this / 10) as int64), ('0' + (this % 10) as int) as char8)
 }
 
 /**
@@ -572,43 +621,20 @@ unsafe fun print_value_nolock<stream, char8>(channel: stream, item: char8): bool
     return write_byte_nolock(channel, item)
 }
 
-// Encode one scalar directly on the byte stream. A lone surrogate cannot
-// be printed as a character, even when its storage type is char16.
-/**
- * Encodes one Unicode scalar as UTF-8. An isolated surrogate or an out-of-range value returns
- * `false`.
- *
- * The caller needs exclusive access. On failure, a prefix may already have been written.
- */
-unsafe fun print_value_nolock<Output, char32>(channel: value Output, item: char32): bool
-    unsafe requires __exclusive(channel) {
-    val code = item as uint32
-    if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return false
-    if (code < 0x80) return print_value_nolock(channel, code as char8)
-    if (code < 0x800) {
-        if (!print_value_nolock(channel, (0xc0 | (code >> 6)) as char8)) return false
-    } else {
-        if (code < 0x10000) {
-            if (!print_value_nolock(channel, (0xe0 | (code >> 12)) as char8)) return false
-        } else {
-            if (!print_value_nolock(channel, (0xf0 | (code >> 18)) as char8)) return false
-            if (!print_value_nolock(channel, (0x80 | ((code >> 12) & 0x3f)) as char8)) return false
-        }
-        if (!print_value_nolock(channel, (0x80 | ((code >> 6) & 0x3f)) as char8)) return false
+/** Encode one scalar as UTF-8. A surrogate or out-of-range value raises invalid_encoding. */
+view fun char32.format_to<Output: output_buffer>(out: Output) {
+    val code = this as uint32
+    if (code <= '\x7F') {
+        out.print(code as char8)
+        return
     }
-    return print_value_nolock(channel, (0x80 | (code & 0x3f)) as char8)
+    var bytes: byte[4] = {}
+    val length = ::std.text.utf8.encode_scalar(span<byte>(bytes), code)
+    if (length == 0) throw stream_error.invalid_encoding
+    for (var i: usize = 0; i < length; i += 1) out.print(bytes[i] as char8)
 }
 
-/**
- * Encodes one Unicode scalar as UTF-8. An isolated surrogate or an out-of-range value returns
- * `false`.
- *
- * The caller needs exclusive access. On failure, a prefix may already have been written.
- */
-unsafe fun print_value_nolock<Output, char16>(channel: value Output, item: char16): bool
-    unsafe requires __exclusive(channel) {
-    return print_value_nolock(channel, item as char32)
-}
+inline view fun char16.format_to<Output: output_buffer>(out: Output) { (this as char32).format_to(out) }
 
 // Fill either the stream's free space or a bounded chunk for a direct write.
 // The source can contain zero bytes, so only the view length ends the copy.
@@ -619,7 +645,7 @@ unsafe fun print_value_nolock<Output, char16>(channel: value Output, item: char1
  * If `lines` is true, copying also stops immediately after the first line feed. A copy can split
  * a multibyte character.
  */
-fun copy_utf8(dst: span<byte>, text: string_view, start: usize, lines: bool): usize {
+inline fun copy_utf8(dst: span<byte>, text: string_view, start: usize, lines: bool): usize {
     if (start >= text.size() || dst.length == 0) return 0
     if (!lines) {
         var size = text.size() - start
@@ -646,7 +672,7 @@ fun copy_utf8(dst: span<byte>, text: string_view, start: usize, lines: bool): us
     return count
 }
 
-// The lock covers the old buffered prefix, the borrowed text and the optional LF.
+// The lock covers the old buffered prefix, the original text and the optional LF.
 private unsafe fun scatter_text_nolock(channel: stream, item: string_view, newline: bool): bool
     unsafe requires __exclusive(channel) {
     val line_feed: byte[1] = { 10 }
@@ -716,80 +742,33 @@ private unsafe inline fun print_text_nolock(channel: stream, item: string_view, 
     return !newline || write_byte_nolock(channel, '\n')
 }
 
-/**
- * Writes the UTF-8 bytes, including embedded zero bytes, without a trailing newline.
- *
- * The caller needs exclusive access. On failure, a prefix may already have been written.
- */
-unsafe fun print_value_nolock<Output, string>(channel: value Output, item: string): bool
-    unsafe requires __exclusive(channel) {
-    return print_value_nolock(channel, string_view(item))
-}
+inline view fun string.format_to<Output: output_buffer>(out: Output) { out.print(string_view(this)) }
 
-/**
- * Converts UTF-16 text to UTF-8 as it writes. An unpaired surrogate returns `false`.
- *
- * The caller needs exclusive access. On failure, a prefix may already have been written.
- */
-unsafe fun print_value_nolock<Output, string16_view>(channel: value Output, item: string16_view): bool
-    unsafe requires __exclusive(channel) {
-    for (var i: usize = 0; i < item.size(); i += 1) {
-        var code = item[i] as uint32
+/** Convert UTF-16 to UTF-8 in order. An unpaired surrogate raises invalid_encoding. */
+view fun string16_view.format_to<Output: output_buffer>(out: Output) {
+    for (var i: usize = 0; i < this.size(); i += 1) {
+        var code = this[i] as uint32
         if (code >= 0xd800 && code <= 0xdbff) {
             i += 1
-            if (i >= item.size()) return false
-            val low = item[i] as uint32
-            if (low < 0xdc00 || low > 0xdfff) return false
+            if (i >= this.size()) throw stream_error.invalid_encoding
+            val low = this[i] as uint32
+            if (low < 0xdc00 || low > 0xdfff) throw stream_error.invalid_encoding
             code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00)
         }
-        if (!print_value_nolock(channel, code as char32)) return false
+        (code as char32).format_to(out)
     }
-    return true
 }
 
-/**
- * Converts UTF-16 text to UTF-8 as it writes. An unpaired surrogate returns `false`.
- *
- * The caller needs exclusive access. On failure, a prefix may already have been written.
- */
-unsafe fun print_value_nolock<Output, string16>(channel: value Output, item: string16): bool
-    unsafe requires __exclusive(channel) {
-    return print_value_nolock(channel, string16_view(item))
+inline view fun string16.format_to<Output: output_buffer>(out: Output) { out.print(string16_view(this)) }
+
+/** Convert UTF-32 to UTF-8 in order. Invalid scalars raise invalid_encoding. */
+view fun string32_view.format_to<Output: output_buffer>(out: Output) {
+    for (var i: usize = 0; i < this.size(); i += 1) this[i].format_to(out)
 }
 
-/**
- * Converts UTF-32 text to UTF-8 as it writes. An invalid Unicode scalar returns `false`.
- *
- * The caller needs exclusive access. On failure, a prefix may already have been written.
- */
-unsafe fun print_value_nolock<Output, string32_view>(channel: value Output, item: string32_view): bool
-    unsafe requires __exclusive(channel) {
-    for (var i: usize = 0; i < item.size(); i += 1) {
-        if (!print_value_nolock(channel, item[i])) return false
-    }
-    return true
-}
+inline view fun string32.format_to<Output: output_buffer>(out: Output) { out.print(string32_view(this)) }
 
-/**
- * Converts UTF-32 text to UTF-8 as it writes. An invalid Unicode scalar returns `false`.
- *
- * The caller needs exclusive access. On failure, a prefix may already have been written.
- */
-unsafe fun print_value_nolock<Output, string32>(channel: value Output, item: string32): bool
-    unsafe requires __exclusive(channel) {
-    return print_value_nolock(channel, string32_view(item))
-}
-
-/**
- * Writes the lowercase word `true` or `false` without a trailing newline.
- *
- * The caller needs exclusive access. On failure, a prefix may already have been written.
- */
-unsafe fun print_value_nolock<Output, bool>(channel: value Output, item: bool): bool
-    unsafe requires __exclusive(channel) {
-    if (item) return print_value_nolock(channel, string_view("true"))
-    return print_value_nolock(channel, string_view("false"))
-}
+inline view fun bool.format_to<Output: output_buffer>(out: Output) { out.print(this ? "true" : "false") }
 
 /**
  * Writes the values to `channel` without adding a newline. No separators are inserted. The
@@ -800,8 +779,14 @@ unsafe fun print_value_nolock<Output, bool>(channel: value Output, item: bool): 
  */
 unsafe noexcept inline fun print_nolock<T...>(channel: stream, items: view T...): bool
     unsafe requires __exclusive(channel) {
+    if (val done = memory_print_buffer.try_print_record(channel, false, items...)) return done
+    return print_fields_nolock(channel, items...)
+}
+
+private unsafe inline fun print_fields_nolock<T...>(channel: stream, items: view T...): bool
+    unsafe requires __exclusive(channel) {
     for (item in items) {
-        unsafe { if (!print_one_nolock(channel, item)) return false }
+        unsafe { if (!::std.io.print_one_nolock(channel, item)) return false }
     }
     return true
 }
@@ -815,7 +800,8 @@ unsafe noexcept inline fun print_nolock<T...>(channel: stream, items: view T...)
  */
 unsafe noexcept inline fun println_nolock<T...>(channel: stream, items: view T...): bool
     unsafe requires __exclusive(channel) {
-    if (!print_nolock(channel, items...)) return false
+    if (val done = memory_print_buffer.try_print_record(channel, true, items...)) return done
+    if (!print_fields_nolock(channel, items...)) return false
     return write_byte_nolock(channel, '\n')
 }
 
@@ -825,7 +811,7 @@ unsafe noexcept inline fun println_nolock<string_view>(channel: stream, item: st
     return print_text_nolock(channel, item, true)
 }
 
-/** Borrows the string until the line has been written or copied into the stream buffer. */
+/** Reads directly from the string until the line has been written or copied into the stream buffer. */
 unsafe noexcept inline fun println_nolock<string>(channel: stream, item: string): bool
     unsafe requires __exclusive(channel) {
     return print_text_nolock(channel, string_view(item), true)
@@ -839,6 +825,8 @@ unsafe noexcept inline fun println_nolock<string>(channel: stream, item: string)
  *
  * The stream stays locked for the entire call.
  */
+[bootstrap_operation("print_to")]
+[shell_output("status")]
 inline fun print<stream, T...>(channel: stream, items: view T...): bool {
     lock_stream(channel)
     val ok = print_nolock(channel, items...)
@@ -854,54 +842,13 @@ inline fun print<stream, T...>(channel: stream, items: view T...): bool {
  *
  * The stream stays locked for the entire call, including the line feed.
  */
+[bootstrap_operation("println_to")]
+[shell_output("status")]
 inline fun println<stream, T...>(channel: stream, items: view T...): bool {
     lock_stream(channel)
     val ok = println_nolock(channel, items...)
     unlock_stream(channel)
     return ok
-}
-
-// Use the size of the whole expression to make the same buffering decision
-// as print_text_nolock, including a pending prefix and the final line feed.
-private unsafe noexcept fun print_parts_nolock(channel: stream, parts: string*, count: usize, total: usize, newline: bool): bool
-    unsafe requires __exclusive(channel) {
-    if (total == 0) return !newline || write_byte_nolock(channel, '\n')
-    if (!stream_writable(channel)) return false
-    val capacity = __stream_capacity(channel)
-    val used = __stream_size(channel)
-    if (used > capacity) return false
-    val free = capacity - used
-    val full = total >= free || (newline && total == free - 1)
-    unsafe {
-        __assume(__readable(parts, count))
-        if (capacity == 0 || (full && !stream_line_buffered(channel))) {
-            // At most 64 operands per compiler group, plus the optional LF.
-            var ranges: io_scatter[65] = {}
-            if (count >= ranges.length) return false
-            for (var i: usize = 0; i < count; i += 1)
-                ranges[i] = io_scatter(string_view(parts[i]).as_bytes())
-            val line_feed: byte[1] = { 10 }
-            if (newline) ranges[count] = io_scatter(span<view byte>(line_feed))
-            val size = newline ? count + 1 : count
-            return scatter_write_all_nolock(channel, span<view io_scatter>(ranges).subspan(0, size)).error == 0
-        }
-        for (var i: usize = 0; i < count; i += 1) {
-            if (!print_text_nolock(channel, string_view(parts[i]), newline && i + 1 == count)) return false
-        }
-    }
-    return true
-}
-
-// All operands have finished evaluating before we acquire the stream lock.
-private unsafe noexcept fun print_text_parts(channel: stream, parts: string*, count: usize, total: usize, newline: bool): bool {
-    lock_stream(channel)
-    val ok = print_parts_nolock(channel, parts, count, total, newline)
-    unlock_stream(channel)
-    return ok
-}
-
-private unsafe noexcept fun print_stdout_parts(parts: string*, count: usize, total: usize, newline: bool): bool {
-    unsafe { return print_text_parts(stdout(), parts, count, total, newline) }
 }
 
 /**
@@ -952,6 +899,7 @@ fun stream.write_int(value: int): bool = write_int(this, value)
  * **Returns** `true` on success or `false` on failure. Bytes that were not sent remain
  * buffered for the next flush.
  */
+[bootstrap_operation("constant 1")]
 nodiscard fun stream.flush(): bool = flush(this)
 
 /**
@@ -962,6 +910,7 @@ nodiscard fun stream.flush(): bool = flush(this)
  *
  * The stream stays locked for the entire call.
  */
+[bootstrap_operation("print_to")]
 inline fun stream.print<T...>(items: view T...): bool = print(this, items...)
 
 /**
@@ -972,4 +921,5 @@ inline fun stream.print<T...>(items: view T...): bool = print(this, items...)
  *
  * The stream stays locked for the entire call, including the line feed.
  */
+[bootstrap_operation("println_to")]
 inline fun stream.println<T...>(items: view T...): bool = println(this, items...)

@@ -8,7 +8,7 @@ struct linear_block(var next: linear_block*, val bytes: usize)
 struct cleanup_node(val previous: uintptr, val value: void*, val destroy: (void*) -> void)
 struct linear_position(val block: uintptr, val offset: usize, val used: usize, var last: uintptr)
 
-/** Borrow writable storage until destruction. Keep it alive and exclusively available. Exhaustion never falls back to the heap. */
+/** Use the caller's writable storage until destruction. Keep it alive and exclusively available. Exhaustion never falls back to the heap. */
 fun fixed_linear_allocator<T>(storage: mut T): linear_allocator = fixed_linear_allocator(span<byte>(storage))
 fun fixed_linear_allocator(storage: span<byte>): linear_allocator { unsafe { return linear_allocator(storage.data as uintptr, storage.length) } }
 

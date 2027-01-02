@@ -1,0 +1,5 @@
+#if target.linux
+namespace std.detail.os.system.process
+
+extern "C" import "libc.so.6!prlimit" fun process_limit(pid: int, kind: int, value: view uint64*, old: uint64*): int
+#endif

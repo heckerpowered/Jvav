@@ -1,17 +1,23 @@
 namespace std.concurrency.async
 
+import std.detail.optimization
 import std.collections
 import std.runtime
 import std.time
 import std.utility
 
 /** A shared completion. Each await observes the same result or exception. */
+[frame_type("awaitable")]
 class awaitable<T> {
     private awaitable() {}
 
     /** True after success or failure. Does not run the event loop. */
+    [frame_operation("done")]
+    [frame_entry("async_done")]
     fun done(): bool = false
     /** Read a completed result or rethrow its exception. Calling before completion traps. */
+    [frame_operation("result")]
+    [frame_entry("async_result")]
     fun result(): T = fastfail()
 
     /** Join outside a running scheduler. Never block a continuation on incomplete work. */
@@ -22,17 +28,31 @@ class awaitable<T> {
 }
 
 // The runtime owns the timer queue and joins already-started tasks.
+[frame_operation("start")]
+[frame_entry("async_sleep")]
 private async fun sleep_nanoseconds(delay: int64) {}
-private async fun wait_all<First, Rest...>(first: First, rest: Rest...) {}
+[frame_operation("join")]
+[frame_entry("async_join")]
+private async fun wait_all<First, Rest...>(first: awaitable<First>, rest: awaitable<Rest>...) {}
+[frame_operation("start")]
+[frame_entry("async_new_signal")]
 private async fun new_signal() {}
+[frame_operation("invoke")]
+[frame_entry("async_fire_signal")]
 private fun fire_signal<Task>(task: Task) {}
+[frame_operation("invoke")]
+[frame_entry("async_disarm_timer")]
 private fun disarm_timer<Task>(task: Task) {}
 
 /** Suspend until the event loop gives other ready work a turn. */
+[frame_operation("start")]
+[frame_entry("async_yield_now")]
 nodiscard async fun yield_now() {}
 
 /** Zero-based index of the first completion, including failure. Already completed inputs tie in argument order. */
-nodiscard async fun when_any<First, Rest...>(first: First, rest: Rest...): awaitable<usize> = 0
+[frame_operation("race")]
+[frame_entry("async_any")]
+nodiscard async fun when_any<First, Rest...>(first: awaitable<First>, rest: awaitable<Rest>...): awaitable<usize> = 0
 
 enum async_error { cancelled, timeout, closed, invalid_capacity }
 
@@ -108,7 +128,7 @@ private async fun completed_result<Task>(task: Task): Task {
 }
 
 /** Wait for a task with a duration or cancellation token. The original task continues if the wait ends early. */
-fun wait_for<Task, Limit>(task: Task, limit: Limit, token: cancellation_token? = null): Task {
+fun wait_for<T, Limit>(task: awaitable<T>, limit: Limit, token: cancellation_token? = null): awaitable<T> {
     if (task.done()) return completed_result(task)
     if constexpr (typeof(Limit) == typeof(cancellation_token)) {
         if (token != null) return selected(task, when_any(task, limit.wait(), token.wait()), null)
@@ -121,7 +141,7 @@ fun wait_for<Task, Limit>(task: Task, limit: Limit, token: cancellation_token? =
 }
 
 /** Limit the wait to a monotonic deadline. An expired deadline allows only an already completed task. */
-fun wait_until<Task>(task: Task, deadline: instant, token: cancellation_token? = null): Task {
+fun wait_until<T>(task: awaitable<T>, deadline: instant, token: cancellation_token? = null): awaitable<T> {
     if (task.done()) return completed_result(task)
     return wait_for(task, deadline.remaining(), token)
 }
@@ -140,16 +160,19 @@ private async fun when_values<T, Rest...>(first: awaitable<T>, rest: Rest...): a
  * follow argument order, regardless of completion order.
  * Use homogeneous value tasks for a vector, or void tasks for completion.
  */
-nodiscard fun when_all<First, Rest...>(first: First, rest: Rest...) {
-    if constexpr (typeof(First) == typeof(awaitable<void>)) {
+nodiscard fun when_all<First, Rest...>(first: awaitable<First>, rest: awaitable<Rest>...) {
+    if constexpr (typeof(First) == typeof(void)) {
         return wait_all(first, rest...)
     } else return when_values(first, rest...)
 }
 
 /** Each traversal clones the initial arguments. The producer starts on the
  * first request and suspends after each yield until the next request. */
+[frame_type("async_generator")]
 class async_generator<T> : async_iterable<T> {
     private async_generator() {}
+    [frame_operation("iterator")]
+    [frame_entry("coroutine_iterator")]
     fun async_iterator(): async_generator_iterator<T> = fastfail()
     fun filter<P: (T) -> bool>(predicate: P) = this.as_async_sequence().filter(predicate)
     fun map<U, F: (T) -> U>(transform: F) = this.as_async_sequence().map(transform)
@@ -159,9 +182,14 @@ class async_generator<T> : async_iterable<T> {
     fun with_cancellation(token: cancellation_token) = this.as_async_sequence().with_cancellation(token)
 }
 
+[frame_type("async_generator_iterator")]
 class async_generator_iterator<T> : async_iterator<T> {
     private async_generator_iterator() {}
+    [frame_operation("request")]
+    [frame_entry("coroutine_has_next_async")]
     fun has_next_async(): awaitable<bool> = fastfail()
+    [frame_operation("take_ready")]
+    [frame_entry("coroutine_take_async")]
     fun next(): T = fastfail()
 }
 
@@ -327,7 +355,7 @@ private inline fun queue_push<T, V>(target: async_queue_state<T>, value: V, toke
     return send_item<T, V, false>(target, value, token)
 }
 
-private async fun send_item<T, V, waiting: bool>(target: async_queue_state<T>, value: V, token: cancellation_token?) {
+private async fun send_item<T, V, val waiting: bool>(target: async_queue_state<T>, value: V, token: cancellation_token?) {
     if (token != null) token.throw_if_cancelled()
     if (target.closed()) throw async_error.closed
     if constexpr (waiting) {
@@ -349,12 +377,12 @@ private async fun send_item<T, V, waiting: bool>(target: async_queue_state<T>, v
 
 // Both paths claim their value in the same FIFO turn. An iterator returns a
 // boolean and keeps the value in its slot, so T need not be an async result.
-private inline fun queue_pop<T, Result, iterating: bool>(target: async_queue_state<T>, token: cancellation_token?, pending: queue<T>?): awaitable<Result> {
+private inline fun queue_pop<T, Result, val iterating: bool>(target: async_queue_state<T>, token: cancellation_token?, pending: queue<T>?): awaitable<Result> {
     if (target.empty() || !target.readers.empty()) return receive_item<T, Result, iterating, true>(target, token, pending)
     return receive_item<T, Result, iterating, false>(target, token, pending)
 }
 
-private async fun receive_item<T, Result, iterating: bool, waiting: bool>(target: async_queue_state<T>, token: cancellation_token?, pending: queue<T>?): awaitable<Result> {
+private async fun receive_item<T, Result, val iterating: bool, val waiting: bool>(target: async_queue_state<T>, token: cancellation_token?, pending: queue<T>?): awaitable<Result> {
     if constexpr (iterating) {
         if (!pending!!.empty()) return true
     }

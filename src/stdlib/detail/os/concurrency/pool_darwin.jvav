@@ -1,0 +1,23 @@
+#if target.darwin
+namespace std.detail.os.concurrency.pool
+
+import std.concurrency.thread
+import std.runtime
+
+extern "C" import "libSystem.dylib" {
+    fun dispatch_semaphore_create(count: int64): uintptr
+    fun dispatch_semaphore_wait(handle: uintptr, deadline: uint64): int64
+    fun dispatch_semaphore_signal(handle: uintptr): int64
+    fun dispatch_release(handle: uintptr)
+}
+fun open_permits(): uintptr {
+    unsafe {
+        val handle = dispatch_semaphore_create(0)
+        if (handle == 0) throw thread_error.start_failed
+        return handle
+    }
+}
+fun wait_permit(handle: uintptr) { unsafe { if (dispatch_semaphore_wait(handle, uint64.max_value) != 0) fastfail() } }
+fun post_permit(handle: uintptr) { unsafe { discard dispatch_semaphore_signal(handle) } }
+fun close_permits(handle: uintptr) { unsafe { dispatch_release(handle) } }
+#endif

@@ -1,9 +1,9 @@
-// jvav:target freestanding
+#if target.freestanding || target.wasm
 namespace std.system
 
 struct stream_state
 
-/** Represents a borrowed system stream. Copies share the same channel, lock and buffering state. */
+/** Refers to a stream owned by the system. Copies share the same channel, lock and buffering state. */
 using stream = stream_state*
 
 /**
@@ -29,3 +29,4 @@ fun stdout(): stream {
 fun stderr(): stream {
     unsafe { return jvav_sys_standard_error() }
 }
+#endif

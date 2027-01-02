@@ -1,0 +1,220 @@
+#if target.desktop
+namespace std.memory.mapping
+
+import std.detail.optimization
+import std.memory
+import std.runtime
+import std.system.fault
+
+/** Compatibility name for the shared hardware fault enumeration. */
+using system_fault = std.system.fault.system_fault
+
+/** Decode the Windows EXCEPTION_RECORD.ExceptionCode bit pattern. Unrecognized codes return null. */
+fun fault_from_seh(code: uint32): system_fault? = match (code) {
+    0x80000001 -> system_fault.guard_page_violation
+    0x80000002 -> system_fault.datatype_misalignment
+    0x80000003 -> system_fault.breakpoint
+    0x80000004 -> system_fault.single_step
+    0xc0000005 -> system_fault.access_violation
+    0xc0000006 -> system_fault.in_page_error
+    0xc0000008 -> system_fault.invalid_handle
+    0xc000001c -> system_fault.invalid_system_service
+    0xc000001d -> system_fault.illegal_instruction
+    0xc000001e -> system_fault.invalid_lock_sequence
+    0xc0000025 -> system_fault.noncontinuable_exception
+    0xc0000026 -> system_fault.invalid_disposition
+    0xc0000028 -> system_fault.bad_stack
+    0xc0000029 -> system_fault.invalid_unwind_target
+    0xc0000037 -> system_fault.port_disconnected
+    0xc000008c -> system_fault.array_bounds_exceeded
+    0xc000008d -> system_fault.float_denormal_operand
+    0xc000008e -> system_fault.float_divide_by_zero
+    0xc000008f -> system_fault.float_inexact_result
+    0xc0000090 -> system_fault.float_invalid_operation
+    0xc0000091 -> system_fault.float_overflow
+    0xc0000092 -> system_fault.float_stack_check
+    0xc0000093 -> system_fault.float_underflow
+    0xc0000094 -> system_fault.integer_divide_by_zero
+    0xc0000095 -> system_fault.integer_overflow
+    0xc0000096 -> system_fault.privileged_instruction
+    0xc00000fd -> system_fault.stack_overflow
+    0xc0000194 -> system_fault.possible_deadlock
+    0xc00001a5 -> system_fault.invalid_exception_handler
+    0xc00001b2 -> system_fault.control_stack_violation
+    0xc0000228 -> system_fault.stack_overflow
+    0xc00002b4 -> system_fault.float_multiple_faults
+    0xc00002b5 -> system_fault.float_multiple_traps
+    0xc00002c5 -> system_fault.datatype_misalignment
+    0xc00002e8 -> system_fault.multiple_fault_violation
+    0xc0000374 -> system_fault.heap_corruption
+    0xc0000409 -> system_fault.stack_buffer_overrun
+    0xc0000417 -> system_fault.invalid_cruntime_parameter
+    0xc000041d -> system_fault.fatal_user_callback_exception
+    0xc0000420 -> system_fault.assertion_failure
+    0xc0000421 -> system_fault.verifier_stop
+    0xc0000602 -> system_fault.fail_fast_exception
+    else -> null
+}
+
+private fun bus_fault(code: int): system_fault? = match (code) {
+    1 -> system_fault.datatype_misalignment
+    2 -> system_fault.bus_address_error
+    3 -> system_fault.bus_object_error
+    else -> null
+}
+
+private fun address_fault(code: int): system_fault? = match (code) {
+    1 -> system_fault.address_not_mapped
+    2 -> system_fault.protection_violation
+    else -> null
+}
+
+private fun debug_fault(code: int): system_fault? = match (code) {
+    1 -> system_fault.breakpoint
+    2 -> system_fault.single_step
+    else -> null
+}
+
+/** Decode Linux x86-64 or AArch64 si_signo and si_code. Unrecognized pairs return null. */
+fun fault_from_linux_signal(signal: int, code: int): system_fault? {
+    // Linux asm-generic/siginfo.h. The same si_code has different meanings for each signal.
+    if (signal == 4) return match (code) { // SIGILL
+        1 -> system_fault.illegal_instruction
+        2 -> system_fault.illegal_operand
+        3 -> system_fault.illegal_addressing_mode
+        4 -> system_fault.illegal_trap
+        5 -> system_fault.privileged_instruction
+        6 -> system_fault.privileged_register
+        7 -> system_fault.coprocessor_error
+        8 -> system_fault.internal_stack_error
+        9 -> system_fault.unimplemented_instruction_address
+        10 -> system_fault.illegal_break
+        11 -> system_fault.bundle_modification
+        else -> null
+    }
+    if (signal == 5) return match (code) { // SIGTRAP
+        3 -> system_fault.branch_trap
+        4 -> system_fault.hardware_breakpoint
+        5 -> system_fault.unknown_trap
+        6 -> system_fault.performance_event
+        else -> debug_fault(code)
+    }
+    if (signal == 7) return match (code) { // SIGBUS
+        4 -> system_fault.machine_check_required
+        5 -> system_fault.machine_check_optional
+        else -> bus_fault(code)
+    }
+    if (signal == 8) return match (code) { // SIGFPE
+        1 -> system_fault.integer_divide_by_zero
+        2 -> system_fault.integer_overflow
+        3 -> system_fault.float_divide_by_zero
+        4 -> system_fault.float_overflow
+        5 -> system_fault.float_underflow
+        6 -> system_fault.float_inexact_result
+        7 -> system_fault.float_invalid_operation
+        8 -> system_fault.array_bounds_exceeded
+        9 -> system_fault.decimal_overflow
+        10 -> system_fault.decimal_divide_by_zero
+        11 -> system_fault.packed_decimal_error
+        12 -> system_fault.invalid_ascii_digit
+        13 -> system_fault.invalid_decimal_digit
+        14 -> system_fault.float_unknown
+        15 -> system_fault.conditional_trap
+        else -> null
+    }
+    if (signal == 11) return match (code) { // SIGSEGV
+        3 -> system_fault.array_bounds_exceeded
+        4 -> system_fault.protection_key_violation
+        5 -> system_fault.adi_not_enabled
+        6 -> system_fault.adi_disrupting_error
+        7 -> system_fault.adi_precise_error
+        8 -> system_fault.asynchronous_tag_check
+        9 -> system_fault.synchronous_tag_check
+        10 -> system_fault.control_protection
+        else -> address_fault(code)
+    }
+    if (signal == 31) return match (code) { // SIGSYS
+        1 -> system_fault.blocked_system_call
+        2 -> system_fault.system_call_dispatch
+        else -> null
+    }
+    return null
+}
+
+/** Decode Darwin si_signo and si_code without inspecting the machine context. Unrecognized pairs return null. */
+fun fault_from_darwin_signal(signal: int, code: int): system_fault? {
+    // XNU bsd/sys/signal.h assigns different SIGILL and SIGFPE codes from Linux.
+    if (signal == 4) return match (code) { // SIGILL
+        1 -> system_fault.illegal_instruction
+        2 -> system_fault.illegal_trap
+        3 -> system_fault.privileged_instruction
+        4 -> system_fault.illegal_operand
+        5 -> system_fault.illegal_addressing_mode
+        6 -> system_fault.privileged_register
+        7 -> system_fault.coprocessor_error
+        8 -> system_fault.internal_stack_error
+        else -> null
+    }
+    if (signal == 5) return debug_fault(code)
+    if (signal == 8) return match (code) { // SIGFPE
+        1 -> system_fault.float_divide_by_zero
+        2 -> system_fault.float_overflow
+        3 -> system_fault.float_underflow
+        4 -> system_fault.float_inexact_result
+        5 -> system_fault.float_invalid_operation
+        6 -> system_fault.array_bounds_exceeded
+        7 -> system_fault.integer_divide_by_zero
+        8 -> system_fault.integer_overflow
+        else -> null
+    }
+    if (signal == 10) return bus_fault(code)
+    if (signal == 11) return address_fault(code)
+    return null
+}
+
+/**
+ * Copies count disjoint bytes. Keep both ranges alive and supply the required
+ * access permissions. On a page fault the destination may be partially written.
+ * A zero count does not access memory or install a signal handler.
+ */
+unsafe inline fun __fault_copy(dst: byte*, src: view byte*, count: usize) {
+    val status = unsafe __fault_transfer(dst, src, count)
+    if (status == usize.max_value) throw system_fault.unavailable
+    if (status != 0) throw __system_error(system_fault.in_page_error, status)
+}
+
+/** Read a valid representation of T from live, readable storage. Not atomic. */
+unsafe inline fun __fault_load<T: byte_value<T>>(address: view T*): T {
+    var result: T[1] = {}
+    unsafe { __fault_copy(&result[0] as void* as byte*, address as view void* as view byte*, sizeof(T)) }
+    return result[0]
+}
+
+/** Write to live, writable storage. A fault can leave a partial value. */
+unsafe inline fun __fault_store<T: byte_value<T>>(address: T*, value: T) {
+    unsafe { __fault_copy(address as void* as byte*, &value as view void* as view byte*, sizeof(T)) }
+}
+
+/**
+ * A non-owning view over writable, byte-copyable elements. Keep the mapping
+ * alive and stable. Only page failures during access are recoverable. Invalid
+ * indexes trap. A failed write can change part of an element.
+ */
+struct mapped_span<T: byte_value<T>> {
+    private val storage: span<T>
+
+    mapped_span(storage: span<T>) { this.storage = storage }
+
+    val length: usize get() = this.storage.length
+
+    operator [](index: usize): T {
+        if (index >= this.storage.length) fastfail()
+        unsafe { return __fault_load<T>(this.storage.data + index) }
+    }
+
+    operator []=(index: usize, value: T) {
+        if (index >= this.storage.length) fastfail()
+        unsafe { __fault_copy((this.storage.data + index) as void* as byte*, &value as view void* as view byte*, sizeof(T)) }
+    }
+}
+#endif

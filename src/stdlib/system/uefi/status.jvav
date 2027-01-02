@@ -1,4 +1,4 @@
-// jvav:target uefi
+#if target.uefi
 namespace std.system.uefi
 
 using EFI_HANDLE = void*
@@ -11,3 +11,4 @@ constexpr val EFI_NOT_READY: EFI_STATUS = 0x8000000000000006
 constexpr val EFI_DEVICE_ERROR: EFI_STATUS = 0x8000000000000007
 constexpr val EFI_OUT_OF_RESOURCES: EFI_STATUS = 0x8000000000000009
 constexpr val EFI_NOT_FOUND: EFI_STATUS = 0x800000000000000e
+#endif

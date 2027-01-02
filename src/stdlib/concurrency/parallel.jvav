@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.concurrency.thread
 
 import std.collections
@@ -219,3 +219,4 @@ fun as_parallel<T, A>(values: vector<T, A>, execution: parallel_options = parall
     val count = execution.width < pool.worker_count ? execution.width : pool.worker_count
     return parallel_sequence<T, A>(values, pool, count as usize, true)
 }
+#endif

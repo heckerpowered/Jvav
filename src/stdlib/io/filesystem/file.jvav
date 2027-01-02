@@ -1,7 +1,11 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.io.filesystem
 
+import std.detail.optimization
 import std.io.file
+import std.io.file.device
+import std.memory.mapping
+import std.memory.allocator
 import std.io.filesystem.device
 import std.memory
 import std.memory.buffer
@@ -9,6 +13,7 @@ import std.memory.buffer
 using file_error = std.io.file.file_error
 using file_loading = std.io.file.file_loading
 using mapped_file = std.io.file.mapped_file
+using writable_file = std.io.file.writable_file
 using output_file = std.io.file.output_file
 
 using file_info = std.io.filesystem.device.file_info
@@ -21,18 +26,93 @@ class file {
     static fun symbolic_link(target: string_view, destination: string_view, directory: bool = false) { create_link(checked_path(working_directory, target), checked_path(working_directory, destination), true, directory) }
     /** Clone into a new name. Never silently copy all bytes on an unsupported filesystem. */
     static fun clone(source: string_view, destination: string_view) { clone_file(checked_path(working_directory, source), checked_path(working_directory, destination)) }
-    /** Map an existing regular file privately. Keep its size stable while mapped. */
-    static fun open(name: string_view): mapped_file = map_existing(name, file_loading.automatic)
-    static fun map(name: string_view, loading: file_loading): mapped_file = map_existing(name, loading)
-    /** Create exclusively. A pre-existing name raises already_exists. */
-    static fun create(name: string_view): output_file = output_at(working_directory, name, fs_access.create)
-    /** Open an output stream, truncating an existing file or creating a missing one. */
-    static fun overwrite(name: string_view): output_file = output_at(working_directory, name, fs_access.overwrite)
+
+    /**
+     * Opens a regular file as a private memory mapping using the default loading policy.
+     *
+     * **Returns** A `mapped_file` with a byte view, which is empty for a zero-length file.
+     *
+     * **Exceptions** Throws `file_error` if opening or mapping fails.
+     */
+    nodiscard static fun open(name: string_view): mapped_file = try map(name, file_loading.automatic)
+
+    /**
+     * Maps a regular file into memory using the requested page loading policy.
+     *
+     * Supply a nonempty path without embedded zeros. Host limits apply. An empty file returns an
+     * empty view. Changes to the view are private.
+     *
+     * **Exceptions** Throws `file_error` for an invalid path, an open failure or a mapping
+     * failure.
+     */
+    nodiscard static fun map(name: string_view, loading: file_loading): mapped_file {
+        val pool = default_allocator<byte>()
+        val native_name = try copy_path(name, pool)
+
+        var mode = 0
+        if (loading == file_loading.on_demand) mode = 1
+        if (loading == file_loading.preload) mode = 2
+        var data: uint8* = null
+        var length: usize = 0
+        var status = 0
+        var cause: uintptr = 0
+        unsafe {
+            val owner = __jvav_open_file_mapping_with_cause(native_name, mode, &data, &length, &status, &cause)
+            pool.deallocate(native_name, name.size() + 1)
+            if (status != 0) throw __system_error(file_status_error(status), cause)
+            check_mapping_storage(data, length)
+            return mapped_file(span<byte>(data, length), owner)
+        }
+    }
+
+    /** Map an existing file for shared writes. Keep the mapping alive while using its bytes. */
+    nodiscard static fun open_write(name: string_view): writable_file = writable_file(file_view.open(name, mapping_access.read_write))
+
+    /**
+     * Creates a new file for writing without overwriting an existing file.
+     *
+     * **Returns** An open `output_file`. Call `close` to observe close errors.
+     *
+     * **Exceptions** Throws `file_error` on failure, including `already_exists` if the path is
+     * taken.
+     */
+    [bootstrap_operation("checked file.create")]
+    nodiscard static fun create(name: string_view): output_file {
+        val pool = default_allocator<byte>()
+        val native_name = try copy_path(name, pool)
+        var slot: uintptr* = null
+        var status = 0
+        var cause: uintptr = 0
+        unsafe {
+            val owner = __jvav_create_file_with_cause(native_name, &slot, &status, &cause)
+            pool.deallocate(native_name, name.size() + 1)
+            if (status != 0) throw __system_error(file_status_error(status), cause)
+            check_output_storage(slot)
+            return output_file(owner, slot)
+        }
+    }
+
+    /** Create a new file of exactly size bytes and map it for writing. */
+    [bootstrap_operation("checked file.create")]
+    nodiscard static fun create(name: string_view, size: usize): writable_file = writable_file(file_view.extend(name, size, false))
+
+    /** Open a stream, truncating an existing file or creating a missing one. */
+    nodiscard static fun overwrite(name: string_view): output_file = output_at(working_directory, name, fs_access.overwrite)
+
     /** Open a stream that writes at the end of the file, creating it when missing. */
-    static fun append(name: string_view): output_file = output_at(working_directory, name, fs_access.append)
+    nodiscard static fun append(name: string_view): output_file = output_at(working_directory, name, fs_access.append)
+
+    /**
+     * Extend the file by exactly size bytes and map only the new range. Creates a missing file.
+     * Use a single writer. Unused space remains in the file after the mapping is released.
+     */
+    nodiscard static fun append(name: string_view, size: usize): writable_file = writable_file(file_view.extend(name, size, true))
+
     /** Read a regular file into an owned buffer using one open descriptor. */
+    [bootstrap_operation("checked file.read_bytes")]
     static fun read_bytes(name: string_view): byte[] = read_at(working_directory, name)
     /** Read strict UTF-8. Malformed text throws file_error.invalid_encoding. */
+    [bootstrap_operation("checked file.read_text")]
     static fun read_text(name: string_view): string = text_at(working_directory, name)
     static fun write_bytes(name: string_view, data: span<view byte>) { write_at(working_directory, name, data, fs_access.overwrite) }
     static fun write_bytes(name: string_view, data: view byte[]) { write_bytes(name, data.bytes) }
@@ -41,45 +121,92 @@ class file {
     static fun append_bytes(name: string_view, data: view byte[]) { append_bytes(name, data.bytes) }
     static fun append_text(name: string_view, text: string_view) { write_at(working_directory, name, text.as_bytes(), fs_access.append) }
     /** Reports the entry itself, including a final symbolic link. */
+    [bootstrap_operation("checked file.info")]
     static fun info(name: string_view): file_info = native_info(working_directory, checked_path(working_directory, name))
     /** A snapshot only. To create exclusively call create directly. */
     static fun exists(name: string_view): bool {
         try { return file.info(name).is_file() }
         catch (file_error.not_found) { return false }
     }
+    [bootstrap_operation("checked file.remove")]
     static fun remove(name: string_view) { discard remove_at(working_directory, name, folder: false, missing_ok: false) }
     /** Return false only when the name was missing. Other failures throw file_error. */
+    [bootstrap_operation("checked file.remove_if_exists")]
     static fun remove_if_exists(name: string_view): bool = remove_at(working_directory, name, folder: false, missing_ok: true)
     /** Copy the contents in memory. Existing destinations require explicit overwrite. */
     static fun copy(source: string_view, destination: string_view, overwrite: bool = false) { copy_at(working_directory, source, destination, overwrite) }
     /** Rename without replacing an existing destination unless overwrite is set. */
     static fun move(source: string_view, destination: string_view, overwrite: bool = false) { move_at(working_directory, source, destination, overwrite) }
     /** Publish the source by a single rename, replacing the destination if present. No copy fallback. */
+    [bootstrap_operation("checked file.replace")]
     static fun replace(source: string_view, destination: string_view) { move_at(working_directory, source, destination, overwrite: true) }
 }
 
-fun path.open(): mapped_file = file.open(this.text)
+fun path.open(): mapped_file = this.has_text ? file.open(this.text) : mapped_at(working_directory, this)
 fun path.map(loading: file_loading): mapped_file = file.map(this.text, loading)
-fun path.create(): output_file = file.create(this.text)
-fun path.info(): file_info = file.info(this.text)
+fun path.open_write(): writable_file = file.open_write(this.text)
+/** Create exclusively. An existing entry raises file_error.already_exists. */
+nodiscard fun path.create(): output_file = this.has_text ? file.create(this.text) : output_at(working_directory, this, fs_access.create)
+/** Truncate an existing file or create a missing one. */
+nodiscard fun path.overwrite(): output_file = output_at(working_directory, this, fs_access.overwrite)
+fun path.create(size: usize): writable_file = file.create(this.text, size)
+fun path.append(): output_file = output_at(working_directory, this, fs_access.append)
+fun path.append(size: usize): writable_file = file.append(this.text, size)
+fun path.info(): file_info = native_info(working_directory, checked_path(working_directory, this))
 /** Report any entry, including a dangling link. A later operation can observe a different entry. */
+[bootstrap_operation("checked exists")]
 fun path.exists(): bool {
     try {
         discard this.info()
         return true
     } catch (file_error.not_found) { return false }
 }
-fun path.is_file(): bool = file.exists(this.text)
-fun path.is_directory(): bool = directory.exists(this.text)
-fun path.read_bytes(): byte[] = file.read_bytes(this.text)
-fun path.read_text(): string = file.read_text(this.text)
-fun path.write_bytes(data: span<view byte>) { file.write_bytes(this.text, data) }
-fun path.write_bytes(data: view byte[]) { file.write_bytes(this.text, data.bytes) }
-fun path.write_text(text: string_view) { file.write_text(this.text, text) }
-fun path.append_bytes(data: span<view byte>) { file.append_bytes(this.text, data) }
-fun path.append_bytes(data: view byte[]) { file.append_bytes(this.text, data.bytes) }
-fun path.append_text(text: string_view) { file.append_text(this.text, text) }
+[bootstrap_operation("load 8")]
+fun path.is_file(): bool {
+    try { return this.info().is_file() } catch (file_error.not_found) { return false }
+}
+fun path.is_directory(): bool {
+    try { return this.info().is_directory() } catch (file_error.not_found) { return false }
+}
+fun path.read_bytes(): byte[] = read_at(working_directory, this)
+fun path.read_text(): string = text_at(working_directory, this)
+fun path.write_bytes(data: span<view byte>) { write_at(working_directory, this, data, fs_access.overwrite) }
+fun path.write_bytes(data: view byte[]) { write_at(working_directory, this, data.bytes, fs_access.overwrite) }
+fun path.write_text(text: string_view) { write_at(working_directory, this, text.as_bytes(), fs_access.overwrite) }
+fun path.append_bytes(data: span<view byte>) { write_at(working_directory, this, data, fs_access.append) }
+fun path.append_bytes(data: view byte[]) { write_at(working_directory, this, data.bytes, fs_access.append) }
+fun path.append_text(text: string_view) { write_at(working_directory, this, text.as_bytes(), fs_access.append) }
 fun path.copy_to(destination: string_view, overwrite: bool = false) { file.copy(this.text, destination, overwrite) }
 fun path.move_to(destination: string_view, overwrite: bool = false) { file.move(this.text, destination, overwrite) }
-fun path.remove() { file.remove(this.text) }
-fun path.remove_if_exists(): bool = file.remove_if_exists(this.text)
+fun path.remove() { discard remove_at(working_directory, this, false, false) }
+fun path.remove_if_exists(): bool = remove_at(working_directory, this, false, true)
+
+// Allocate only the path bytes and the native terminator.
+private fun copy_path(path: string_view, pool: default_allocator<byte>): byte* {
+    if (path.empty()) throw file_error.invalid_path
+    if (path.size() >= isize.max_value as usize) throw file_error.too_large
+    for (var i: usize = 0; i < path.size(); i += 1) {
+        if (path[i] == 0) throw file_error.invalid_path
+    }
+    val dst = pool.allocate(path.size() + 1)
+    unsafe {
+        val bytes = span<byte>(dst, path.size() + 1)
+        for (var i: usize = 0; i < path.size(); i += 1) bytes[i] = path[i]
+        bytes[path.size()] = '\0'
+    }
+    return dst
+}
+
+// The file implementation uses stable status values. Jvav exception
+// codes are assigned per compilation and must stay on this side of the call.
+private fun file_status_error(status: int): file_error {
+    if (status == 1) return file_error.invalid_path
+    if (status == 2) return file_error.not_found
+    if (status == 3) return file_error.access_denied
+    if (status == 4) return file_error.not_regular
+    if (status == 5) return file_error.too_large
+    if (status == 6) return file_error.mapping_failed
+    if (status == 8) return file_error.already_exists
+    return file_error.open_failed
+}
+#endif

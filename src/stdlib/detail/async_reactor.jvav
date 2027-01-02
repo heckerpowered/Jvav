@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.detail.native
 
 import std.runtime
@@ -79,3 +79,4 @@ unsafe noexcept fun async_events(delay: uint64) {
         if (key != 0) dispatch(key)
     }
 }
+#endif

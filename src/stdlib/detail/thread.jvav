@@ -1,10 +1,11 @@
-// jvav:target desktop
+#if target.desktop
 import std.detail.native
 
 // A manual frame can capture either a value or a Jvav exception without
 // unwinding through the OS thread entry point.
 unsafe noexcept fun jvav_thread_execute(job: void*): int {
-    var error = 0
+    var error = exception_status(0, 0)
     unsafe { coroutine_resume(job as object_header*, &error) }
-    return error
+    return error.code
 }
+#endif

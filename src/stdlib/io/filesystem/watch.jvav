@@ -1,48 +1,114 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.io.filesystem
 
 import std.collections
+import std.detail.os.time.clock
+import std.text
 import std.io.filesystem.device
 
-enum change_kind { created, removed, modified }
-struct directory_change(val location: path, val kind: change_kind)
-struct entry_snapshot(val kind: file_kind, val size: uint64, val modified: uint64, val fraction: uint64)
+enum change_kind { created, removed, modified, renamed, attributes_changed, replaced }
+/** Paths are relative to the watch root. Only a rename has a previous location. */
+struct directory_change(val location: path, val kind: change_kind, val previous_location: path? = null)
+struct entry_snapshot(val kind: file_kind, val size: uint64, val modified: uint64, val fraction: uint64, val identity: string = "", val attributes: uint64 = 0, val owner: uint64 = 0, val links: uint64 = 0)
 
-private fun snapshot_entries(root: directory_handle, recursive: bool): hash_map<string, entry_snapshot> {
+private fun snapshot_entries(root: directory_handle, recursive: bool, detailed: bool): hash_map<string, entry_snapshot> {
     val entries = hash_map<string, entry_snapshot>()
-    for (item in root.enumerate(recursive)) entries[item.location.text] = root.snapshot(item.location.text, item.info)
+    for (item in root.enumerate(recursive)) entries[item.location.text] = root.snapshot(item.location.text, item.info, detailed)
     return entries
 }
 
+// Only pair an unambiguous move between two otherwise vacant paths. An ID
+// without a birth time, or with multiple links, cannot identify a rename.
+private fun unique_paths(entries: hash_map<string, entry_snapshot>): hash_map<string, string> {
+    val result = hash_map<string, string>()
+    for (item in entries) {
+        val id = item.second.identity
+        if (id.empty()) continue
+        if (result.contains(id) || (item.second.kind != file_kind.directory && item.second.links != 1)) result[id] = ""
+        else result[id] = item.first
+    }
+    return result
+}
+
+private fun snapshot_change(a: entry_snapshot, b: entry_snapshot, detailed: bool): change_kind? {
+    if (detailed && (a.kind != b.kind || (!a.identity.empty() && !b.identity.empty() && a.identity != b.identity))) return change_kind.replaced
+    if (a.kind != b.kind || a.size != b.size || a.modified != b.modified || a.fraction != b.fraction) return change_kind.modified
+    if (detailed && (a.attributes != b.attributes || a.owner != b.owner || a.links != b.links)) return change_kind.attributes_changed
+    return null
+}
+
 /** Compare the directory with its last successful snapshot. Paths are relative
- * to the open root. Changes reverted between polls can be missed. */
+ * to the open root. Changes reverted between polls can be missed.
+ * Detailed mode compares native identities and metadata. Ambiguous moves
+ * remain separate remove/create events. A rename can also report an edit. */
 class directory_watch {
     private val root: directory_handle
     private val recursive: bool
+    private val detailed: bool
     private var previous: hash_map<string, entry_snapshot>
 
-    directory_watch(name: string_view, recursive: bool = false) {
+    directory_watch(name: string_view, recursive: bool = false, detailed: bool = false) {
         this.root = directory.open(name)
         this.recursive = recursive
-        this.previous = snapshot_entries(this.root, recursive)
+        this.detailed = detailed
+        this.previous = snapshot_entries(this.root, recursive, detailed)
     }
+    /** Block for a snapshot change using host notifications. Negative timeout
+     * waits indefinitely. Zero polls once. A timeout returns an empty vector.
+     * Transient changes can coalesce. A recursive result can include both a file
+     * change and a modification of its parent directory. */
+    fun wait(timeout_ms: int = -1): vector<directory_change> {
+        if (timeout_ms == 0) return this.poll()
+        val start = monotonic_nanoseconds()
+        while (true) {
+            val events = this.root.notifications(this.recursive)
+            // Arm before comparing to close the gap between the scan and sleep.
+            if (events.needs_entries()) {
+                for (item in this.root.enumerate(this.recursive)) events.track(item)
+            }
+            val changes = this.poll()
+            if (!changes.empty()) return changes
+            var remaining = timeout_ms
+            if (timeout_ms >= 0) {
+                val elapsed = (monotonic_nanoseconds() - start) / 1000000
+                if (elapsed >= timeout_ms as int64) return changes
+                remaining -= elapsed as int
+            }
+            if (!events.wait(remaining)) return this.poll()
+        }
+    }
+
     fun poll(): vector<directory_change> {
-        val next = snapshot_entries(this.root, this.recursive)
+        val next = snapshot_entries(this.root, this.recursive, this.detailed)
         val changes = vector<directory_change>()
+        val moved = hash_set<string>()
+        val old_names = this.detailed ? unique_paths(this.previous) : hash_map<string, string>()
+        val new_names = this.detailed ? unique_paths(next) : hash_map<string, string>()
         for (item in next) {
-            val prior = this.previous.get(item.first)
+            var prior = this.previous.get(item.first)
+            if (this.detailed && prior == null && !item.second.identity.empty()) {
+                val id = item.second.identity
+                val origin = old_names.get(id) ?: ""
+                if (!origin.empty() && !next.contains(origin) && (new_names.get(id) ?: "") == item.first) {
+                    val old = this.previous.get(origin)
+                    if (old != null && old!!.kind == item.second.kind) {
+                        prior = old
+                        discard moved.insert(origin)
+                        changes.push_back(directory_change(path(item.first), change_kind.renamed, path(origin)))
+                    }
+                }
+            }
             if (prior == null) changes.push_back(directory_change(path(item.first), change_kind.created))
             else {
-                val a = prior!!
-                val b = item.second
-                if (a.kind != b.kind || a.size != b.size || a.modified != b.modified || a.fraction != b.fraction)
-                    changes.push_back(directory_change(path(item.first), change_kind.modified))
+                val kind = snapshot_change(prior!!, item.second, this.detailed)
+                if (kind != null) changes.push_back(directory_change(path(item.first), kind!!))
             }
         }
         for (item in this.previous) {
-            if (!next.contains(item.first)) changes.push_back(directory_change(path(item.first), change_kind.removed))
+            if (!next.contains(item.first) && !moved.contains(item.first)) changes.push_back(directory_change(path(item.first), change_kind.removed))
         }
         this.previous = next
         return changes
     }
 }
+#endif

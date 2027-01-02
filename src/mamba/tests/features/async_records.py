@@ -224,7 +224,7 @@ async fun bad(): async_generator<Fixed> { yield Fixed(1) }
 import std.concurrency.coroutine
 struct Borrow(ref n: int)
 fun bad(): generator<Borrow> { val x = 1; yield Borrow(ref x) }
-""", "borrowed reference")
+""", "non-owning reference")
     run("""
 import std.concurrency.async
 import std.concurrency.coroutine

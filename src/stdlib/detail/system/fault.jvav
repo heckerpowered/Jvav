@@ -1,0 +1,40 @@
+#if target.freestanding
+namespace std.detail.system.fault
+
+// Shared with the ELF and UEFI fault emitters. Each row describes a half-open PC
+// interval, its recovery address and the permitted operation kinds.
+struct fault_site {
+    val first: uintptr
+    val limit: uintptr
+    val resume: uintptr
+    val kinds: uintptr
+}
+
+constexpr val fault_read: uintptr = 1
+constexpr val fault_write: uintptr = 2
+constexpr val fault_native: uintptr = 4
+
+// Stable return codes for the protected leaf ABI. Zero means success.
+constexpr val fault_missing: uint64 = 1
+constexpr val fault_protection: uint64 = 2
+constexpr val fault_access: uint64 = 3
+constexpr val fault_alignment: uint64 = 4
+constexpr val fault_instruction: uint64 = 5
+constexpr val fault_privileged: uint64 = 6
+constexpr val fault_divide: uint64 = 7
+constexpr val fault_break: uint64 = 8
+
+/** Look up a saved instruction address without allocating or changing the exception frame. */
+noalloc unsafe noexcept fun fault_resume(pc: uintptr, kinds: uintptr): uintptr {
+    var cursor = __link_address("__start_jvav_faults")
+    val limit = __link_address("__stop_jvav_faults")
+    unsafe {
+        while (cursor < limit) {
+            val row = cursor as view fault_site*
+            if (row.first <= pc && pc < row.limit && (row.kinds & kinds) != 0) return row.resume
+            cursor += sizeof(fault_site)
+        }
+    }
+    return 0
+}
+#endif

@@ -1,5 +1,6 @@
 namespace std.memory.resource
 
+import std.detail.optimization
 import std.math.bit
 import std.memory.pages
 import std.runtime
@@ -35,12 +36,13 @@ union slot {
     var next: slot*
 }
 
-/** Lists pages with free slots by size class. */
+/**
+ * Lists pages with free slots by size class. An empty cached page, if
+ * present, is always first. This allows trim to skip every live page.
+ */
 var available: page*[11] = {}
 
-// Detached pages have no live slots. Keep them separate from
-// partially occupied pages so trim never needs to walk the active lists.
-private var idle_small: page*[11] = {}
+private constexpr fun max_slot_size(): usize = 4096
 
 // Dedicated pages are newest first. Bound both the retained byte count
 // and the cost of finding a fit when successive requests change size.
@@ -110,10 +112,10 @@ private unsafe noexcept fun recycle_dedicated(p: page*) {
 
 private noexcept fun discard_idle_small_pages() {
     if constexpr (requires { idle_mapping_limit() }) unsafe {
-        for (var i: usize = 0; i < idle_small.length; i += 1) {
-            val p = idle_small[i]
-            if (p == null) continue
-            idle_small[i] = null
+        for (var i: usize = 0; i < available.length; i += 1) {
+            val p = available[i]
+            if (p == null || p.live != 0) continue
+            remove_page(p)
             unmap_pages(p as void*, page_bytes)
         }
     }
@@ -131,15 +133,6 @@ private unsafe noexcept fun request_pages(bytes: usize, fallible: bool): page* {
 
 private unsafe noexcept fun small_page(bucket: usize, stride: usize, fallible: bool): page* {
     unsafe {
-        if constexpr (requires { idle_mapping_limit() }) {
-            if (bucket >= idle_small.length) fastfail()
-            val p = idle_small[bucket]
-            if (p != null) {
-                idle_small[bucket] = null
-                p.recycled = null
-                return p
-            }
-        }
         val p = request_pages(page_bytes, fallible)
         if (p == null) return null
         p.bucket = bucket
@@ -181,10 +174,19 @@ private unsafe noexcept fun insert_page(p: page*) {
     unsafe {
         val bucket = p.bucket
         if (bucket >= available.length) fastfail()
-        p.previous = null
-        p.next = available[bucket]
+        val head = available[bucket]
+        // A full page becoming available must not hide an empty page
+        // from trim. Only the first page can be empty.
+        if (head != null && head.live == 0) {
+            p.previous = head
+            p.next = head.next
+            head.next = p
+        } else {
+            p.previous = null
+            p.next = head
+            available[bucket] = p
+        }
         if (p.next != null) p.next.previous = p
-        available[bucket] = p
     }
 }
 
@@ -209,7 +211,7 @@ private unsafe noexcept fun reserve_slot(bytes: usize, fallible: bool): slot* {
     } else if (bytes <= 64) {
         bucket = bytes <= 48 ? 3 : 4
         stride = bucket * 16
-    } else if (bytes <= 4096) {
+    } else if (bytes <= max_slot_size()) {
         val bits = 32 - count_leading_zeros((bytes - 1) as uint32)
         bucket = (bits - 2) as usize
         stride = (1 as usize) << bits
@@ -234,7 +236,6 @@ private unsafe noexcept fun reserve_slot(bytes: usize, fallible: bool): slot* {
             // This is the first available page in its size class.
             p.previous = null
             p.next = null
-            // A detached page has no live objects. Bypass its free list.
             p.live = 1
             if (p.capacity > 1) available[bucket] = p
             val first = (p as uintptr + sizeof(page)) as slot*
@@ -262,25 +263,39 @@ private inline noexcept fun whole_mapping(bytes: usize, alignment: usize): bool 
     } else return false
 }
 
-private unsafe noexcept fun release_slot(item: slot*) {
+private unsafe noexcept fun release_empty_page(p: page*) {
+    unsafe {
+        if constexpr (requires { idle_mapping_limit() }) {
+            val bucket = p.bucket
+            if (bucket >= available.length) fastfail()
+            val head = available[bucket]
+            if (p.bytes <= cache_limit() && (head == null || head.live != 0)) {
+                if (head != p) {
+                    if (p.capacity != 1) remove_page(p)
+                    insert_page(p)
+                }
+                // No previous slot is live. Restart at the first slot.
+                p.live = 0
+                p.recycled = null
+                return
+            }
+        }
+        if (p.capacity != 1) remove_page(p)
+        unmap_pages(p as void*, p.bytes)
+    }
+}
+
+private inline unsafe noexcept fun release_slot(item: slot*, bytes: usize) {
     unsafe {
         val p = item.owner
-        if (bucket_count == 0 || p.bucket == bucket_count) {
+        // The payload alone can rule out a slot. Smaller requests can
+        // still be dedicated when over-aligned or using fewer buckets.
+        if (bucket_count == 0 || bytes > max_slot_size() - sizeof(slot) || p.bucket == bucket_count) {
             recycle_dedicated(p)
             return
         }
         if (p.live == 1) {
-            p.live = 0
-            if (p.capacity != 1) remove_page(p)
-            if constexpr (requires { idle_mapping_limit() }) {
-                val bucket = p.bucket
-                if (bucket >= idle_small.length) fastfail()
-                if (p.bytes <= cache_limit() && idle_small[bucket] == null) {
-                    idle_small[bucket] = p
-                    return
-                }
-            }
-            unmap_pages(p as void*, p.bytes)
+            release_empty_page(p)
             return
         }
         if (p.live == p.capacity) insert_page(p)
@@ -310,6 +325,7 @@ private inline unsafe noexcept fun reserve_bytes(bytes: usize, alignment: usize,
 }
 
 /** Returns null for zero bytes, overflow or exhaustion. Alignment must still be a nonzero power of two. */
+[heap_operation("try_allocate")]
 unsafe noexcept fun try_allocate_bytes(bytes: usize, alignment: usize): void* {
     unsafe { return reserve_bytes(bytes, alignment, true) }
 }
@@ -322,6 +338,7 @@ unsafe noexcept fun try_allocate_bytes(bytes: usize, alignment: usize): void* {
  */
 struct heap {
     /** Returns idle pages to the provider. Requires serialized heap access and leaves live allocations untouched. */
+    [heap_operation("trim")]
     static noexcept fun trim() {
         if constexpr (requires { idle_mapping_limit() }) {
             if constexpr (requires { trim_idle_blocks() }) trim_idle_blocks()
@@ -336,6 +353,7 @@ struct heap {
      * **Returns** A pointer to the allocation, or `null` for zero bytes. Alignment must be a
      * nonzero power of two. Invalid alignment, overflow or allocation failure stops execution.
      */
+    [heap_operation("allocate")]
     static unsafe noexcept fun allocate(bytes: usize, alignment: usize): void* {
         unsafe {
             val address = reserve_bytes(bytes, alignment, false)
@@ -350,6 +368,7 @@ struct heap {
      * Use the original address, byte count and alignment. Release the block only once and do not
      * access it afterwards.
      */
+    [heap_operation("deallocate")]
     static unsafe noexcept fun deallocate(address: void*, bytes: usize, alignment: usize) {
         if (address == null) return
         unsafe {
@@ -361,7 +380,7 @@ struct heap {
             }
             var item = (address as uintptr - sizeof(slot)) as slot*
             if (alignment > alignof(slot)) item = *((address as uintptr - sizeof(slot*)) as slot**)
-            release_slot(item)
+            release_slot(item, bytes)
         }
     }
 }

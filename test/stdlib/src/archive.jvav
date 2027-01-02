@@ -7,6 +7,7 @@ import std.io.buffer
 import std.memory
 import std.memory.buffer
 import std.testing
+import stdlib_tests.devices
 
 [test]
 fun zip_names_limits_and_checksum() {
@@ -203,7 +204,7 @@ fun scoped_zip_reports_failures_and_never_commits_a_partial_entry() {
     val zip = zip_output_stream(sink)
     try { zip.entry("item", size: 2) { print("abc") }; fail() } catch (stream_error.invalid_size) {}
     try { zip.finish(); fail() } catch (zip_error.invalid_state) {}
-    try { zip_to(memory_buffer(54)) { entry("a", method: zip_method.stored) { print("abcdef") } }; fail() }
+    try { zip_to(limited_output(memory_buffer(54))) { entry("a", method: zip_method.stored) { print("abcdef") } }; fail() }
     catch (stream_error.write_failed) {}
     try { zip_to(memory_buffer(1024)) { entry("item", size: 4) { print("abc") } }; fail() }
     catch (stream_error.invalid_size) {}

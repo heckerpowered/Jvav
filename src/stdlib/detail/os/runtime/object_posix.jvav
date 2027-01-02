@@ -1,0 +1,18 @@
+#if target.desktop && target.posix
+namespace std.detail.native
+
+import std.memory.pages
+
+// Both bounds are multiples of the system page size. Return the unused
+// prefix and suffix before publishing the aligned mapping to the pool.
+unsafe noexcept fun map_aligned_class_page(size: usize): void* {
+    unsafe {
+        val start = map_pages(size * 2) as uintptr
+        val base = (start + size - 1) & ~(size - 1)
+        val leading = base - start
+        if (leading != 0) unmap_pages(start as void*, leading)
+        unmap_pages((base + size) as void*, size - leading)
+        return base as void*
+    }
+}
+#endif

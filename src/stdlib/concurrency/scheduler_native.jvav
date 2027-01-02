@@ -1,0 +1,13 @@
+#if !target.wasm
+namespace std.concurrency.async
+
+extern "C" {
+    fun jvav_async_open(): uintptr
+    fun jvav_async_close(id: uintptr)
+    fun jvav_async_enter(id: uintptr): uintptr
+    fun jvav_async_step(block: int): int
+    fun jvav_async_clock(callback: clock_callback)
+    fun jvav_async_wait(callback: wait_callback)
+    fun jvav_async_join_one(task: view void*): int
+}
+#endif

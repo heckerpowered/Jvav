@@ -1,4 +1,4 @@
-// jvav:target freestanding
+#if target.freestanding || target.wasm
 namespace std.concurrency.async
 
 /** Single-threaded executor for firmware and kernels. Drive it from one thread outside interrupts. */
@@ -15,3 +15,4 @@ struct executor {
     /** The maximum wait is in nanoseconds. Zero polls, uint64.max_value has no deadline. */
     static fun set_wait(callback: wait_callback) { unsafe { jvav_async_wait(callback) } }
 }
+#endif

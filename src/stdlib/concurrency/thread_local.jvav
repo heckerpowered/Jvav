@@ -1,11 +1,13 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.concurrency.thread
 
+import std.detail.optimization
 import std.concurrency.thread.device
 import std.runtime
 
 /** Each binding lasts for a synchronous call on the current native thread.
  * Nested bindings restore the previous value even when the callback throws. */
+[handle_policy("shared")]
 class thread_local<T> {
     private val key = create_key()
     ~thread_local() { destroy_key(this.key) }
@@ -25,3 +27,4 @@ class thread_local<T> {
         return action()
     }
 }
+#endif

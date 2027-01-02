@@ -1,0 +1,12 @@
+#if target.linux && target.aarch64
+namespace std.io.filesystem.device
+
+constexpr val fs_stat: usize = 79
+constexpr val fs_statx: usize = 291
+constexpr val fs_unlink: usize = 35
+constexpr val fs_mkdir: usize = 34
+constexpr val fs_rename: usize = 276
+constexpr val fs_entries: usize = 61
+constexpr val direct_flag = 65536
+constexpr val mtime_index = 11
+#endif

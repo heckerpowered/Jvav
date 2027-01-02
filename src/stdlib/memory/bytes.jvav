@@ -1,5 +1,6 @@
 namespace std.memory
 
+import std.detail.optimization
 import std.math.bit
 
 /**
@@ -8,6 +9,7 @@ import std.math.bit
  * Provide readable source bytes and writable destination bytes for the entire range. Use
  * `move_bytes` if the ranges may overlap.
  */
+[memory_operation("copy")]
 unsafe fun copy_bytes(dst: byte*, src: view byte*, count: usize) {
     for (var i: usize = 0; i < count; i += 1) {
         dst[i] = src[i]
@@ -20,6 +22,7 @@ unsafe fun copy_bytes(dst: byte*, src: view byte*, count: usize) {
  *
  * The source must be readable and the destination writable for the full count.
  */
+[memory_operation("move")]
 unsafe fun move_bytes(dst: byte*, src: view byte*, count: usize) {
     if (dst == src || count == 0) return
     unsafe { __assume(__writable(dst, count) && __readable(src, count)) }
@@ -40,6 +43,7 @@ unsafe fun move_bytes(dst: byte*, src: view byte*, count: usize) {
 }
 
 /** Sets each of the first `count` bytes at `dst` to `value`. The entire range must be writable. */
+[memory_operation("fill")]
 unsafe fun fill_bytes(dst: byte*, value: byte, count: usize) {
     for (var i: usize = 0; i < count; i += 1) {
         dst[i] = value
@@ -48,7 +52,7 @@ unsafe fun fill_bytes(dst: byte*, value: byte, count: usize) {
 
 // The native support library uses this module too. Keep the unaligned
 // loads private so its set of generic instances is independent of the caller.
-private unsafe inline fun block_at<N: int>(address: view byte*): ubitint(N) {
+private unsafe inline fun block_at<val N: int>(address: view byte*): ubitint(N) {
     var result: ubitint(N)[1] = {}
     unsafe { copy_bytes(&result[0] as void* as byte*, address, sizeof(ubitint(N))) }
     return result[0]
@@ -56,7 +60,7 @@ private unsafe inline fun block_at<N: int>(address: view byte*): ubitint(N) {
 
 // Compare one unaligned word in address order. The byte-order test is
 // constant for the target, including in cross-compiled code.
-private inline fun compare_word<N: int>(a: ubitint(N), b: ubitint(N)): int where N % 8 == 0 {
+private inline fun compare_word<val N: int>(a: ubitint(N), b: ubitint(N)): int where N % 8 == 0 {
     if (a == b) return 0
     val probe: uint16[1] = { 1 }
     unsafe {

@@ -4,7 +4,7 @@ import std.io.device
 import std.memory
 import std.system
 
-/** Borrows one contiguous byte range until the scatter operation returns. */
+/** Refers to a contiguous byte range until the scatter operation returns. */
 struct io_scatter {
     val bytes: span<view byte>
 }

@@ -1,0 +1,35 @@
+#if target.desktop || target.mobile
+namespace std.memory.pages
+
+import std.runtime
+import std.detail.os.memory.pages
+
+/** Gets the number of bytes in a page used by the heap allocator. */
+constexpr val page_bytes: usize = 65536
+/** Gets the number of size classes for small heap allocations. */
+constexpr val bucket_count: usize = 11
+/** Newly mapped anonymous pages contain only zero bytes until first written. */
+constexpr fun zero_filled_mappings(): bool = true
+
+/**
+ * Reserves a contiguous writable region of at least `bytes` bytes. Pass a positive size. Failure
+ * stops execution.
+ */
+unsafe noexcept fun map_pages(bytes: usize): void* {
+    unsafe {
+        val address = try_map_pages(bytes)
+        if (address == null) fastfail()
+        return address
+    }
+}
+
+/** Reserve pages without terminating the process on exhaustion. */
+unsafe noexcept fun try_map_pages(bytes: usize): void* {
+    unsafe { return reserve_pages(bytes) }
+}
+
+/** Release the original address and byte count after all uses end. */
+unsafe noexcept fun unmap_pages(address: void*, bytes: usize) {
+    unsafe { release_pages(address, bytes) }
+}
+#endif

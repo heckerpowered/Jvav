@@ -1,15 +1,15 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.memory.virtual
 
 import std.memory
-import std.memory.virtual.detail
+import std.detail.os.memory.virtual
 
 enum page_access { none, read_only, read_write }
 enum memory_advice { normal, sequential, random, will_need }
 enum page_error { invalid_range, unavailable, reserve_failed, commit_failed, decommit_failed, protect_failed, lock_failed, unlock_failed, advice_failed, query_failed }
 
 /** One reservation. Copies share ownership. Serialize changes and end all affected
- * borrows before decommit, protection changes or the last release. */
+ * accesses before decommit, protection changes or the last release. */
 class virtual_memory {
     private val base: uintptr
     val size: usize
@@ -65,3 +65,4 @@ class virtual_memory {
     }
     unsafe fun address(): uintptr = this.base
 }
+#endif

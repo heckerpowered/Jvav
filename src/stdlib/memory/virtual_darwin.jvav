@@ -1,6 +1,0 @@
-// jvav:target darwin
-namespace std.memory.virtual.detail
-
-using residency_byte = char
-constexpr val large_flags = 0
-constexpr val large_fd = 2 << 16 // VM_FLAGS_SUPERPAGE_SIZE_2MB

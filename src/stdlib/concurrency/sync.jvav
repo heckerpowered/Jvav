@@ -1,7 +1,8 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.concurrency.sync
 
-import std.concurrency.sync.device
+import std.detail.optimization
+import std.detail.os.concurrency.sync
 import std.time
 
 enum sync_error { creation_failed, wait_failed, invalid_count }
@@ -16,6 +17,7 @@ fun mutex(): mutex<void> = basic_mutex()
 /** Store the initial value in a new mutex. Class values keep their object identity. */
 fun mutex<T>(value: T): mutex<T> = protected_value<T>(value)
 
+[handle_policy("shared")]
 class basic_mutex {
     private val gate = native_mutex()
 
@@ -32,6 +34,7 @@ class basic_mutex {
     }
 
     /** Run a synchronous block, releasing the lock even when the block throws. */
+    [handle_policy("critical_section")]
     fun with_lock<R, F: () -> R>(action: F): R {
         this.gate.acquire()
         val guard = scoped_unlock(ref this.gate)
@@ -42,6 +45,7 @@ class basic_mutex {
 }
 
 /** Owns one acquisition. Destruction on the acquiring thread releases the mutex. */
+[handle_policy("guard")]
 struct lock_guard {
     private val owner: basic_mutex
     friend(basic_mutex) private lock_guard(owner: basic_mutex) { this.owner = owner }
@@ -52,6 +56,7 @@ struct lock_guard {
     }
 }
 
+[handle_policy("shared")]
 class protected_value<T> {
     private val gate = native_mutex()
     private mut var data: T
@@ -70,7 +75,8 @@ class protected_value<T> {
         return value_guard<T>(this, ref this.data)
     }
 
-    /** The synchronous block borrows the protected slot for this call only. */
+    /** The synchronous block can access the protected slot only during this call. */
+    [handle_policy("critical_section")]
     fun with_lock<R, F: (T) -> R>(action: F): R {
         this.gate.acquire()
         val guard = scoped_unlock(ref this.gate)
@@ -81,6 +87,7 @@ class protected_value<T> {
 }
 
 /** The reference is valid only during this acquisition. */
+[handle_policy("guard")]
 struct value_guard<T> {
     private val owner: protected_value<T>
     mut ref value: T
@@ -96,3 +103,4 @@ struct value_guard<T> {
         owner.release()
     }
 }
+#endif

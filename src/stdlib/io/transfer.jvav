@@ -1,5 +1,6 @@
 namespace std.io
 
+import std.detail.optimization
 import std.system
 import std.memory
 import std.memory.buffer
@@ -7,6 +8,7 @@ import std.io.buffer
 import std.io.device
 
 /** Reports the number of bytes accepted by a read or write, including any progress before an error. */
+[bootstrap_layout("identity")]
 struct io_result {
     /** Gets the number of bytes successfully transferred to the destination. */
     val bytes: usize
@@ -88,6 +90,7 @@ nodiscard fun read_exact<Input>(input: Input, dst: span<byte>): io_result {
  * **Returns** The number of bytes accepted and the error code. A write that accepts no remaining
  * bytes fails with `-1`.
  */
+[bootstrap_operation("indirect_write")]
 nodiscard fun write_all<Output>(output: Output, src: span<view byte>): io_result {
     var done: usize = 0
     while (done < src.length) {

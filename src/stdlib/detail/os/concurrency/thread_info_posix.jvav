@@ -1,0 +1,61 @@
+#if target.desktop && target.posix
+namespace std.concurrency.thread.device
+
+import std.concurrency.thread
+import std.system.posix.pthread
+import std.system.posix.types
+import std.system.posix.time
+import std.memory
+import std.memory.buffer
+import std.text.encoding
+import std.time
+
+private noexcept fun unused_key(value: void*) {}
+
+fun create_key(): storage_key {
+    var key: storage_key = 0
+    val status = unsafe pthread_key_create(&key, unused_key)
+    if (status != 0) throw __system_error(thread_error.unavailable, status as uintptr)
+    return key
+}
+fun destroy_key(key: storage_key) { unsafe { discard pthread_key_delete(key) } }
+fun read_key(key: storage_key): void* = unsafe pthread_getspecific(key)
+unsafe fun write_key(key: storage_key, value: void*): bool = unsafe pthread_setspecific(key, value) == 0
+
+fun current_name(): string {
+    var name: byte[64] = {}
+    unsafe {
+        val status = pthread_getname_np(pthread_self(), &name[0] as void* as char*, name.length)
+        if (status != 0) throw __system_error(thread_error.query_failed, status as uintptr)
+    }
+    var n: usize = 0
+    while (n < name.length && name[n] != 0) n += 1
+    return decode_utf8(span<byte>(name).subspan(0, n))
+}
+fun rename_current(text: string_view) {
+    if (text.size() >= 64) throw thread_error.invalid_argument
+    val data = byte[](text.size() + 1)
+    data.put(0, text.as_bytes())
+    val status = unsafe rename_worker(data.bytes.data as view void* as view char*)
+    if (status != 0) throw __system_error(thread_error.update_failed, status as uintptr)
+}
+
+fun current_schedule(): thread_schedule {
+    var policy = 0
+    var params: int[8] = {}
+    val status = unsafe pthread_getschedparam(pthread_self(), &policy, &params[0] as void*)
+    if (status != 0) throw __system_error(thread_error.query_failed, status as uintptr)
+    return thread_schedule(policy, params[0])
+}
+fun update_schedule(value: thread_schedule) {
+    var params: int[8] = {}
+    params[0] = value.priority
+    val status = unsafe pthread_setschedparam(pthread_self(), value.policy, &params[0] as void*)
+    if (status != 0) throw __system_error(thread_error.update_failed, status as uintptr)
+}
+fun thread_time(): duration {
+    var value = timespec(0, 0)
+    unsafe { if (clock_gettime(cpu_clock, &value) != 0) throw __system_error(thread_error.query_failed, (*thread_errno()) as uintptr) }
+    return checked_duration(value.tv_sec as bitint(128) * 1000000000 + value.tv_nsec)
+}
+#endif

@@ -1,4 +1,4 @@
-// jvav:target wasm
+#if target.wasm
 namespace std.system
 
 import std.io.device
@@ -24,3 +24,4 @@ fun jvav_sys_standard_output(): stream {
 fun jvav_sys_standard_error(): stream {
     unsafe { return &error_device as void* as stream }
 }
+#endif

@@ -1,4 +1,4 @@
-// jvav:target windows
+#if target.windows
 namespace std.system.windows.virtualization.detail
 
 import std.intrinsic.x86_64
@@ -83,3 +83,4 @@ private unsafe fun run_sequence(state: volatile uint64*, code: span<uint64>, phy
         return state[0x70 / 8] == exit_hlt && state[0x578 / 8] == count * 8
     }
 }
+#endif

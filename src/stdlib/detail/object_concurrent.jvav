@@ -1,6 +1,7 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.detail.native
 
+import std.detail.optimization
 import std.concurrency.atomic
 import std.memory
 import std.memory.resource
@@ -77,6 +78,7 @@ private unsafe noexcept fun borrow_digit(owner: object_header*, cell: uint8*): b
 
 // The caller holds a live reference. Zero extra owners therefore means
 // exclusive ownership on release. Acquire observes all prior decrements.
+[native_policy("inline")]
 private unsafe noexcept fun change_count<T>(owner: object_header*, cell: T*, unit: T, limit: T, adding: bool): bool {
     unsafe {
         var value = __atomic_load(cell, memory_order.acquire)
@@ -99,6 +101,7 @@ private unsafe noexcept fun change_count<T>(owner: object_header*, cell: T*, uni
     }
 }
 
+[native_policy("inline")]
 unsafe noexcept fun change_shared(owner: object_header*, adding: bool): bool {
     if (owner == null) return false
     unsafe {
@@ -252,3 +255,4 @@ unsafe noexcept fun merge_owners(log: ownership_log*) {
         heap.deallocate(input as void*, bytes, alignof(merge_group))
     }
 }
+#endif

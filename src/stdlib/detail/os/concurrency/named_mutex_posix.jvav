@@ -1,0 +1,83 @@
+#if target.desktop && target.posix
+namespace std.detail.os.concurrency.sync
+
+import std.concurrency.sync
+import std.concurrency.thread
+import std.io
+import std.io.filesystem.device
+import std.memory
+import std.memory.buffer
+import std.runtime
+import std.system.posix
+import std.system.posix.fcntl
+import std.system.posix.unistd
+import std.time
+
+// Every open must refer to the same inode, including while waiters sleep.
+// Leave the empty private lock file in place even after the last close.
+private fun open_lock(encoded: string): int {
+    unsafe {
+        val uid = geteuid()
+        val path = format("/tmp/.jvav-mutex-", uid, "-", encoded)
+        val name = byte[](path.size() + 1)
+        name.put(0, path.as_bytes())
+        val flags = O_RDWR | O_CREAT | O_CLOEXEC | O_NONBLOCK | fs_link_flag as int
+        val fd = open(name.bytes.data as view void* as view char*, flags, 0x180)
+        if (fd < 0) throw sync_error.creation_failed
+        var record: uint64[32] = {}
+        val base = &record[0] as uintptr
+        if (__syscall3(fstat_number, fd as uintptr, base, 0) == 0) {
+            val mode = *((base + stat_mode_offset) as uint16*)
+            val owner = *((base + lock_uid_offset) as uint32*)
+            if ((mode & 0xf03f) == 0x8000 && owner == uid) return fd
+        }
+        discard close(fd)
+        throw sync_error.creation_failed
+    }
+}
+
+class native_named_mutex {
+    // flock protects independent opens. A local gate serializes threads
+    // sharing one open file description, which the OS sees as one owner.
+    private val gate = native_mutex()
+    private var fd = -1
+    val abandoned: bool? get() = null
+
+    native_named_mutex(encoded: string) { this.fd = open_lock(encoded) }
+    ~native_named_mutex() { unsafe { if (this.fd >= 0) discard close(this.fd) } }
+
+    private fun lock_file(operation: int): int {
+        unsafe {
+            var status = file_lock(this.fd, operation)
+            while (status == 4) status = file_lock(this.fd, operation)
+            return status
+        }
+    }
+
+    fun acquire(ns: int64): bool {
+        val start = instant.now()
+        if (ns < 0) this.gate.acquire()
+        else if (!this.gate.try_acquire(ns)) return false
+        while (true) {
+            val status = this.lock_file(ns < 0 ? 2 : 6) // LOCK_EX, optionally LOCK_NB
+            if (status == 0) return true
+            if (status != lock_contention || ns < 0) {
+                this.gate.release()
+                throw sync_error.wait_failed
+            }
+            val remaining = ns - start.elapsed().nanoseconds
+            if (remaining <= 0) {
+                this.gate.release()
+                return false
+            }
+            // flock has no timed wait. Only bounded contenders use polling.
+            thread.current.sleep(nanoseconds(remaining < 1000000 ? remaining : 1000000))
+        }
+    }
+
+    fun release() {
+        if (this.lock_file(8) != 0) fastfail() // LOCK_UN
+        this.gate.release()
+    }
+}
+#endif

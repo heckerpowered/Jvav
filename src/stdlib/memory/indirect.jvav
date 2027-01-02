@@ -8,8 +8,8 @@ struct indirect_slot<T>(var value: T)
 
 /**
  * Owns one separately stored value. A copy constructs a new value in
- * independent storage, and a move transfers the allocation. Borrowing
- * through this object requires the owner to remain alive.
+ * independent storage, and a move transfers the allocation. Keep the owner
+ * alive while using references obtained through this object.
  */
 struct indirect<T> {
     private val slot: indirect_slot<T>*

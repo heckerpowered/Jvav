@@ -1,0 +1,60 @@
+#if target.windows
+namespace std.io.filesystem.device
+
+import std.io.filesystem
+import std.memory.buffer
+import std.system.windows.fileapi
+import std.system.windows.synchapi
+import std.system.windows.winternl
+
+fun entry_time(base: uintptr, name: byte[], info: file_info, detailed: bool = false): entry_snapshot {
+    val handle = native_open(base, name, fs_access.metadata)
+    var io: uint64[2] = {}
+    var data: uint64[5] = {}
+    var identity: uint64[3] = {}
+    var standard: uint64[3] = {}
+    var has_id = false
+    var has_standard = false
+    unsafe {
+        val status = NtQueryInformationFile(handle, &io[0] as void*, &data[0] as void*, 40, 4)
+        if (detailed && status >= 0) {
+            // FileIdInformation includes the volume serial and full 128-bit file ID.
+            has_id = NtQueryInformationFile(handle, &io[0] as void*, &identity[0] as void*, 24, 59) >= 0
+            has_standard = NtQueryInformationFile(handle, &io[0] as void*, &standard[0] as void*, 24, 5) >= 0
+        }
+        discard native_close(handle)
+        check_nt(status)
+    }
+    if (!detailed) return entry_snapshot(info.kind, info.size, data[2], data[3])
+    val id = has_id ? watch_identity(identity[0], identity[1], identity[2], data[0], 0) : ""
+    val size = has_standard && info.kind == file_kind.regular ? standard[1] : info.size
+    return entry_snapshot(info.kind, size, data[2], 0, id, data[4] & 0xffffffff, 0, has_standard ? standard[2] & 0xffffffff : 0)
+}
+class directory_notifications {
+    private var handle: uintptr = uintptr.max_value
+
+    directory_notifications(root: uintptr, recursive: bool) {
+        unsafe {
+            val count = GetFinalPathNameByHandleW(root, null, 0, 0)
+            if (count == 0) throw file_error.open_failed
+            val buffer = byte[](count as usize * 2)
+            val name = buffer.writable.data as void* as char16*
+            val n = GetFinalPathNameByHandleW(root, name, count, 0)
+            if (n == 0 || n >= count) throw file_error.open_failed
+            this.handle = FindFirstChangeNotificationW(name, recursive ? 1 : 0, 0x5f)
+            if (this.handle == uintptr.max_value) throw file_error.open_failed
+        }
+    }
+    ~directory_notifications() {
+        unsafe { if (this.handle != uintptr.max_value) discard FindCloseChangeNotification(this.handle) }
+    }
+    fun needs_entries(): bool = false
+    fun track(item: directory_entry) {}
+    fun wait(timeout_ms: int): bool {
+        val status = unsafe WaitForSingleObject(this.handle, timeout_ms < 0 ? uint32.max_value : timeout_ms as uint32)
+        if (status == 258) return false
+        if (status != 0) throw file_error.read_failed
+        return true
+    }
+}
+#endif

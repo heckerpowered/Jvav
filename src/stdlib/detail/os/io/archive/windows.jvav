@@ -1,0 +1,22 @@
+#if target.windows
+namespace std.detail.os.io.archive
+
+import std.io.archive
+import std.io.filesystem.device
+import std.system.windows.winternl
+
+fun zip_metadata(handle: uintptr): zip_attributes {
+    var io: uint64[2] = {}
+    var info: int64[5] = {}
+    unsafe { check_nt(NtQueryInformationFile(handle, &io[0] as void*, &info[0] as void*, 40, 4)) }
+    return zip_attributes(info[2] / 10000000 - 11644473600, -1)
+}
+
+fun zip_restore(handle: uintptr, modified: int64, permissions: int) {
+    if (modified < 0) return
+    var io: uint64[2] = {}
+    var info: int64[5] = {}
+    info[2] = (modified + 11644473600) * 10000000
+    unsafe { check_nt(NtSetInformationFile(handle, &io[0] as void*, &info[0] as void*, 40, 4)) }
+}
+#endif

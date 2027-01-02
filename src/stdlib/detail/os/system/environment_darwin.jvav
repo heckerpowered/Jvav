@@ -1,0 +1,77 @@
+#if target.darwin
+namespace std.system.host
+
+import std.system
+import std.memory
+import std.memory.buffer
+import std.system.posix.unistd
+import std.system.posix.string
+import std.system.posix.time
+
+constexpr val cpu_query = 58
+constexpr val boot_clock = CLOCK_MONOTONIC
+fun host_os(): operating_system = operating_system.macos
+fun application_data_path(): string = home_path() + "/Library/Application Support"
+
+extern "C" import "libSystem.dylib!_NSGetExecutablePath" fun _NSGetExecutablePath(buffer: char*, length: uint32*): int
+fun program_path(): string {
+    var local: byte[1024] = {}
+    var length = local.length as uint32
+    unsafe {
+        val buffer = &local[0] as void* as char*
+        if (_NSGetExecutablePath(buffer, &length) == 0) return copy_native(buffer)
+        if (length <= local.length) throw environment_error.unavailable
+        val data = byte[](length as usize)
+        val p = data.writable.data as void* as char*
+        if (_NSGetExecutablePath(p, &length) != 0) throw environment_error.unavailable
+        return copy_native(p)
+    }
+}
+
+// Attribute groups from <sys/attr.h>. getattrlist packs the requested
+// fields in bitmap order following a four-byte total length.
+struct directory_query(var count: uint16, var reserved: uint16, var common: uint32, var volume: uint32, var directory: uint32, var file: uint32, var fork: uint32)
+struct directory_identity(var size: uint32, var device: uint32, var inode: uint64)
+struct directory_result {
+    var identity = directory_identity(0, 0, 0)
+    var offset: int = 0
+    var length: uint32 = 0
+    var text: byte[1024] = {}
+}
+
+fun directory_from_attributes(): string? {
+    constexpr {
+        assert(sizeof(directory_query) == 24)
+        assert(sizeof(directory_identity) == 16)
+        assert(sizeof(directory_result) == 1048)
+    }
+    constexpr val identity: uint32 = 0x00000002 | 0x02000000 // ATTR_CMN_DEVID and ATTR_CMN_FILEID
+    constexpr val full_path: uint32 = 0x08000000
+    constexpr val report_size: uint32 = 4
+    constexpr val no_follow: uint32 = 1
+    var request = directory_query(5, 0, identity | full_path, 0, 0, 0, 0)
+    var result = directory_result()
+    unsafe {
+        if (getattrlist(c".", &request as void*, &result as void*, sizeof(directory_result), report_size) != 0) return null
+        // The offset is relative to the attrreference, not the buffer.
+        val size = result.identity.size as usize
+        val length = result.length as usize
+        if (size < 24 || size > sizeof(directory_result) || result.offset != 8 || length < 2 || length > size - 24) return null
+        val last = length - 1
+        val bytes = span<view byte>(result.text)
+        if (last >= bytes.length) return null
+        if (bytes[0] != '/' || bytes[last] != '\0') return null
+
+        // A removed directory can retain its old name, even after the
+        // name is reused. Check that the path still names this directory.
+        val path = bytes.data as view void* as view char*
+        if (memchr(path as view void*, 0, last) != null) return null
+        request.common = identity
+        var found = directory_identity(0, 0, 0)
+        if (getattrlist(path, &request as void*, &found as void*, sizeof(directory_identity), report_size | no_follow) != 0) return null
+        if (found.size as usize != sizeof(directory_identity) || found.device == 0 || found.inode == 0) return null
+        if (found.device != result.identity.device || found.inode != result.identity.inode) return null
+        return copy_native(path)
+    }
+}
+#endif

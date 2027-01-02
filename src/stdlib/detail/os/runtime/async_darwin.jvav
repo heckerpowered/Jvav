@@ -1,0 +1,178 @@
+#if target.darwin
+namespace std.detail.native
+
+import std.runtime
+
+extern "C" {
+    fun clock_gettime_nsec_np(clock: uint32): uint64
+    fun usleep(microseconds: uint32): int
+}
+
+unsafe noexcept fun async_clock(): uint64 {
+    unsafe { return clock_gettime_nsec_np(6) }
+}
+
+unsafe noexcept fun async_pause(ns: uint64) {
+    unsafe {
+        if (ns >= 999999000) discard usleep(999999)
+        else discard usleep(((ns + 999) / 1000) as uint32)
+    }
+}
+
+// kevent64_s has the same layout on both supported Darwin architectures.
+struct queue_event {
+    var ident: uint64
+    var filter: int16
+    var flags: uint16
+    var notes: uint32
+    var data: int64
+    var key: uint64
+    var ext0: uint64
+    var ext1: uint64
+}
+
+struct event_timeout(var seconds: int64, var nanoseconds: int64)
+
+extern "C" {
+    fun kqueue(): int
+    fun kevent64(queue: int, changes: queue_event*, count: int, events: queue_event*, capacity: int, flags: uint32, timeout: event_timeout*): int
+    fun fcntl(fd: int, command: int, ...): int
+    fun close(fd: int): int
+    fun __error(): int*
+}
+
+private var queue: int = -1
+
+// Only the event thread drains the queue. Read ready notes together but
+// dispatch one per scheduler step so timers and resumptions still get a turn.
+// A cancelled registration leaves a stale generation key, never an owner.
+private var ready_events: queue_event[8] = {}
+private var next_ready: usize = 0
+private var ready_count: usize = 0
+
+// A pool job posts once and cannot withdraw its notification. Only the
+// event thread changes this table. Each slot holds the current job key,
+// or the one-based next free slot while its EV_CLEAR note is idle.
+private var job_slots: uintptr[256] = {}
+private var free_slot: usize = 0
+private var allocated_slots: usize = 0
+
+unsafe noexcept fun close_reactor() {
+    unsafe { if (queue >= 0) discard close(queue) }
+    queue = -1
+    free_slot = 0
+    allocated_slots = 0
+    next_ready = 0
+    ready_count = 0
+}
+
+private unsafe noexcept fun change_watch(source: uintptr, key: uintptr, flags: uint16, kind: int): watch_status {
+    unsafe {
+        // EVFILT_PROC, NOTE_EXIT
+        var change = queue_event(source, -5, flags, 0x80000000, 0, key, 0, 0)
+        if (kind == 1) change = queue_event(source, -10, flags, 0, 0, key, 0, 0) // EVFILT_USER
+        if (kind == 2 || kind == 3) change = queue_event(source, kind == 2 ? -1 : -2, flags, 0, 0, key, 0, 0) // EVFILT_READ / EVFILT_WRITE
+        var status = kevent64(queue, &change, 1, null, 0, 0, null)
+        while (status < 0 && *__error() == 4) status = kevent64(queue, &change, 1, null, 0, 0, null)
+        if (status == 0) return watch_status.registered
+        // EVFILT_PROC can report ESRCH while an exiting child is no
+        // longer observable by kqueue but not yet reapable by waitpid.
+        if (kind == 0 && flags == 0x11 && *__error() == 3) return watch_status.exiting
+        return watch_status.failed
+    }
+}
+
+// Reserve the last job_slots.length notification IDs for the reusable
+// notes. The managed dispatcher still receives a fresh key for every job.
+private unsafe noexcept fun register_job(key: uintptr, registration: uintptr*): watch_status {
+    unsafe {
+        if (free_slot != 0) {
+            val slot = free_slot - 1
+            if (slot >= job_slots.length) fastfail()
+            free_slot = job_slots[slot]
+            job_slots[slot] = key
+            *registration = uintptr.max_value - slot
+            return watch_status.registered
+        }
+        val slot = allocated_slots
+        if (slot >= job_slots.length) {
+            *registration = key
+            return change_watch(key, key, 0x11, 1) // EV_ADD | EV_ONESHOT
+        }
+        val id = uintptr.max_value - slot
+        val status = change_watch(id, id, 0x21, 1) // EV_ADD | EV_CLEAR
+        if (status != watch_status.registered) return status
+        job_slots[slot] = key
+        allocated_slots += 1
+        *registration = id
+        return status
+    }
+}
+
+private inline noexcept fun delivery_key(id: uintptr): uintptr {
+    val slot = uintptr.max_value - id
+    if (slot < job_slots.length) return job_slots[slot]
+    return id
+}
+
+unsafe noexcept fun register_watch(source: uintptr, key: uintptr, registration: uintptr*, kind: int): watch_status {
+    unsafe {
+        if (key > uintptr.max_value - job_slots.length) return watch_status.failed
+        if (queue < 0) {
+            queue = kqueue()
+            if (queue < 0 || fcntl(queue, 2, 1) < 0) return watch_status.failed
+        }
+        if (kind == 4) return register_job(key, registration)
+        *registration = kind == 1 ? key : source
+        return change_watch(*registration, key, 0x11, kind) // EV_ADD | EV_ONESHOT
+    }
+}
+
+unsafe noexcept fun unregister_watch(registration: uintptr, kind: int, delivered: bool) {
+    if (kind == 4) {
+        val slot = uintptr.max_value - registration
+        if (slot < job_slots.length) {
+            if (!delivered) fastfail()
+            job_slots[slot] = free_slot
+            free_slot = slot + 1
+        }
+        return
+    }
+    // A delivered EV_ONESHOT is already gone. Only early removal needs EV_DELETE.
+    unsafe { if (!delivered) discard change_watch(registration, 0, 2, kind) }
+}
+
+unsafe noexcept fun wait_event(delay: uint64): uintptr {
+    unsafe {
+        if (next_ready < ready_count) {
+            val index = next_ready
+            if (index >= ready_events.length) fastfail()
+            next_ready += 1
+            return delivery_key(ready_events[index].key)
+        }
+        var timeout = event_timeout((delay / 1000000000) as int64, (delay % 1000000000) as int64)
+        var limit: event_timeout* = null
+        if (delay != 0 && delay != uint64.max_value) limit = &timeout
+        // A zero delay polls existing events without scheduling a timer (KEVENT_FLAG_IMMEDIATE).
+        val flags: uint32 = delay == 0 ? 1 : 0
+        val count = kevent64(queue, null, 0, &ready_events[0], ready_events.length as int, flags, limit)
+        if (count < 0 && *__error() != 4) fastfail()
+        if (count <= 0) return 0
+        if (count > 1) {
+            ready_count = count as usize
+            next_ready = 1
+        }
+        return delivery_key(ready_events[0].key)
+    }
+}
+
+// The executor keeps the queue open until it consumes this note or joins the worker.
+unsafe noexcept fun post_worker(key: uintptr) {
+    unsafe {
+        var change = queue_event(key, -10, 0, 0x01000000, 0, key, 0, 0) // NOTE_TRIGGER
+        var status = kevent64(queue, &change, 1, null, 0, 0, null)
+        while (status < 0 && *__error() == 4) status = kevent64(queue, &change, 1, null, 0, 0, null)
+        if (status != 0) fastfail()
+    }
+}
+#endif

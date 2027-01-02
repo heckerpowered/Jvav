@@ -1,7 +1,10 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.memory.pages
 
 import std.concurrency.atomic
+
+/** Maximum bytes the serialized heap may retain in one idle mapping, including its metadata. */
+constexpr fun idle_mapping_limit(): usize = 2097152
 
 // Linear allocators on separate threads can grow and release independently
 // of the serialized heap. Only the thread taking a slot may inspect the
@@ -49,3 +52,4 @@ noexcept fun trim_idle_blocks() {
         }
     }
 }
+#endif

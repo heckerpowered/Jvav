@@ -1,4 +1,0 @@
-// jvav:target linux
-namespace std.system.host
-
-extern "C" import "libc.so.6!getpwuid_r" fun account_by_id(uid: uint32, record: void*, data: byte*, capacity: usize, result: void**): int

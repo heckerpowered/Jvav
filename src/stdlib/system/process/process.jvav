@@ -1,13 +1,15 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.system.process
 
-import std.system.process.device
+import std.detail.optimization
+import std.detail.os.system.process
 import std.collections
 import std.concurrency.async
 import std.concurrency.completion
 import std.memory.buffer
 import std.time
 
+[bootstrap_status("process")]
 enum process_error { invalid_argument, start_failed, wait_failed, still_running, kill_failed, pipe_failed, invalid_encoding, output_too_large, not_found, access_denied, query_failed, exit_code_unavailable }
 /** Native I/O byte counters. The accounting boundary depends on the host. */
 struct process_io(val read_bytes: uint64, val written_bytes: uint64)
@@ -16,26 +18,53 @@ struct process_limits(val open_files: resource_limit?, val stack_bytes: resource
 
 enum redirect { inherit, pipe, null_device }
 
-/** A signal termination on POSIX has exit_code 128 + signal. */
+enum process_termination { exited, signaled, unavailable }
+
+/** Inspect termination before interpreting exit_code. POSIX signals retain
+ * their number even when a normal exit has the same shell status. */
 class process_result {
     private val code: int?
-    process_result(exit_code: int) { this.code = exit_code }
-    friend(process) private process_result() { this.code = null }
+    val signal_number: int?
+    val termination: process_termination get() {
+        if (this.signal_number != null) return process_termination.signaled
+        return this.code == null ? process_termination.unavailable : process_termination.exited
+    }
+    process_result(exit_code: int) {
+        this.code = exit_code
+        this.signal_number = null
+    }
+    friend(native_child) private process_result(number: int, signaled: bool) {
+        this.code = signaled ? 128 + number : number
+        this.signal_number = signaled ? number : null
+    }
+    friend(process) private process_result() {
+        this.code = null
+        this.signal_number = null
+    }
 
     val has_exit_code: bool get() = this.code != null
     val exit_code: int get() {
         if (this.code == null) throw process_error.exit_code_unavailable
         return this.code!!
     }
+    [bootstrap_operation("identity")]
     val success: bool get() = this.exit_code == 0
 }
 
 /** Streams are captured independently as bytes. Text access requires valid UTF-8. */
 class process_output {
-    val exit_code: int
+    val result: process_result
+    val exit_code: int get() = this.result.exit_code
     val stdout_bytes: byte[]
     val stderr_bytes: byte[]
+    process_output(exit_code: int, stdout_bytes: byte[], stderr_bytes: byte[]) : this(process_result(exit_code), stdout_bytes, stderr_bytes)
+    process_output(result: process_result, stdout_bytes: byte[], stderr_bytes: byte[]) {
+        this.result = result
+        this.stdout_bytes = stdout_bytes
+        this.stderr_bytes = stderr_bytes
+    }
 
+    [bootstrap_operation("identity")]
     val success: bool get() = this.exit_code == 0
     val stdout: string get() = process_text(this.stdout_bytes)
     val stderr: string get() = process_text(this.stderr_bytes)
@@ -43,11 +72,12 @@ class process_output {
 
 private fun checked_text(value: string_view): string {
     for (var i: usize = 0; i < value.size(); i += 1)
-        if (value[i] == 0) throw process_error.invalid_argument
+        if (value[i] == '\0') throw process_error.invalid_argument
     return string(value)
 }
 
 /** Reusable launch settings. The program and each argument are separate strings, with no shell expansion. */
+[bootstrap_operation("checked command")]
 class command {
     val program: string
     private val arguments = vector<string>()
@@ -60,6 +90,7 @@ class command {
         this.program = checked_text(program)
     }
 
+    [bootstrap_operation("checked arg")]
     fun arg(value: string_view): command {
         this.arguments.push_back(checked_text(value))
         return this
@@ -72,7 +103,7 @@ class command {
 
     /** Override one inherited variable for this child only. Later values take precedence. */
     fun env(name: string_view, value: string_view): command {
-        for (var i: usize = 0; i < name.size(); i += 1) if (name[i] == 61) throw process_error.invalid_argument
+        for (var i: usize = 0; i < name.size(); i += 1) if (name[i] == '=') throw process_error.invalid_argument
         if (name.empty()) throw process_error.invalid_argument
         val key = checked_text(name)
         val text = checked_text(value)
@@ -95,6 +126,7 @@ class command {
     }
 
     /** Wait for completion with inherited streams. A nonzero exit is a result. */
+    [bootstrap_operation("checked run")]
     fun run(): process_result = this.spawn().wait()
     fun run_async(): awaitable<process_result> = this.spawn().wait_async()
 
@@ -108,7 +140,7 @@ class command {
             if (out_ready) discard out.receive(child.stdout)
             if (err_ready) discard err.receive(child.stderr)
         }
-        return process_output(child.wait().exit_code, out.finish(), err.finish())
+        return process_output(child.wait(), out.finish(), err.finish())
     }
 }
 
@@ -231,6 +263,7 @@ class process {
     }
 
     static fun start<T...>(program: string_view, args: T...): process = invocation(program, args...).spawn()
+    [bootstrap_operation("checked run")]
     static fun run<T...>(program: string_view, args: T...): process_result = invocation(program, args...).run()
     static fun run_async<T...>(program: string_view, args: T...): awaitable<process_result> = invocation(program, args...).run_async()
     static fun output<T...>(program: string_view, args: T...): process_output = invocation(program, args...).output()
@@ -256,9 +289,8 @@ class process {
             return true
         }
         val child = this.child!!
-        val code = child.status(block)
-        if (code == null) return false
-        this.result = process_result(code!!)
+        val status = child.status(block) ?: return false
+        this.result = status
         notify_exit(child.wait_source)
         return true
     }
@@ -384,3 +416,4 @@ class process_group {
         }
     }
 }
+#endif

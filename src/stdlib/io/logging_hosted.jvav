@@ -1,4 +1,4 @@
-// jvav:target hosted
+#if target.hosted
 namespace std.io.logging
 
 import std.system
@@ -13,3 +13,4 @@ val default_log.info: log_destination = standard_logger.info
 val default_log.warning: log_destination = standard_logger.warning
 val default_log.error: log_destination = standard_logger.error
 val default_log.fatal: log_destination = standard_logger.fatal
+#endif

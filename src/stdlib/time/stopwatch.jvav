@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop || target.wasm
 namespace std.time
 
 /** A shared stopwatch, initially stopped. Calling start or stop twice has no extra effect. */
@@ -43,3 +43,4 @@ class stopwatch {
         this.accumulated = nanoseconds(0)
     }
 }
+#endif

@@ -1,7 +1,7 @@
 namespace std.concurrency.atomic.representation
 
 // A cell can require stronger alignment than the value it represents.
-using unsigned_word<Bytes: usize> = void
+using unsigned_word<val Bytes: usize> = void
 using unsigned_word<1> = uint8
 using unsigned_word<2> = uint16
 using unsigned_word<4> = uint32

@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.concurrency.thread.device
 
 import std.concurrency.async
@@ -113,3 +113,4 @@ fun prepare_worker<T, F>(state: thread_action<F>): coroutine<T> {
     yield
     return action()
 }
+#endif

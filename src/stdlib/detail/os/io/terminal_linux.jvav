@@ -1,0 +1,16 @@
+#if target.linux
+namespace std.io.terminal.device
+
+import std.memory
+
+constexpr val get_size: uint64 = 0x5413
+constexpr val set_settings: uint64 = 0x5402
+
+// Linux kernel termios has 32-bit flags and VTIME/VMIN at bytes 22 and 23.
+fun immediate(data: span<uint64>, echo: bool) {
+    if (data.length < 9) return
+    data[1] &= ~(10 as uint64 << 32)
+    if (echo) data[1] |= 8 as uint64 << 32
+    data[2] = (data[2] & ~(65535 as uint64 << 48)) | (1 as uint64 << 56)
+}
+#endif

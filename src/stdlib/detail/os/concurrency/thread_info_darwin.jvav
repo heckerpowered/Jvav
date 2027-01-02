@@ -1,0 +1,31 @@
+#if target.darwin
+namespace std.concurrency.thread.device
+
+import std.system.posix.pthread
+import std.concurrency.thread
+
+using storage_key = uint64
+constexpr val cpu_clock: uint32 = 16
+unsafe fun rename_worker(name: view char*): int = unsafe pthread_setname_np(name)
+fun current_stack_size(): usize = unsafe pthread_get_stacksize_np(pthread_self())
+fun read_affinity(): thread_affinity { throw thread_error.unavailable }
+fun write_affinity(value: thread_affinity) { throw thread_error.unavailable }
+
+fun read_qos(): uint32 = unsafe qos_class_self()
+fun write_qos(value: uint32) {
+    val status = unsafe pthread_set_qos_class_self_np(value, 0)
+    if (status != 0) throw __system_error(thread_error.update_failed, status as uintptr)
+}
+
+fun current_qos(): thread_qos {
+    val native = read_qos()
+    if (native == 0x21 || native == 0x19) return .performance
+    if (native == 0x11 || native == 9) return .efficiency
+    return .automatic
+}
+fun apply_qos(value: thread_qos) {
+    if (value == thread_qos.performance) write_qos(0x19)
+    else if (value == thread_qos.efficiency) write_qos(0x11)
+    else write_qos(0x15)
+}
+#endif

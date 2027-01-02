@@ -76,14 +76,14 @@ import std.concurrency.sync
 import std.time
 enum failure { expected }
 fun work() { throw failure.expected }
-fun write(c: mutex<int>) {
+fun update_count(c: mutex<int>) {
     var g = c.lock()
     g.value += 5
     if (c.try_lock() != null) throw failure.expected
 }
 fun main(): int {
     val c = mutex(10)
-    write(c)
+    update_count(c)
     try {
         c.with_lock { n -> n += 1; work() }
         return 1
@@ -211,7 +211,7 @@ fun main() {
         discard w.join()
     }
 }
-""", "cannot capture borrowed parameter")
+""", "cannot capture parameter")
 
     reject("""
 import std.concurrency.sync

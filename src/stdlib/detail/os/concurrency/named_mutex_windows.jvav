@@ -1,0 +1,48 @@
+#if target.windows
+namespace std.detail.os.concurrency.sync
+
+import std.concurrency.sync
+import std.memory
+import std.memory.buffer
+import std.runtime
+import std.system.windows.handleapi
+import std.system.windows.synchapi
+
+class native_named_mutex {
+    private var handle: uintptr = 0
+    private mut var recovered = false
+    val abandoned: bool? get() = this.recovered
+
+    native_named_mutex(encoded: string) {
+        val name = "Local\\Jvav.Mutex." + encoded
+        val wide = byte[](name.size() * 2 + 2)
+        for (var i: usize = 0; i < name.size(); i += 1) wide.writable[i * 2] = name[i]
+        unsafe { this.handle = CreateMutexW(null, 0, wide.bytes.data as view void* as view char16*) }
+        if (this.handle == 0) throw sync_error.creation_failed
+    }
+
+    ~native_named_mutex() {
+        unsafe { if (this.handle != 0) discard CloseHandle(this.handle) }
+    }
+
+    fun acquire(ns: int64): bool {
+        var ms: uint64 = ns < 0 ? 0 : (ns as uint64 + 999999) / 1000000
+        while (true) {
+            // Reserve INFINITE for lock(). Split very long finite waits.
+            val chunk: uint32 = ns < 0 ? uint32.max_value : (ms >= uint32.max_value as uint64 ? 0xfffffffe : ms as uint32)
+            unsafe {
+                val status = WaitForSingleObject(this.handle, chunk)
+                if (status == 0 || status == 0x80) {
+                    this.recovered = status == 0x80
+                    return true
+                }
+                if (status != 258 || ns < 0) throw sync_error.wait_failed
+            }
+            ms -= chunk as uint64
+            if (ms == 0) return false
+        }
+    }
+
+    fun release() { unsafe { if (ReleaseMutex(this.handle) == 0) fastfail() } }
+}
+#endif

@@ -1,4 +1,4 @@
-// jvav:target hosted
+#if target.hosted
 namespace std.io.archive
 
 import std.cryptography.primitives.random
@@ -7,3 +7,4 @@ import std.memory
 fun zip_salt(dst: span<byte>) {
     if (!secure_random(dst)) throw zip_error.random_failed
 }
+#endif

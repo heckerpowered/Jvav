@@ -1,15 +1,20 @@
 namespace std.memory.buffer
 
+import std.detail.optimization
 import std.memory
 import std.text.encoding
 
-/** Borrows all elements for reading. Retain the array while using the span. */
+/** Returns a read-only view of all elements. Retain the array while using the span. */
+[bootstrap_operation("identity")]
 inline val byte[].bytes: span<view byte> = span<view byte>(this)
 
-/** Borrows all elements for writing. Aliases of the array observe the writes. */
+/** Returns a writable view of all elements. Aliases of the array observe the writes. */
+[bootstrap_operation("identity")]
 inline val byte[].writable: span<byte> = span<byte>(this)
 
 /** Returns the full byte count as a platform-sized unsigned integer. */
+[storage_operation("array_length")]
+[bootstrap_operation("load 0")]
 inline fun byte[].size(): usize = this.bytes.length
 
 /** Fills the shared array with zeros without changing its length. */

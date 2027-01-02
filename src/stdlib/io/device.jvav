@@ -1,4 +1,4 @@
-// jvav:target hosted
+#if target.hosted
 namespace std.io.device
 
 import std.system
@@ -31,7 +31,7 @@ inline fun __stream_lock_word(channel: stream): uint32* {
 }
 
 /**
- * Returns the stream's borrowed buffer pointer, or a null pointer if unbuffered. Hold the stream
+ * Returns the stream's buffer pointer, or a null pointer if unbuffered. Hold the stream
  * lock while using the buffer.
  */
 fun __stream_buffer(channel: stream): byte* {
@@ -41,7 +41,7 @@ fun __stream_buffer(channel: stream): byte* {
 }
 
 /**
- * Borrows the output buffer while the caller holds the stream lock. Returns an empty span if no
+ * Returns a view of the output buffer valid while the caller holds the stream lock. Returns an empty span if no
  * buffer is available.
  */
 unsafe fun __stream_output_buffer(channel: stream): span<byte> {
@@ -82,3 +82,4 @@ unsafe fun __stream_set_size(channel: stream, size: usize) unsafe requires __exc
 unsafe fun __stream_set_cursor(channel: stream, cursor: usize) unsafe requires __exclusive(channel) {
     if (channel == stream.input) input_cursor = cursor
 }
+#endif

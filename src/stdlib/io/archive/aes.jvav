@@ -1,4 +1,4 @@
-// jvav:target non_wasm
+#if !target.wasm
 namespace std.io.archive
 
 import std.cryptography
@@ -16,70 +16,8 @@ fun zip_password(password: string?): secret_bytes? {
     return secret_bytes.from_utf8(password)
 }
 
-struct zip_mac {
-    private var inner: legacy_sha1
-    private var outer: legacy_sha1
-
-    zip_mac(key: span<view byte>) {
-        this.inner = legacy_sha1()
-        this.outer = legacy_sha1()
-        var pad: byte[64] = {}
-        val bytes = span<byte>(pad)
-        if (key.length > 64) {
-            var hash = legacy_sha1()
-            hash.finish(bytes, key)
-        } else {
-            for (var i: usize = 0; i < key.length; i += 1) bytes[i] = key[i]
-        }
-        for (var i: usize = 0; i < 64; i += 1) bytes[i] ^= 0x36
-        this.inner.block(span<view byte>(pad))
-        for (var i: usize = 0; i < 64; i += 1) bytes[i] ^= 0x36 ^ 0x5c
-        this.outer.block(span<view byte>(pad))
-        secure_zero(bytes)
-    }
-
-    view fun digest(dst: span<byte>, data: span<view byte>) {
-        var tag: byte[20] = {}
-        var first = this.inner
-        var last = this.outer
-        first.finish(span<byte>(tag), data)
-        last.finish(dst, span<view byte>(tag))
-        secure_zero(span<byte>(tag))
-    }
-
-    mut fun block(data: span<view byte>) { this.inner.block(data) }
-
-    mut fun clear() {
-        this.inner.clear()
-        this.outer.clear()
-    }
-}
-
-// PBKDF2-HMAC-SHA1, 1000 iterations fixed by the ZIP format. The result
-// contains two equally sized keys followed by the two verifier bytes.
-private fun derive(password: secret_bytes, salt: span<view byte>, size: usize): secret_bytes {
-    val result = secret_bytes.create(size * 2 + 2)
-    val dst = result.writable
-    var mac = zip_mac(password.bytes)
-    var seed: byte[20] = {}
-    var block: byte[20] = {}
-    val input = span<byte>(seed)
-    val value = span<byte>(block)
-    for (var i: usize = 0; i < salt.length; i += 1) input[i] = salt[i]
-    for (var offset: usize = 0; offset < dst.length; offset += 20) {
-        input[salt.length + 3] = (offset / 20 + 1) as byte
-        mac.digest(value, span<view byte>(seed).subspan(0, salt.length + 4))
-        val count = dst.length - offset < 20 ? dst.length - offset : 20 as usize
-        for (var round = 0; round < 1000; round += 1) {
-            if (round != 0) mac.digest(value, span<view byte>(block))
-            for (var i: usize = 0; i < count; i += 1) dst[offset + i] ^= value[i]
-        }
-    }
-    secure_zero(value)
-    secure_zero(input)
-    mac.clear()
-    return result
-}
+// Keep the existing ZIP name for callers that stream full HMAC blocks.
+using zip_mac = legacy_hmac_sha1
 
 // ZIP numbers the first block one and places its least significant byte first.
 class zip_cipher {
@@ -93,7 +31,8 @@ class zip_cipher {
     zip_cipher(secret: secret_bytes, salt: span<view byte>) {
         val size = salt.length * 2
         if (size != 16 && size != 24 && size != 32) throw zip_error.invalid_archive
-        val keys = derive(secret, salt, size)
+        // WinZip fixes the PRF and iteration count. The two keys precede a two-byte verifier.
+        val keys = try pbkdf2.derive_key(secret, salt, 1000, size * 2 + 2, pbkdf2_hash.sha1)
         this.schedule = secret_bytes.create(16 * (size / 4 + 7))
         this.mac = zip_mac(keys.bytes.subspan(size, size))
         this.verifier.put(0, keys.bytes.subspan(size * 2, 2))
@@ -173,3 +112,4 @@ fun zip_encrypt(src: span<view byte>, password: secret_bytes): byte[] {
     packet.put(18 + src.length, cipher.tag().bytes)
     return packet
 }
+#endif

@@ -1,0 +1,20 @@
+#if target.windows
+namespace std.detail.os.system.dynamic_library
+
+import std.memory.buffer
+import std.text.encoding
+import std.system.windows.kernel32
+
+unsafe fun load_module(path: byte[]): uintptr {
+    val name = encode_utf16(path.as_string())
+    unsafe { return LoadLibraryExW(name.bytes.data as view void* as view char16*, 0, 0x1000) }
+}
+
+unsafe fun lookup_symbol(handle: uintptr, name: byte[]): uintptr {
+    unsafe { return GetProcAddress(handle, name.bytes.data as view void* as view char*) as uintptr }
+}
+
+unsafe fun unload_module(handle: uintptr): bool {
+    unsafe { return FreeLibrary(handle) != 0 }
+}
+#endif

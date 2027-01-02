@@ -1,0 +1,11 @@
+#if target.linux
+namespace std.detail.os.concurrency.sync
+
+import std.system.posix
+
+constexpr val lock_contention: int = 11 // EWOULDBLOCK
+
+unsafe fun file_lock(fd: int, operation: int): int {
+    unsafe { return -__syscall3(flock_number, fd as uintptr, operation as usize, 0) as int }
+}
+#endif

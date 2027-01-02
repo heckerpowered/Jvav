@@ -1,6 +1,7 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.concurrency.shared
 
+import std.detail.optimization
 import std.collections
 import std.memory
 import std.memory.allocator
@@ -31,6 +32,7 @@ constexpr val row_step: usize = 5
  * every worker call checkpoint once per round. Do not mix the two forms
  * within a round. The table protects lifetimes, not writes to T's fields.
  */
+[native_policy("concurrent_entry")]
 class shared_views<T> {
     private val roots: vector<T>
     private val writers: usize
@@ -393,3 +395,4 @@ class shared_views<T> {
         }
     }
 }
+#endif

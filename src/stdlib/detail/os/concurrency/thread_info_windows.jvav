@@ -1,0 +1,104 @@
+#if target.windows
+namespace std.concurrency.thread.device
+
+import std.concurrency.thread
+import std.system.windows.winbase
+import std.collections
+import std.memory
+import std.memory.buffer
+import std.text.encoding
+import std.time
+import std.system.windows
+import std.system.windows.winnt
+import std.system.windows.processthreadsapi
+import std.system.windows.processtopologyapi
+
+using storage_key = uint32
+fun create_key(): storage_key {
+    val key = unsafe TlsAlloc()
+    if (key == uint32.max_value) throw thread_error.unavailable
+    return key
+}
+fun destroy_key(key: storage_key) { unsafe { discard TlsFree(key) } }
+fun read_key(key: storage_key): void* = unsafe TlsGetValue(key)
+unsafe fun write_key(key: storage_key, value: void*): bool = unsafe TlsSetValue(key, value) != 0
+
+struct thread_text(val data: char16*) {
+    ~thread_text() { unsafe { discard LocalFree(this.data as void*) } }
+}
+fun current_name(): string {
+    var p: char16* = null
+    unsafe {
+        if (GetThreadDescription(GetCurrentThread(), &p) < 0 || p == null) throw thread_error.query_failed
+        val owner = thread_text(p)
+        var n: usize = 0
+        while (p[n] != 0) n += 1
+        return decode_utf16(span<view byte>(p as void* as byte*, n * 2))
+    }
+}
+fun rename_current(text: string_view) {
+    val data = encode_utf16(string(text) + "\0")
+    unsafe {
+        if (SetThreadDescription(GetCurrentThread(), data.bytes.data as view void* as view char16*) < 0) throw thread_error.update_failed
+    }
+}
+fun current_stack_size(): usize {
+    var low: uint64 = 0
+    var high: uint64 = 0
+    unsafe { GetCurrentThreadStackLimits(&low, &high) }
+    return (high - low) as usize
+}
+fun thread_time(): duration {
+    var start = FILETIME(0, 0)
+    var end = FILETIME(0, 0)
+    var kernel = FILETIME(0, 0)
+    var user = FILETIME(0, 0)
+    unsafe { if (GetThreadTimes(GetCurrentThread(), &start, &end, &kernel, &user) == 0) throw thread_error.query_failed }
+    val ticks = ((kernel.dwHighDateTime as bitint(128) + user.dwHighDateTime) << 32) + kernel.dwLowDateTime + user.dwLowDateTime
+    return checked_duration(ticks * 100)
+}
+fun current_schedule(): thread_schedule {
+    val priority = unsafe GetThreadPriority(GetCurrentThread())
+    if (priority == int.max_value) throw thread_error.query_failed
+    return thread_schedule(0, priority)
+}
+fun update_schedule(value: thread_schedule) {
+    if (value.policy != 0) throw thread_error.unavailable
+    unsafe { if (SetThreadPriority(GetCurrentThread(), value.priority) == 0) throw thread_error.update_failed }
+}
+fun read_affinity(): thread_affinity {
+    var storage: uint64[2] = {}
+    val group = unsafe &storage[0] as void* as GROUP_AFFINITY*
+    unsafe { if (GetThreadGroupAffinity(GetCurrentThread(), group) == 0) throw thread_error.query_failed }
+    val words = vector<uint64>()
+    unsafe { words.push_back(group.Mask) }
+    unsafe { return thread_affinity(group.Group, words) }
+}
+fun write_affinity(value: thread_affinity) {
+    if (value.masks.size() != 1) throw thread_error.invalid_argument
+    var storage: uint64[2] = {}
+    val group = unsafe &storage[0] as void* as GROUP_AFFINITY*
+    unsafe {
+        group.Mask = value.masks[0]
+        group.Group = value.group
+    }
+    unsafe { if (SetThreadGroupAffinity(GetCurrentThread(), group, null) == 0) throw thread_error.update_failed }
+}
+fun read_qos(): uint32 { throw thread_error.unavailable }
+fun write_qos(value: uint32) { throw thread_error.unavailable }
+
+// THREAD_POWER_THROTTLING_STATE. Control only the execution-speed bit.
+fun current_qos(): thread_qos {
+    var state: uint32[3] = { 1, 0, 0 }
+    if (unsafe GetThreadInformation(GetCurrentThread(), 3, &state[0] as void*, 12) == 0) throw thread_error.unavailable
+    if ((state[1] & 1) == 0) return .automatic
+    if ((state[2] & 1) != 0) return .efficiency
+    return .performance
+}
+fun apply_qos(value: thread_qos) {
+    var state: uint32[3] = { 1, 0, 0 }
+    if (value != thread_qos.automatic) state[1] = 1
+    if (value == thread_qos.efficiency) state[2] = 1
+    if (unsafe SetThreadInformation(GetCurrentThread(), 3, &state[0] as void*, 12) == 0) throw thread_error.update_failed
+}
+#endif

@@ -2,6 +2,7 @@ namespace std.io.buffer
 
 import std.io
 import std.io.device
+import std.detail.optimization
 import std.memory
 import std.memory.allocator
 import std.system
@@ -13,6 +14,7 @@ class byte_storage
  * Allocates `capacity` bytes and stores their address in `data`. Keep the returned owner alive
  * while using the address.
  */
+[managed_storage("buffer")]
 extern "C" unsafe fun jvav_io_storage(capacity: usize, data: byte**): byte_storage
 extern "C" unsafe fun jvav_try_io_storage(capacity: usize, data: byte**, status: int*): byte_storage
 
@@ -28,27 +30,64 @@ private unsafe fun allocate_buffer_storage(capacity: usize, data: byte**): byte_
     }
 }
 
+private inline fun read_buffer<State>(state: State, data: span<byte>, dst: span<byte>): io_result {
+    val start = state.cursor
+    if (start > state.size || state.size > data.length) return io_result(0, -1)
+    val available = state.size - start
+    if (dst.length == 0 || available == 0) return io_result(0, 0)
+    // Preserve the requested width on a full read. A small fixed
+    // destination can then use inline, overlap-safe loads and stores.
+    if (dst.length <= available) {
+        unsafe { move_bytes(dst.data, &data[start], dst.length) }
+        state.cursor = start + dst.length
+        return io_result(dst.length, 0)
+    }
+    unsafe { move_bytes(dst.data, &data[start], available) }
+    state.cursor = start + available
+    return io_result(available, 0)
+}
+
+/** The complete write exceeds the remaining capacity of a fixed buffer. */
+enum buffer_error { overflow }
+
+// A span obtained before growth remains valid for the owner's lifetime.
+// Geometric growth bounds the combined size of the retired allocations.
+class __buffer_history(val storage: byte_storage, val address: byte*, val capacity: usize, val previous: __buffer_history?)
+
 /**
- * Stores bytes in a fixed-capacity buffer. Copies share the contents, read position and append
- * position.
- *
- * Only the first `size` bytes contain data. Reading advances the cursor without freeing space.
- * Use `clear()` to reuse the entire buffer.
+ * Stores bytes in a growable buffer. Copies share the contents and both positions.
+ * Reading advances the cursor. Use `clear()` to reset the positions and reuse the storage.
  */
-class byte_buffer : sized_input_stream, output_stream {
+class byte_buffer(friend(storage) private val allocation: byte_storage, private val region: span<byte>, mut var cursor: usize, mut var size: usize) : sized_input_stream, output_stream {
+    // The initial allocation and the history own all views. Keep the current
+    // address and capacity here so reads do not retain a history node.
+    private mut var current_data: byte* = region.data
+    private mut var current_length: usize = region.length
+    friend(storage) private mut var history: __buffer_history? = null
+
     fun remaining(): uint64 = this.cursor < this.size ? (this.size - this.cursor) as uint64 : 0
 
-    /** Keeps the memory backing the buffer alive. */
-    val storage: byte_storage
-    /**
-     * Gets the entire storage area, including unused capacity. Keep the buffer alive while using
-     * this view.
-     */
-    val bytes: span<byte>
-    /** Gets the zero-based byte offset of the next read. */
-    mut var cursor: usize
-    /** Gets the number of stored bytes, including those already read. */
-    mut var size: usize
+    /** Returns a view spanning the full capacity. After growth, fetch this view again to see new writes. */
+    val bytes: span<byte> get() {
+        unsafe { return span<byte>(current_data, current_length) }
+    }
+
+    /** Ensure room for at least `capacity` bytes without changing the read or append position. */
+    fun reserve(capacity: usize) {
+        val old = this.bytes
+        if (capacity <= old.length) return
+        var next = capacity
+        if (old.length <= usize.max_value / 2 && old.length * 2 > next) next = old.length * 2
+        var data: byte* = null
+        unsafe {
+            val owner = allocate_buffer_storage(next, &data)
+            if (old.length != 0) copy_bytes(data, old.data, old.length)
+            this.history = __buffer_history(owner, data, next, this.history)
+            // Publish both fields only after the new owner is retained.
+            this.current_data = data
+            this.current_length = next
+        }
+    }
 
     /** Moves the read position to the beginning without changing the stored bytes. */
     fun rewind() {
@@ -65,47 +104,24 @@ class byte_buffer : sized_input_stream, output_stream {
      * Copies up to `dst.length` unread bytes into `dst` and advances the read position by the
      * number copied.
      */
-    inline fun read_some(dst: span<byte>): io_result {
-        val data = this.bytes
-        val start = this.cursor
-        if (start > this.size || this.size > data.length) return io_result(0, -1)
-        val available = this.size - start
-        if (dst.length == 0 || available == 0) return io_result(0, 0)
-        // Preserve the requested width on a full read. A small fixed
-        // destination can then use inline, overlap-safe loads and stores.
-        if (dst.length <= available) {
-            unsafe { move_bytes(dst.data, &data[start], dst.length) }
-            this.cursor = start + dst.length
-            return io_result(dst.length, 0)
-        }
-        unsafe { move_bytes(dst.data, &data[start], available) }
-        this.cursor = start + available
-        return io_result(available, 0)
-    }
+    inline fun read_some(dst: span<byte>): io_result = read_buffer(this, this.bytes, dst)
 
-    /**
-     * Appends as many bytes as fit. If space runs out, `bytes` reports the amount appended and
-     * `error` is `-5`.
-     */
+    /** Append the entire source, growing the backing allocation when needed. */
     fun write_some(src: span<view byte>): io_result {
-        val data = this.bytes
         val start = this.size
-        if (start > data.length) return io_result(0, -1)
+        var data = this.bytes
+        if (start > data.length || src.length > usize.max_value - start) return io_result(0, -1)
         if (src.length == 0) return io_result(0, 0)
-        val available = data.length - start
-        if (available == 0) return io_result(0, -5)
-        if (src.length <= available) {
-            unsafe { move_bytes(&data[start], src.data, src.length) }
-            this.size = start + src.length
-            return io_result(src.length, 0)
+        if (src.length > data.length - start) {
+            this.reserve(start + src.length)
+            data = this.bytes
         }
-        unsafe { move_bytes(&data[start], src.data, available) }
-        this.size = data.length
-        return io_result(available, -5)
+        unsafe { move_bytes(&data[start], src.data, src.length) }
+        this.size = start + src.length
+        return io_result(src.length, 0)
     }
 
-    // Only replace a complete transfer. A short write must still consume
-    // the same input chunk and report the same offset and pending byte count.
+    // Leave growth and overlapping windows to the normal chunked transfer.
     friend(std.io.transfer_count, std.io.transfer_count_async) private inline fun transfer_to(output: byte_buffer, limit: uint64, exact: bool): uint64? {
         if (limit == 0) return 0
         if (this == output) return null
@@ -135,7 +151,89 @@ class byte_buffer : sized_input_stream, output_stream {
     }
 }
 
-/** Creates an empty in-memory byte stream with room for `capacity` bytes. The capacity stays fixed. */
+/** Returns a retained owner of the current allocation, including after subsequent growth. */
+val byte_buffer.storage: byte_storage get() {
+    val current = this.history
+    if (current == null) return this.allocation
+    return current.storage
+}
+
+// Keep the span in the value type so the compiler can track the source of its storage.
+// Only the positions and the optional array owner need shared lifetime.
+class buffer_positions(friend(byte_buffer_view) private val owner: byte[]?) {
+    mut var cursor: usize = 0
+    mut var size: usize = 0
+}
+
+/** A fixed-capacity view over existing bytes. Copies share the read and append positions. */
+struct byte_buffer_view : sized_input_stream, output_stream {
+    val bytes: span<byte>
+    friend(std.io.print_fixed) private val positions: buffer_positions
+    val cursor: usize get() = this.positions.cursor
+    val size: usize get() = this.positions.size
+    /** Offset of the next append in bytes. Equal to the readable prefix length. */
+    val position: usize get() = this.size
+    /** Bytes from the current position to the end. Call advance after filling them directly. */
+    val writable: span<byte> get() = this.bytes.subspan(this.size, this.bytes.length - this.size)
+
+    friend(memory_buffer) private byte_buffer_view(bytes: span<byte>) {
+        this.bytes = bytes
+        this.positions = buffer_positions(null)
+    }
+
+    friend(memory_buffer) private byte_buffer_view(owner: byte[]) {
+        this.bytes = span<byte>(owner)
+        this.positions = buffer_positions(owner)
+    }
+
+    private byte_buffer_view(bytes: span<byte>, owner: byte[]?, offset: usize) {
+        this.bytes = bytes
+        this.positions = buffer_positions(owner)
+        this.positions.size = offset
+    }
+
+    /**
+     * Create an independent buffer over the same bytes. The first `offset` bytes
+     * are readable from zero. Appends start at `offset`. An offset past the end
+     * throws `buffer_error.overflow` without moving either original position.
+     */
+    nodiscard fun seek(offset: usize): byte_buffer_view {
+        if (offset > this.bytes.length) throw buffer_error.overflow
+        return byte_buffer_view(this.bytes, this.positions.owner, offset)
+    }
+
+    /** Publish count bytes written directly to writable. Throws `buffer_error.overflow` if they do not fit. */
+    fun advance(count: usize) {
+        if (count > this.bytes.length - this.size) throw buffer_error.overflow
+        this.positions.size += count
+    }
+
+    /** Append bytes or UTF-8 text and return a view sharing the same positions. */
+    fun append<Source>(data: Source): byte_buffer_view {
+        write(this, data)
+        return this
+    }
+
+    fun remaining(): uint64 = this.cursor < this.size ? (this.size - this.cursor) as uint64 : 0
+    fun rewind() { this.positions.cursor = 0 }
+    fun clear() {
+        this.positions.cursor = 0
+        this.positions.size = 0
+    }
+
+    inline fun read_some(dst: span<byte>): io_result = read_buffer(this.positions, this.bytes, dst)
+    /** Throws `buffer_error.overflow` before writing if the source does not fit. */
+    fun write_some(src: span<view byte>): io_result {
+        val start = this.size
+        val data = this.bytes
+        if (start > data.length || src.length > data.length - start) throw buffer_error.overflow
+        if (src.length != 0) unsafe { move_bytes(&data[start], src.data, src.length) }
+        this.positions.size = start + src.length
+        return io_result(src.length, 0)
+    }
+}
+
+/** Creates a growable in-memory byte stream with an initial capacity in bytes. */
 nodiscard fun memory_buffer(capacity: usize): byte_buffer {
     var data: byte* = null
     unsafe {
@@ -143,6 +241,18 @@ nodiscard fun memory_buffer(capacity: usize): byte_buffer {
         return byte_buffer(owner, span<byte>(data, capacity), 0, 0)
     }
 }
+
+/**
+ * Uses a caller-provided writable span as an empty fixed-capacity buffer. Writes start at byte zero.
+ * Keep the backing storage alive for all uses of the buffer and its copies.
+ */
+nodiscard fun memory_buffer(bytes: span<byte>): byte_buffer_view = byte_buffer_view(bytes)
+
+/**
+ * Retains the array as an empty fixed-capacity buffer without copying or clearing its bytes.
+ * Writes start at byte zero and are visible through the original array.
+ */
+nodiscard fun memory_buffer(bytes: byte[]): byte_buffer_view = byte_buffer_view(bytes)
 
 /**
  * Reads ahead from an input device and serves later reads from the cache.
@@ -198,6 +308,74 @@ private fun refill<Input>(input: Input, dst: span<byte>): io_result = read_some(
  */
 nodiscard fun buffered<Input>(input: Input): buffered_input<Input> =
     buffered_input<Input>(input, memory_buffer(4096), 0)
+
+// Resolve the device customization outside the method of the same name.
+private fun send_buffer<Output>(output: Output, src: span<view byte>): io_result = write_some(output, src)
+
+/**
+ * Stages writes to a file, socket or other output device. Copies share pending bytes.
+ * Call `flush()` before closing the device. A newline alone does not force a flush.
+ */
+class buffered_writer<Output> : output_stream, flushable_stream {
+    private val output: Output
+    private val cache: byte_buffer
+
+    friend(buffered_output) private buffered_writer(output: Output, capacity: usize) {
+        this.output = output
+        this.cache = memory_buffer(capacity == 0 ? 1 : capacity)
+    }
+
+    val used: usize get() = this.cache.size
+
+    private fun consume(sent: usize) {
+        if (sent == 0) return
+        val data = this.cache.bytes
+        val pending = this.used - sent
+        if (pending != 0) unsafe { move_bytes(data.data, &data[sent], pending) }
+        this.cache.size = pending
+    }
+
+    /** Send pending bytes. On failure only the unaccepted suffix remains buffered. */
+    nodiscard fun flush(): bool {
+        val data = this.cache.bytes
+        val pending = this.used
+        if (pending > data.length) return false
+        var sent: usize = 0
+        try {
+            while (sent < pending) {
+                val part = send_buffer(this.output, data.subspan(sent, pending - sent))
+                if (part.bytes > pending - sent) break
+                sent += part.bytes
+                if (part.error != 0 || part.bytes == 0) {
+                    this.consume(sent)
+                    return false
+                }
+            }
+        } catch (e) {
+            this.consume(sent)
+            throw e
+        }
+        this.consume(sent)
+        return sent == pending
+    }
+
+    fun write_some(src: span<view byte>): io_result {
+        if (src.length == 0) return io_result(0, 0)
+        val data = this.cache.bytes
+        val start = this.used
+        if (start >= data.length) return io_result(0, -1)
+        val count = src.length < data.length - start ? src.length : data.length - start
+        unsafe { move_bytes(&data[start], src.data, count) }
+        this.cache.size = start + count
+        if (this.used == data.length && !this.flush()) return io_result(count, -1)
+        return io_result(count, 0)
+    }
+
+    [shell_output("status")]
+    fun print<T...>(items: view T...): bool = print_to_stream(this, false, items...)
+    [shell_output("status")]
+    fun println<T...>(items: view T...): bool = print_to_stream(this, true, items...)
+}
 
 /**
  * Collects output bytes and sends them when the buffer fills or `flush()` is called. Copies share
@@ -261,6 +439,10 @@ nodiscard fun buffered_output(channel: stream, capacity: usize = 131072): buffer
         return buffered_stream(channel, owner, span<byte>(data, capacity), 0)
     }
 }
+
+/** Buffer writes to a device. A zero capacity selects one byte. Flush before closing the device. */
+nodiscard fun buffered_output<Output>(output: Output, capacity: usize = 131072): buffered_writer<Output> =
+    buffered_writer<Output>(output, capacity)
 
 /**
  * Writes the first `size` bytes after earlier output on the same stream. On failure moves unsent

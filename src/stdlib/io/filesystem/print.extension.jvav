@@ -2,8 +2,11 @@ namespace std.io
 
 import std.io.filesystem
 
-/** Print the path spelling without resolving or normalizing it. */
-unsafe fun print_value_nolock<Output, path>(channel: value Output, item: path): bool
-    unsafe requires __exclusive(channel) {
-    return print_value_nolock(channel, string_view(item.text))
+extension path : formattable {
+    /** Write the path spelling without resolving or normalizing it. */
+    override inline view fun format_to<Output: output_buffer>(out: Output) {
+        out.print(string_view(this.text))
+    }
 }
+
+inline fun __print_value_size<path>(item: view path): usize = item.text.size()

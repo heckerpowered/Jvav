@@ -1,23 +1,30 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.concurrency.sync
 
-import std.concurrency.sync.device
+import std.detail.os.concurrency.sync
 import std.text.encoding
+import std.cryptography.primitives.sha2
+import std.memory
 import std.time
 
 /** Opens or creates a mutex shared by cooperating processes. Names are
- * case-sensitive, 1..110 bytes. The namespace is local to the Windows
+ * case-sensitive and nonempty. The default limit is 110 bytes. The namespace is local to the Windows
  * session or the POSIX effective user and shared /tmp directory.
  * Do not acquire the same name recursively or suspend while holding it.
  * Invalid names and native open failures raise sync_error.creation_failed. */
 class named_mutex {
     private val gate: native_named_mutex
 
-    named_mutex(name: string_view) {
-        if (name.empty() || name.size() > 110) throw sync_error.creation_failed
-        // Encode the entire byte sequence to keep path separators, embedded
-        // NULs and case-insensitive file systems from aliasing distinct names.
-        this.gate = native_named_mutex(hex_encoding.encode(name.as_bytes()))
+    named_mutex(name: string_view, max_name_bytes: usize = 110) {
+        if (name.empty() || name.size() > max_name_bytes) throw sync_error.creation_failed
+        // Preserve existing lock identities regardless of the caller's budget.
+        // The non-hex prefix keeps long names out of the legacy namespace.
+        if (name.size() <= 110) this.gate = native_named_mutex(hex_encoding.encode(name.as_bytes()))
+        else {
+            var digest: byte[32] = {}
+            sha256(span<byte>(digest), name.as_bytes())
+            this.gate = native_named_mutex("sha256-" + hex_encoding.encode(span<view byte>(digest)))
+        }
     }
 
     /** Block until the calling thread owns this name. */
@@ -53,3 +60,4 @@ struct named_lock_guard {
         owner.release()
     }
 }
+#endif

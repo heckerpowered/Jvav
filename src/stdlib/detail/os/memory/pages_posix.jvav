@@ -1,0 +1,24 @@
+#if target.desktop && target.posix
+namespace std.detail.os.memory.pages
+
+import std.runtime
+import std.system.posix
+
+unsafe noexcept fun reserve_pages(bytes: usize): void* {
+    unsafe {
+        val result = __syscall6(mmap_number, 0, bytes, 3, anonymous_private, ~(0 as usize), 0)
+        if (result <= 0) return null
+        return result as uintptr as void*
+    }
+}
+
+/**
+ * Releases a region obtained from `map_pages`. Supply the original address and byte count after
+ * all uses end.
+ */
+unsafe noexcept fun release_pages(address: void*, bytes: usize) {
+    unsafe {
+        if (__syscall3(munmap_number, address as uintptr, bytes, 0) != 0) fastfail()
+    }
+}
+#endif

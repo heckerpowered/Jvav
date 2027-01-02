@@ -1,0 +1,31 @@
+# Supplemental system exports for handwritten externs and compiler-generated calls.
+# Images (platform/library)	Spelling (C or linker)	Symbols
+darwin/libSystem.dylib linux/libc.so.6	C	abort exit _exit atexit malloc free calloc realloc aligned_alloc posix_memalign
+darwin/libSystem.dylib linux/libc.so.6	C	memcpy memset memmove memcmp memchr bzero bcmp strlen strnlen strcmp
+darwin/libSystem.dylib linux/libc.so.6	C	strncmp strchr strstr strcpy strncpy strdup puts putchar getchar printf
+darwin/libSystem.dylib linux/libc.so.6	C	fprintf sprintf snprintf vprintf vsnprintf fopen fclose fread fwrite fflush
+darwin/libSystem.dylib linux/libc.so.6	C	fputs perror strerror __xpg_strerror_r qsort bsearch abs labs llabs atoi
+darwin/libSystem.dylib linux/libc.so.6	C	strtol strtoul strtoll strtoull strtod getenv getpid getppid getentropy getrlimit
+darwin/libSystem.dylib linux/libc.so.6	C	setrlimit clock_gettime time sleep posix_spawn posix_spawn_file_actions_init posix_spawn_file_actions_destroy posix_spawn_file_actions_adddup2 posix_spawn_file_actions_addchdir_np waitpid
+darwin/libSystem.dylib	C	sigsetjmp siglongjmp _tlv_bootstrap
+linux/libc.so.6	C	__sigsetjmp siglongjmp
+darwin/libSystem.dylib linux/libc.so.6	C	kill sigaction raise pthread_once read write open close mmap munmap
+darwin/libSystem.dylib linux/libc.so.6	C	mprotect poll socket connect send recv bind listen accept shutdown
+darwin/libSystem.dylib linux/libc.so.6	C	getsockname getaddrinfo freeaddrinfo
+darwin/libSystem.dylib linux/libdl.so.2	C	dlopen dlsym dlclose dlerror
+darwin/libSystem.dylib linux/libm.so.6	C	floor floorf ceil ceilf trunc truncf round roundf fmod fmodf
+darwin/libSystem.dylib linux/libm.so.6	C	remainder remainderf sqrt sqrtf cbrt cbrtf hypot hypotf exp expf
+darwin/libSystem.dylib linux/libm.so.6	C	exp2 exp2f expm1 expm1f log logf log2 log2f log10 log10f
+darwin/libSystem.dylib linux/libm.so.6	C	log1p log1pf sin sinf cos cosf tan tanf asin asinf
+darwin/libSystem.dylib linux/libm.so.6	C	acos acosf atan atanf atan2 atan2f sinh sinhf cosh coshf
+darwin/libSystem.dylib linux/libm.so.6	C	tanh tanhf asinh asinhf acosh acoshf atanh atanhf copysign copysignf
+darwin/libSystem.dylib linux/libm.so.6	C	nextafter nextafterf fma fmaf pow powf fabs fabsf fmin fminf
+darwin/libSystem.dylib linux/libm.so.6	C	fmax fmaxf ldexp ldexpf frexp frexpf modf modff nearbyint nearbyintf
+darwin/libSystem.dylib linux/libm.so.6	C	rint rintf
+darwin/libSystem.dylib ios/libSystem.dylib	linker	dyld_stub_binder
+darwin/libSystem.dylib ios/libSystem.dylib	C	__error __stack_chk_fail __stack_chk_guard __chkstk_darwin sysctlbyname
+darwin/libSystem.dylib	C	_NSGetEnviron CCRandomGenerateBytes
+darwin/libSystem.dylib	C	dispatch_semaphore_create dispatch_semaphore_wait dispatch_semaphore_signal dispatch_time dispatch_release
+linux/libc.so.6 android/libc.so	C	getauxval __stack_chk_fail
+linux/libc.so.6	C	__libc_start_main __errno_location
+android/libc.so	C	__errno

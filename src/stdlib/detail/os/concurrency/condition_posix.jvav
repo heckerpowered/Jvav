@@ -1,0 +1,47 @@
+#if target.desktop && target.posix
+namespace std.detail.os.concurrency.sync
+
+import std.concurrency.sync
+import std.system.posix.pthread
+import std.runtime
+
+// Opaque, aligned storage for pthread_mutex_t and pthread_cond_t on both ABIs.
+class native_condition {
+    private mut var gate: uint64[8] = {}
+    private mut var event: uint64[8] = {}
+    private var setup_error = 0
+
+    native_condition() {
+        unsafe {
+            this.setup_error = pthread_mutex_init(&this.gate[0] as void*, null)
+            if (this.setup_error != 0) return
+            this.setup_error = pthread_cond_init(&this.event[0] as void*, null)
+            if (this.setup_error != 0) discard pthread_mutex_destroy(&this.gate[0] as void*)
+        }
+    }
+    ~native_condition() {
+        if (this.setup_error == 0) unsafe {
+            discard pthread_cond_destroy(&this.event[0] as void*)
+            discard pthread_mutex_destroy(&this.gate[0] as void*)
+        }
+    }
+    fun acquire() {
+        if (this.setup_error != 0) throw __system_error(sync_error.creation_failed, this.setup_error as uintptr)
+        val status = unsafe pthread_mutex_lock(&this.gate[0] as void*)
+        if (status != 0) throw __system_error(sync_error.wait_failed, status as uintptr)
+    }
+    fun release() { unsafe { if (pthread_mutex_unlock(&this.gate[0] as void*) != 0) fastfail() } }
+    fun wait() {
+        val status = unsafe pthread_cond_wait(&this.event[0] as void*, &this.gate[0] as void*)
+        if (status != 0) throw __system_error(sync_error.wait_failed, status as uintptr)
+    }
+    fun wake(all: bool) {
+        if (this.setup_error != 0) throw __system_error(sync_error.creation_failed, this.setup_error as uintptr)
+        unsafe {
+            if (all) discard pthread_cond_broadcast(&this.event[0] as void*)
+            else discard pthread_cond_signal(&this.event[0] as void*)
+        }
+    }
+}
+fun lock_thread_id(): uintptr = unsafe pthread_self() as uintptr
+#endif

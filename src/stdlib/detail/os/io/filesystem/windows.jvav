@@ -1,0 +1,223 @@
+#if target.windows
+namespace std.io.filesystem.device
+
+import std.io.filesystem
+import std.memory
+import std.memory.buffer
+import std.system.windows
+import std.system.windows.winternl
+import std.system.windows.kernel32
+import std.system.windows.winbase
+
+constexpr val working_directory: uintptr = 0
+
+fun rooted_name(name: string_view): bool {
+    if (name.size() == 0) return false
+    return name[0] == '/' || name[0] == '\\' || (name.size() >= 2 && name[1] == ':')
+}
+
+fun windows_error(code: uint32): file_error {
+    if (code == 2 || code == 3) return file_error.not_found
+    if (code == 5 || code == 32) return file_error.access_denied
+    if (code == 80 || code == 183) return file_error.already_exists
+    if (code == 145) return file_error.directory_not_empty
+    if (code == 267) return file_error.not_directory
+    if (code == 123 || code == 161 || code == 206) return file_error.invalid_path
+    if (code == 17) return file_error.rename_failed
+    return file_error.open_failed
+}
+
+fun fail_windows(code: uint32) {
+    throw __system_error(windows_error(code), code as uintptr)
+}
+
+fun check_nt(status: int) {
+    if (status < 0) unsafe { fail_windows(RtlNtStatusToDosError(status)) }
+}
+
+fun wide_name(bytes: byte[]): byte[] {
+    unsafe {
+        val n = MultiByteToWideChar(65001, 8, bytes.bytes.data, -1, null, 0)
+        if (n <= 1) throw file_error.invalid_path
+        val result = byte[](n as usize * 2)
+        if (MultiByteToWideChar(65001, 8, bytes.bytes.data, -1, result.writable.data as void* as char16*, n) != n) throw file_error.invalid_path
+        return result
+    }
+}
+
+// Only DOS paths need allocation by ntdll. Keep the caller's UTF-16 storage
+// alive through the native operation for relative paths. Size includes the NUL.
+private unsafe fun nt_name(base: uintptr, units: char16*, size: usize, result: UNICODE_STRING*) {
+    unsafe {
+        if (base == working_directory) {
+            if (RtlDosPathNameToNtPathName_U(units, result, null, null) == 0) throw file_error.invalid_path
+        } else {
+            if (size < 2 || size > uint16.max_value as usize) throw file_error.invalid_path
+            for (var i: usize = 0; i < size / 2; i += 1) if (units[i] == '/') units[i] = '\\'
+            *result = UNICODE_STRING((size - 2) as uint16, size as uint16, units)
+        }
+    }
+}
+
+fun native_open(base: uintptr, name: byte[], access: fs_access): uintptr {
+    if (access == fs_access.directory && base != 0 && name.size() == 2 && name.bytes[0] == '.') {
+        unsafe {
+            val reopened = ReOpenFile(base, 0x100081, 7, 0x02000000)
+            if (reopened == usize.max_value) fail_windows(GetLastError())
+            return reopened
+        }
+    }
+    val wide = wide_name(name)
+    var path = UNICODE_STRING(0, 0, null)
+    var handle: uintptr = 0
+    var io: uint64[2] = {}
+    // SYNCHRONIZE | FILE_READ_ATTRIBUTES, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT
+    var rights: uint32 = 0x100080
+    var disposition: uint32 = 1
+    var options: uint32 = 0x20
+    if (access == fs_access.directory || access == fs_access.child_directory || access == fs_access.mkdir || access == fs_access.new_directory) {
+        rights |= 1
+        options |= 1
+        if (access == fs_access.mkdir) disposition = 3
+        if (access == fs_access.new_directory) {
+            rights |= 0x100
+            disposition = 2
+        }
+        if (access != fs_access.directory) options |= 0x200000
+    } else if (access == fs_access.metadata) options |= 0x200000
+    else if (access == fs_access.remove_file || access == fs_access.remove_directory || access == fs_access.rename) {
+        rights |= 0x10000
+        options |= 0x200000
+        if (access == fs_access.remove_directory) options |= 1
+    } else {
+        options |= 0x40
+        if (access == fs_access.child_file) options |= 0x200000
+        if (access == fs_access.read || access == fs_access.child_file) rights |= 1
+        else if (access == fs_access.append) {
+            rights |= 4
+            disposition = 3
+        } else {
+            rights |= 2
+            if (access == fs_access.private_file) rights |= 0x100
+            disposition = access == fs_access.create || access == fs_access.private_file ? 2 : 5
+        }
+    }
+    unsafe {
+        nt_name(base, wide.writable.data as void* as char16*, wide.size(), &path)
+        var attributes = OBJECT_ATTRIBUTES(sizeof(OBJECT_ATTRIBUTES) as uint32, 0, base, &path, 64, 0, null, null)
+        val status = NtCreateFile(&handle, rights, &attributes, &io[0] as void*, null, 0, 7, disposition, options, null, 0)
+        if (base == 0) RtlFreeUnicodeString(&path)
+        check_nt(status)
+        if (access == fs_access.child_directory || access == fs_access.mkdir || access == fs_access.new_directory) {
+            var info: uint64[5] = {}
+            val query = NtQueryInformationFile(handle, &io[0] as void*, &info[0] as void*, 40, 4)
+            if (query < 0 || (info[4] & 0x400) != 0) {
+                discard native_close(handle)
+                check_nt(query)
+                throw file_error.not_directory
+            }
+        }
+        return handle
+    }
+}
+
+/** Returns zero on success or the native error code from the single close attempt. */
+fun native_close_status(handle: uintptr): uintptr {
+    unsafe {
+        if (CloseHandle(handle) != 0) return 0
+        return GetLastError() as uintptr
+    }
+}
+
+fun native_close(handle: uintptr): bool = native_close_status(handle) == 0
+
+fun native_read(handle: uintptr, dst: span<byte>): usize {
+    var n: uint32 = 0
+    val count = dst.length > 0x7fffffff ? 0x7fffffff as uint32 : dst.length as uint32
+    unsafe {
+        if (ReadFile(handle, dst.data, count, &n, null) == 0) throw __system_error(file_error.read_failed, GetLastError() as uintptr)
+    }
+    return n as usize
+}
+
+fun descriptor_info(handle: uintptr): file_info {
+    var io: uint64[2] = {}
+    var data: uint64[5] = {}
+    unsafe {
+        val type_code = GetFileType(handle)
+        if (type_code == 2) return file_info(file_kind.character_device, 0)
+        if (type_code == 3) return file_info(file_kind.pipe, 0)
+        // FileBasicInformation, then FileStandardInformation for regular files.
+        check_nt(NtQueryInformationFile(handle, &io[0] as void*, &data[0] as void*, 40, 4))
+        if ((data[4] & 0x400) != 0) {
+            // FileAttributeTagInformation on the non-following metadata handle.
+            var tag: uint32[2] = {}
+            if (NtQueryInformationFile(handle, &io[0] as void*, &tag[0] as void*, 8, 35) >= 0) {
+                if (tag[1] == 0xa000000c) return file_info(file_kind.symlink, 0)
+                if (tag[1] == 0xa0000003) return file_info(file_kind.junction, 0)
+                if (tag[1] == 0x80000023) return file_info(file_kind.socket, 0)
+            }
+            return file_info(file_kind.reparse_point, 0)
+        }
+        if ((data[4] & 16) != 0) return file_info(file_kind.directory, 0)
+        check_nt(NtQueryInformationFile(handle, &io[0] as void*, &data[0] as void*, 24, 5))
+        return file_info(file_kind.regular, data[1])
+    }
+}
+
+fun native_info(base: uintptr, name: byte[]): file_info {
+    val handle = native_open(base, name, fs_access.metadata)
+    try {
+        val info = descriptor_info(handle)
+        discard native_close(handle)
+        return info
+    } catch (reason) {
+        discard native_close(handle)
+        throw reason
+    }
+}
+
+fun native_mkdir(base: uintptr, name: byte[]) {
+    val handle = native_open(base, name, fs_access.mkdir)
+    discard native_close(handle)
+}
+
+fun native_remove(base: uintptr, name: byte[], folder: bool) {
+    val handle = native_open(base, name, folder ? fs_access.remove_directory : fs_access.remove_file)
+    var io: uint64[2] = {}
+    var remove: uint8 = 1
+    unsafe {
+        if (!folder) {
+            var info: uint64[5] = {}
+            val query = NtQueryInformationFile(handle, &io[0] as void*, &info[0] as void*, 40, 4)
+            if (query < 0 || (info[4] & 0x410) == 16) {
+                discard native_close(handle)
+                check_nt(query)
+                throw file_error.not_regular
+            }
+        }
+        val status = NtSetInformationFile(handle, &io[0] as void*, &remove as void*, 1, 13)
+        discard native_close(handle)
+        check_nt(status)
+    }
+}
+
+fun native_move(base: uintptr, source: byte[], destination: byte[], overwrite: bool) {
+    val from = fs_descriptor(base, source.as_string().slice(0, source.size() - 1), fs_access.rename)
+    val wide = wide_name(destination)
+    var name = UNICODE_STRING(0, 0, null)
+    var io: uint64[2] = {}
+    unsafe {
+        nt_name(base, wide.writable.data as void* as char16*, wide.size(), &name)
+        // FILE_RENAME_INFORMATION on Win64. The name is counted in bytes.
+        val data = byte[](24 + name.Length as usize)
+        val bytes = data.writable.data
+        if (overwrite) bytes[0] = 1
+        *(&bytes[8] as void* as uintptr*) = base
+        *(&bytes[16] as void* as uint32*) = name.Length as uint32
+        copy_bytes(&bytes[20], name.Buffer as view void* as view byte*, name.Length as usize)
+        if (base == 0) RtlFreeUnicodeString(&name)
+        check_nt(NtSetInformationFile(from.borrow(), &io[0] as void*, bytes as void*, data.size() as uint32, 10))
+    }
+}
+#endif

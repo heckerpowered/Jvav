@@ -1,0 +1,11 @@
+#if target.wasm
+namespace std.detail.os.time.clock
+
+import std.time
+
+extern "C" fun jvav_monotonic_ns(): int64
+extern "C" fun jvav_unix_ms(): int64
+
+fun monotonic_nanoseconds(): int64 = jvav_monotonic_ns()
+fun wall_time(): timestamp = timestamp.from_unix_milliseconds(jvav_unix_ms())
+#endif

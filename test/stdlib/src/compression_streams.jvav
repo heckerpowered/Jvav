@@ -6,6 +6,7 @@ import std.io.compression
 import std.memory
 import std.memory.buffer
 import std.testing
+import stdlib_tests.devices
 import std.concurrency.async
 import std.text.encoding
 
@@ -101,7 +102,7 @@ fun scoped_encoders_finish_on_normal_exit_only() {
     try { gzip_to(partial) { this.write(source); throw callback_error.stop }; fail() }
     catch (callback_error.stop) {}
     try { discard gzip_input_stream(partial).read_to_end(); fail() } catch (stream_error.read_failed) {}
-    try { gzip_to(memory_buffer(1)) {}; fail() } catch (stream_error.write_failed) {}
+    try { gzip_to(limited_output(memory_buffer(1))) {}; fail() } catch (stream_error.write_failed) {}
 }
 
 [test]
@@ -126,9 +127,9 @@ private async fun transfer_checks() {
     if (gzip_input_stream(packed).read_to_end().as_string() != "hello") return
     input.write(data)
     val scratch = byte[](5)
-    val sync = transmit_buffered(memory_buffer(2), input, scratch)
+    val sync = transmit_buffered(limited_output(memory_buffer(2)), input, scratch)
     input.rewind()
-    val result = await transmit_buffered_async(memory_buffer(2), input, scratch)
+    val result = await transmit_buffered_async(limited_output(memory_buffer(2)), input, scratch)
     if (sync.bytes != 2 || sync.pending != 3 || sync.offset != 2 || sync.error == 0) return
     if (result.bytes != sync.bytes || result.pending != sync.pending || result.offset != sync.offset || result.error != sync.error) return
     if (decode_utf8(scratch.bytes.subspan(result.offset, result.pending)) != "llo") return
@@ -167,7 +168,7 @@ fun transmit_preserves_short_write_progress_and_decoder_errors() {
     val data = compress(byte[](65543), compression_format.gzip)
     val source = memory_buffer(data.size())
     source.write(data.bytes)
-    val short = memory_buffer(32771)
+    val short = limited_output(memory_buffer(32771))
     val part = short.transmit_to_end(gzip_input_stream(source))
     assert_true(part.error == -5 && part.bytes == 32771 && part.offset == 3 && part.pending == 16381)
 

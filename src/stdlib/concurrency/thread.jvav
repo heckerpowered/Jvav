@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.concurrency.thread
 
 import std.concurrency.async
@@ -68,3 +68,4 @@ fun available_parallelism(): int {
 struct thread_schedule(val policy: int, val priority: int)
 /** CPU numbers within one Windows group, or a Linux CPU bitmap in 64-bit words. */
 struct thread_affinity(val group: uint16, val masks: vector<uint64>)
+#endif

@@ -1,8 +1,8 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.io
 
 import std.network.tcp
-import std.network.tcp.events
+import std.detail.os.network.events
 import std.concurrency.async
 import std.memory.buffer
 import std.time
@@ -62,3 +62,4 @@ fun tcp_socket.write_some_async(data: byte[], offset: usize, count: usize, timeo
     socket_transfer(this, data, offset, count, false, transfer_deadline(timeout), stop)
 fun tcp_socket.write_some_async(data: byte[], offset: usize, count: usize, stop: cancellation_token): awaitable<async_io_result> =
     socket_transfer(this, data, offset, count, false, null, stop)
+#endif

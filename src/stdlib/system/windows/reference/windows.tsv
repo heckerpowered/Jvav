@@ -21,7 +21,7 @@ GetLastError	Retrieves the last error code for the calling thread.	读取调用�
 GetLastError@return	The thread's stored error code. A successful call need not clear it.	线程保存的错误码。函数调用成功时不一定清除该值。
 GetLastError@note	Read it immediately after a function reports failure and documents that it sets this code.	在明确会设置错误码的函数报告失败后立即读取。
 SetLastError.code	Error code to store on the calling thread.	写入当前线程的错误码。
-GetStdHandle	Borrows a handle for standard input, output or error.	借用标准输入、标准输出或标准错误句柄。
+GetStdHandle	Returns a standard input, output or error handle without transferring ownership.	返回标准输入、标准输出或标准错误句柄，不转移所有权。
 GetStdHandle.which	One of `STD_INPUT_HANDLE`, `STD_OUTPUT_HANDLE` or `STD_ERROR_HANDLE`.	选择 `STD_INPUT_HANDLE`、`STD_OUTPUT_HANDLE` 或 `STD_ERROR_HANDLE`。
 GetStdHandle@return	A possibly redirected handle, zero if absent, or `INVALID_HANDLE_VALUE` on error.	返回的句柄可能已重定向。不存在时返回 0，失败返回 `INVALID_HANDLE_VALUE`。
 CreateFileW CreateFileA	Opens or creates a file or device for I/O.	打开或创建用于输入输出的文件或设备。

@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.memory.pool
 
 import std.memory
@@ -25,7 +25,7 @@ class aligned_buffer {
     }
     ~aligned_buffer() { unsafe { heap.deallocate(this.address, this.size, this.alignment) } }
     val writable: span<byte> get() { unsafe { return span<byte>(this.address as byte*, this.size) } }
-    /** Borrow the numeric address while this allocation is alive. */
+    /** Use the numeric address only while this allocation is alive. */
     unsafe fun base(): uintptr = unsafe this.address as uintptr
 }
 
@@ -94,3 +94,4 @@ class pool_block {
     val writable: span<byte> get() = this.owner.slice(this.offset)
     ~pool_block() { this.owner.recycle(this.offset) }
 }
+#endif

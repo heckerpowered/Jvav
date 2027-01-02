@@ -1,0 +1,48 @@
+#if target.desktop && target.posix
+namespace std.io.filesystem.posix
+
+import std.io.filesystem
+import std.io.filesystem.device
+import std.memory
+import std.text
+import std.memory.buffer
+import std.text.encoding
+
+/** Unix permission and special bits. */
+val random_file.mode: uint32 = this.permissions.mode!!
+
+/** Host ACL text. Darwin uses extended ACLs, Linux uses POSIX access ACLs.
+ * A missing extended ACL is null. Other failures propagate. */
+val random_file.acl: string? get() {
+    val lib = acl_library()
+    unsafe {
+        val get_acl = lib.bind<acl_get>(c"acl_get_fd")
+        val format = lib.bind<acl_text>(c"acl_to_text")
+        val release = lib.bind<acl_free_fn>(c"acl_free")
+        val raw = get_acl(this.native_handle() as int)
+        if (raw == null) {
+            val code = *random_errno()
+            if (missing_acl(code)) return null
+            throw __system_error(file_error.read_failed, code as uintptr)
+        }
+        val list = acl_storage(raw, release)
+        var size: isize = 0
+        val text = acl_storage(format(list.address, &size) ?: throw file_error.read_failed, release)
+        if (size < 0) throw file_error.read_failed
+        return decode_utf8(span<view byte>(text.address as byte*, size as usize))
+    }
+}
+
+fun random_file.set_acl(text: string_view) {
+    if (text.contains("\0")) throw file_error.invalid_path
+    val bytes = (string(text) + "\0").to_utf8()
+    val lib = acl_library()
+    unsafe {
+        val parse = lib.bind<acl_parse>(c"acl_from_text")
+        val apply = lib.bind<acl_set>(c"acl_set_fd")
+        val release = lib.bind<acl_free_fn>(c"acl_free")
+        val list = acl_storage(parse(bytes.bytes.data) ?: throw file_error.write_failed, release)
+        if (apply(this.native_handle() as int, list.address) != 0) throw __system_error(file_error.write_failed, (*random_errno()) as uintptr)
+    }
+}
+#endif

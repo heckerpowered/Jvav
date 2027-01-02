@@ -1,5 +1,6 @@
 namespace std.memory
 
+import std.detail.optimization
 import std.runtime
 
 /**
@@ -13,8 +14,9 @@ import std.runtime
  * Rebinding a dynamic array variable leaves the span on the original allocation.
  *
  * Use `span<byte>` for writable binary data and `span<view byte>` for input. A byte span can
- * also borrow `uint8` storage with the same or more restrictive access permissions.
+ * also refer to `uint8` storage with the same or more restrictive access permissions.
  */
+[library_type("contiguous_view")]
 struct span<T> {
     /** Gets the address of the first element. An empty span may have a null address. */
     val data: T*
@@ -28,18 +30,32 @@ struct span<T> {
      * Returns the number of elements in the span. Valid indexes start at zero and are less than
      * this count.
      */
+    [bootstrap_operation("load 0")]
     view fun size(): usize = this.length
     /** Returns `true` if the span contains no elements. */
+    [bootstrap_operation("empty")]
     view fun empty(): bool = this.length == 0
     /** Returns the total size of the elements in bytes, computed as `length * sizeof(T)`. */
     view fun size_bytes(): usize = this.length * sizeof(T)
+
+    /**
+     * Borrows count elements starting at offset, with the same lifetime and access as this view.
+     * An empty view at the end is valid. An offset or range past the end stops execution.
+     */
+    [storage_operation("slice")]
+    inline view fun subspan(offset: usize, count: usize): span<T> {
+        if (offset > this.length || count > this.length - offset) fastfail()
+        // Only an empty source can have a null address. Its sole valid slice is itself.
+        if (this.length == 0) return this
+        unsafe { return span<T>(this.data + offset, count) }
+    }
 
     /** Split at an element boundary. Either half may be empty. */
     view fun split_at(index: usize): span_parts<T> {
         if (index > this.length) fastfail()
         return span_parts<T>(this.subspan(0, index), this.subspan(index, this.length - index))
     }
-    /** Borrow nonoverlapping groups of at most count elements. A zero count is invalid. */
+    /** Return views of disjoint groups of at most count elements. A zero count is invalid. */
     view fun chunks(count: usize): span_chunks<T> {
         if (count == 0) fastfail()
         return span_chunks<T>(this, count)
@@ -47,6 +63,7 @@ struct span<T> {
     view fun ref_iterator(): span_ref_cursor<T> = span_ref_cursor<T>(this, 0)
 }
 
+[library_type("split_view")]
 struct span_parts<T>(val left: span<T>, val right: span<T>)
 struct span_chunks<T>(val source: span<T>, val count: usize) {
     view fun iterator(): chunk_cursor<T> = chunk_cursor<T>(this.source, this.count, 0)

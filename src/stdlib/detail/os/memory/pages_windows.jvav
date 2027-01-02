@@ -1,0 +1,29 @@
+#if target.windows
+namespace std.detail.os.memory.pages
+
+import std.runtime
+
+extern "system" {
+    /** Requests a region of virtual memory from Windows. Returns a null pointer on failure. */
+    fun VirtualAlloc(address: void*, size: usize, mode: uint32, protection: uint32): void*
+    /** Releases or decommits a virtual memory region. Zero indicates failure. */
+    fun VirtualFree(address: void*, size: usize, mode: uint32): int
+}
+
+unsafe noexcept fun reserve_pages(bytes: usize): void* {
+    unsafe {
+        val address = VirtualAlloc(null, bytes, 0x3000, 4)
+        return address
+    }
+}
+
+/**
+ * Releases a region obtained from `map_pages`. Supply the original address and byte count after
+ * all uses end.
+ */
+unsafe noexcept fun release_pages(address: void*, bytes: usize) {
+    unsafe {
+        if (VirtualFree(address, 0, 0x8000) == 0) fastfail()
+    }
+}
+#endif

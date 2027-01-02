@@ -1,7 +1,8 @@
-// jvav:target provider
+#if target.freestanding
 namespace std.system.aarch64.interrupt
 
 import std.intrinsic.aarch64
+import std.detail.system.fault
 
 /**
  * The 31 integer registers and EL1 return state. The vector number is the
@@ -18,6 +19,42 @@ struct interrupt_frame {
 }
 
 using interrupt_handler = (interrupt_frame*) -> void
+
+/** Offer an unresolved synchronous EL1 exception to a protected Jvav operation.
+ * Try normal paging first. On success return immediately from the handler.
+ * On failure the frame is unchanged. IRQ, FIQ and SError never qualify.
+ */
+noalloc unsafe noexcept fun dispatch_fault(frame: interrupt_frame*): bool {
+    unsafe {
+        if (frame.vector != 0 && frame.vector != 4) return false
+        val syndrome = frame.esr
+        val kind = (syndrome >> 26) & 63
+        var kinds = fault_native
+        var code: uint64 = 0
+        if (kind == 0x25) {
+            // Same-EL data abort. Reject walks, cache maintenance and external aborts.
+            if ((syndrome & 0x780) != 0) return false
+            val reason = syndrome & 63
+            if (reason <= 3) code = fault_access
+            else if (reason <= 7) code = fault_missing
+            else if (reason <= 15) code = fault_protection
+            else if (reason == 0x21) code = fault_alignment
+            else return false
+            kinds |= (syndrome & 0x40) == 0 ? fault_read : fault_write
+        } else if (kind == 0) {
+            code = fault_instruction
+        } else if (kind == 0x18) {
+            code = fault_privileged
+        } else if (kind == 0x3c) {
+            code = fault_break
+        } else return false
+        val resume = fault_resume(frame.elr, kinds)
+        if (resume == 0) return false
+        frame.x[0] = code
+        frame.elr = resume
+        return true
+    }
+}
 
 // A VBAR table has four groups of four 128-byte slots. Preserve x0 and
 // x1 before using x0 to carry the slot number to the common prologue.
@@ -183,3 +220,4 @@ fun vector_address(constexpr synchronous: interrupt_handler, constexpr irq: inte
 unsafe fun install_vectors(constexpr synchronous: interrupt_handler, constexpr irq: interrupt_handler, constexpr fiq: interrupt_handler, constexpr serror: interrupt_handler) {
     unsafe load_vectors(vector_address(synchronous, irq, fiq, serror))
 }
+#endif

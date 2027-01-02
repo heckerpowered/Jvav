@@ -5,6 +5,13 @@ import std.math
 import std.math.bit
 import std.io.compression.detail
 
+private val gzip_id1: byte = 0x1F
+private val gzip_id2: byte = 0x8B
+private val gzip_deflate: byte = 0x08
+private val gzip_os_unknown: byte = 0xFF
+private val zlib_deflate_32k: byte = 0x78
+private val bucket_mask: byte = 0xFF
+
 constexpr val compression_workspace_size: usize = 98336
 
 // A stored block is already byte-aligned after its flag byte. LEN and
@@ -93,7 +100,7 @@ private fun repeated_phrases(work: span<byte>, length: usize): bool {
         fill_bytes(table.data, 0, table.length)
         var hits = 0
         for (var i: usize = 0; i < 512; i += 1) {
-            val bucket = triple(input.data[i], input.data[i + 1], input.data[i + 2]) & 255
+            val bucket = triple(input.data[i], input.data[i + 1], input.data[i + 2]) & bucket_mask
             val entry = &table.data[2 * bucket]
             val prior = read_unaligned<uint16>(entry) as int - 1
             if (prior >= 0 && prior + 1 < i as int && match_length(input, prior, i as int, 24) == 24) {
@@ -189,7 +196,7 @@ private inline fun sift(nodes: span<uint32>, start: usize, size: usize, value: u
 }
 
 /**
- * Incremental encoder. Calls borrow the same exclusive workspace until the
+ * Incremental encoder. The encoder requires exclusive access to the same workspace until the
  * final output drains. A level of zero stores bytes. Higher levels search
  * more candidates in each hash chain. Level one can skip interior
  * dictionary entries in repetitive blocks. The default (-1) uses level six.
@@ -398,7 +405,7 @@ struct compressor(private val format: compression_format = compression_format.zl
     private mut fun begin_stream(work: span<byte>) {
         this.started = true
         if (this.format == compression_format.zlib) {
-            this.byte_out(work, 120)
+            this.byte_out(work, zlib_deflate_32k)
             var flag: uint8 = 156
             if (this.level >= 0 && this.level < 2) flag = 1
             else if (this.level >= 2 && this.level < 6) flag = 94
@@ -406,11 +413,11 @@ struct compressor(private val format: compression_format = compression_format.zl
             this.byte_out(work, flag)
         } else if (this.format == compression_format.gzip) {
             this.checksum = 0xffffffff
-            this.byte_out(work, 31)
-            this.byte_out(work, 139)
-            this.byte_out(work, 8)
+            this.byte_out(work, gzip_id1)
+            this.byte_out(work, gzip_id2)
+            this.byte_out(work, gzip_deflate)
             for (var i = 0; i < 6; i += 1) this.byte_out(work, 0)
-            this.byte_out(work, 255)
+            this.byte_out(work, gzip_os_unknown)
         }
     }
 

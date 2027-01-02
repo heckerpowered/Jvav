@@ -1,4 +1,4 @@
-// jvav:target mobile
+#if target.mobile
 namespace std.io.archive
 
 import std.memory.buffer
@@ -10,3 +10,4 @@ fun zip_map(source: string): zip_storage { throw zip_error.unsupported }
 fun zip_compress(source: string, destination: string, level: int, password: string?, workers: int, progress: zip_progress, zip64: bool) { throw zip_error.unsupported }
 fun zip_extract(source: string, destination: string, password: string?, limit: usize, progress: zip_progress) { throw zip_error.unsupported }
 fun zip_run(op: zip_operation, token: cancellation_token?): awaitable<void> { throw zip_error.unsupported }
+#endif

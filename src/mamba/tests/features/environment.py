@@ -1,5 +1,9 @@
 """Verify desktop environment round trips and path queries."""
 
+import json
+import sys
+import tempfile
+
 
 def verify(run, reject):
     run(r"""
@@ -173,3 +177,50 @@ fun main(): int {
     return 0
 }
 """)
+
+    if sys.platform == "darwin":
+        with tempfile.TemporaryDirectory() as directory:
+            run(r"""
+import std.system
+import std.io.filesystem
+
+#if target.darwin
+import std.system.posix.unistd
+import std.system.posix.sys.stat
+import std.system.posix.stdio
+import std.system.posix.fcntl
+#endif
+
+fun main(): int {
+#if target.darwin
+    unsafe { if (chdir(c%s) != 0) return 18 }
+#endif
+    val first = environment.current_directory
+    if (!first.is_absolute()) return 1
+#if target.darwin
+    unsafe {
+        if (mkdir(c"real", 448) != 0 || symlink(c"real", c"alias") != 0 || chdir(c"alias") != 0) return 2
+        val original = environment.current_directory
+        if (original.text != first.text + "/real") return 3
+        if (rename(c"../real", c"../renamed") != 0) return 4
+        if (environment.current_directory.text != first.text + "/renamed") return 5
+        if (original.text != first.text + "/real") return 6
+        if (mkdir(c"中文", 448) != 0 || chdir(c"中文") != 0) return 7
+        if (environment.current_directory.text != first.text + "/renamed/中文") return 8
+        if (chdir(c"../..") != 0 || environment.current_directory.text != first.text) return 9
+        val parent = open(c".", 0)
+        if (parent < 0) return 14
+        if (mkdir(c"removed", 448) != 0 || chdir(c"removed") != 0) return 11
+        if (rmdir(c"../removed") != 0) return 12
+        try { discard environment.current_directory; return 13 } catch (environment_error.unavailable) {}
+        // A new directory can reuse the old name while this process
+        // still holds the removed one as its working directory.
+        if (mkdirat(parent, c"removed", 448) != 0) return 15
+        try { discard environment.current_directory; return 16 } catch (environment_error.unavailable) {}
+        if (fchdir(parent) != 0 || close(parent) != 0 || environment.current_directory.text != first.text) return 17
+        if (chdir(c"/") != 0 || environment.current_directory.text != "/") return 10
+    }
+#endif
+    return 0
+}
+""" % json.dumps(directory, ensure_ascii=False))

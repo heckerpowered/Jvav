@@ -6,7 +6,88 @@ import tempfile
 
 
 def verify(run, reject):
+    def run_with_short_writes(source):
+        device = Path(__file__).resolve().parents[4] / "test/stdlib/src/devices.jvav"
+        run(["import stdlib_tests.devices\n" + source, device.read_text(encoding="utf-8")])
+
     run(r"""
+import std.io
+import std.io.buffer
+import std.memory
+
+fun main(): int {
+    val input = memory_buffer(513)
+    for (var i: usize = 0; i < 513; i += 1) input.bytes[i] = (i % 251) as byte
+    input.size = 513
+    try { discard input.chunks(0); return 1 } catch (stream_error.invalid_size) {}
+    val range = input.chunks(256)
+    val it = range.iterator()
+    if (input.cursor != 0 || !it.has_next() || !it.has_next() || input.cursor != 256) return 2
+    val part = it.next()
+    if (part.length != 256 || part[0] != 0 || part[255] != 4) return 3
+    val mid = it.next()
+    if (mid.length != 256 || mid[0] != 5 || mid[255] != 9) return 4
+    val last = it.next()
+    if (last.length != 1 || last[0] != 10 || it.has_next() || it.has_next()) return 5
+    try { discard it.next(); return 6 } catch (stream_error.truncated) {}
+    input.rewind()
+    for (chunk in range) {
+        if (chunk.length != 256 || chunk[255] != 4) return 7
+        break
+    }
+    if (input.remaining() != 257) return 8
+    var n: usize = 256
+    for (chunk in input.chunks(7)) {
+        for (var i: usize = 0; i < chunk.length; i += 1) {
+            if (chunk[i] != (n % 251) as byte) return 9
+            n += 1
+        }
+    }
+    if (n != 513 || input.remaining() != 0) return 10
+    return 0
+}
+""")
+
+    run(r"""
+import std.io
+import std.io.buffer
+import std.memory
+
+class source {
+    mut var reads = 0
+    inline fun read_some(dst: span<byte>): io_result {
+        this.reads += 1
+        if (this.reads == 2) return io_result(0, -1)
+        if (this.reads > 3) return io_result(0, 0)
+        if (dst.length == 0) return io_result(0, -1)
+        dst[0] = this.reads as byte
+        return io_result(1, 0)
+    }
+}
+
+fun main(): int {
+    val input = memory_buffer(37)
+    input.size = 37
+    for (var i: usize = 0; i < input.size; i += 1) input.bytes[i] = i as byte
+    var seen: usize = 0
+    for (part in input.chunks(64)) {
+        if (part.length != 37 || part[0] != 0 || part[36] != 36) return 1
+        seen += part.length
+    }
+    if (seen != 37 || input.remaining() != 0) return 2
+    for (part in input.chunks(128)) return 3
+    val reader = source()
+    val it = reader.chunks(64).iterator()
+    val first = it.next()
+    if (first.length != 1 || first[0] != 1) return 4
+    try { discard it.has_next(); return 5 } catch (stream_error.read_failed) {}
+    val last = it.next()
+    if (last.length != 1 || last[0] != 3 || it.has_next() || reader.reads != 4) return 6
+    return 0
+}
+""")
+
+    run_with_short_writes(r"""
 import std.io
 import std.io.buffer
 import std.memory
@@ -28,7 +109,7 @@ fun main(): int {
     }
     if (count != 3 || out.calls != 8) return 3
     input.rewind()
-    val dst = memory_buffer(5)
+    val dst = limited_output(memory_buffer(5))
     val tail = memory_buffer(2)
     for (part in input.chunks(7)) {
         var cursor = write_cursor(part)
@@ -186,7 +267,7 @@ fun main(): int {
     return 0
 }
 """)
-    run("""
+    run_with_short_writes("""
 import std.io
 import std.io.buffer
 import std.memory
@@ -208,7 +289,7 @@ async fun main(): awaitable<int> {
         count += 1
     }
     if (count != 3) return 6
-    val dst = memory_buffer(2)
+    val dst = limited_output(memory_buffer(2))
     var cursor = write_cursor(data.bytes)
     try { await dst.write_async(cursor); return 7 } catch (stream_error.write_failed) {}
     if (cursor.position != 2 || cursor.remaining != 3) return 8
@@ -442,7 +523,7 @@ async fun main(): awaitable<int> {
     return 0
 }
 """)
-    run(r"""
+    run_with_short_writes(r"""
 import std.io
 import std.io.buffer
 import std.memory
@@ -477,14 +558,14 @@ async fun main(): awaitable<int> {
     if (src.cursor != 3 || data.as_string() != "abc45") return 8
     src.rewind()
     val dest = memory_buffer(1)
-    try { discard await dest.transmit_exactly_async(src, 3); return 9 } catch (stream_error.write_failed) {}
+    try { discard await limited_output(dest).transmit_exactly_async(src, 3); return 9 } catch (stream_error.write_failed) {}
     if (dest.size != 1 || src.cursor != 3) return 10
     try { discard await dest.transmit_exactly_async(src, 1); return 11 } catch (stream_error.truncated) {}
     return 0
 }
 """)
 
-    run(r"""
+    run_with_short_writes(r"""
 import std.io
 import std.io.buffer
 import std.memory
@@ -495,7 +576,7 @@ async fun main(): awaitable<int> {
     val dst = memory_buffer(16385)
     for (var i: usize = 0; i < src.bytes.length; i += 1) src.bytes[i] = i as byte
     src.size = 32770
-    val short = dst.transmit_exactly(src, 32770)
+    val short = limited_output(dst).transmit_exactly(src, 32770)
     if (short.bytes != 16385 || short.error != -5 || short.offset != 1 || short.pending != 16383) return 1
     if (src.cursor != 32768 || dst.size != 16385 || dst.bytes[16384] != 0) return 2
     dst.clear()
@@ -521,7 +602,7 @@ async fun main(): awaitable<int> {
 }
 """)
 
-    run(r"""
+    run_with_short_writes(r"""
 import std.io.buffer
 import std.memory
 import std.memory.buffer
@@ -549,7 +630,7 @@ fun main(): int {
     if (from_bytes.stamp != item.stamp || from_bytes.ratio != item.ratio || from_bytes.tag != item.tag || from_bytes.delta != item.delta) return 5
 
     val small = memory_buffer(5)
-    try { binary.write(small, h, endian.big); return 6 } catch (binary_error.write_failed) {}
+    try { binary.write(limited_output(small), h, endian.big); return 6 } catch (binary_error.write_failed) {}
     if (small.size != 5 || small.bytes[0] != 3 || small.bytes[3] != 0x33 || small.bytes[4] != 0x44) return 7
     try { discard binary.read<header>(small); return 8 } catch (binary_error.truncated) {}
     if (small.cursor != 5) return 9
@@ -882,6 +963,37 @@ fun main(): int {
     val space = encode_utf8("GET /a b HTTP/1.1")
     space.writable[5] = 255
     if (other.start(space.bytes)) return 29
+    val list = encode_utf8("X:\t\r\nY: other\r\nx: first\r\nX:\r\nx: last\r\n")
+    if (http_field(list, "x") != "" || http_list_field(list, "X") != ", first, , last") return 30
+    if (http_list_field(list, "y") != "other" || http_list_field(list, "z") != "") return 31
+    if (http_list_field(encode_utf8("X:\r\nx:\t\r\n"), "x") != ", ") return 32
+    return 0
+}
+""")
+
+    run(r"""
+import std.network
+import std.network.grpc
+import std.text
+import std.text.encoding
+import std.memory.buffer
+
+fun message(encoded: string): string {
+    val fields = "Content-Type: application/grpc+proto\r\ngrpc-status: 7\r\ngrpc-message: " + encoded + "\r\n"
+    val response = http_response(200, encode_utf8(fields), byte[](0), "HTTP/2 200")
+    return grpc_client.decode(response).message
+}
+
+fun main(): int {
+    if (message("") != "" || message("a%") != "a%" || message("%2") != "%2") return 1
+    if (message("a+b%20%25%2f%00") != "a+b %/\0" || message("%Gg%%41") != "%Gg%A") return 2
+    if (message("%20%Ed%A0%80") != "%20%Ed%A0%80" || message("%C3") != "%C3") return 3
+    for (var i: usize = 0; i <= 144; i += 1) {
+        val prefix = "x".repeat(i)
+        if (message(prefix) != prefix) return 4
+        if (message(prefix + "%e6%B0%b4") != prefix + "水") return 5
+        if (message("%41" + prefix + "%4") != "A" + prefix + "%4") return 6
+    }
     return 0
 }
 """)

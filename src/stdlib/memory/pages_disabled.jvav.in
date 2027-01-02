@@ -1,4 +1,4 @@
-// jvav:target freestanding
+#if target.freestanding || target.wasm
 namespace std.memory.pages
 
 import std.runtime
@@ -13,3 +13,4 @@ unsafe noexcept fun map_pages(bytes: usize): void* { fastfail() }
 unsafe noexcept fun unmap_pages(address: void*, bytes: usize) { fastfail() }
 
 unsafe noexcept fun try_map_pages(bytes: usize): void* = null
+#endif

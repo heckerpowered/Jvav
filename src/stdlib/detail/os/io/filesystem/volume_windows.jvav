@@ -1,0 +1,40 @@
+#if target.windows
+namespace std.detail.os.io.storage
+
+import std.collections
+import std.io.storage
+import std.io.filesystem
+import std.memory
+import std.system.windows.fileapi
+import std.text.encoding
+
+private unsafe fun field(p: view char16*, capacity: usize): string {
+    unsafe {
+        var n: usize = 0
+        while (n < capacity && p[n] != '\0') n += 1
+        return decode_utf16(span<view byte>(p as view void* as view byte*, n * 2))
+    }
+}
+fun mounted_volumes(): vector<volume> {
+    val result = vector<volume>()
+    var root: char16[4] = { 'A', ':', '\\', '\0' }
+    var format: char16[256] = {}
+    var label: char16[256] = {}
+    var total: uint64 = 0
+    var free: uint64 = 0
+    unsafe {
+        var mask = GetLogicalDrives()
+        if (mask == 0) throw file_error.read_failed
+        for (var i = 0; i < 26; i += 1) {
+            val present = (mask & 1) != 0
+            mask >>= 1
+            if (!present) continue
+            root[0] = ('A' + i) as char16
+            if (GetDiskFreeSpaceExW(&root[0], &free as void*, &total as void*, null) == 0) continue
+            if (GetVolumeInformationW(&root[0], &label[0], 256, null, null, null, &format[0], 256) == 0) continue
+            result.push_back(volume(field(&root[0], 4), field(&label[0], 256), field(&format[0], 256), total, free))
+        }
+    }
+    return result
+}
+#endif

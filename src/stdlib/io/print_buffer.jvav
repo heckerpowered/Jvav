@@ -1,7 +1,227 @@
 namespace std.io
 
+import std.detail.optimization
 import std.memory
+import std.io.device
+import std.system
 import std.format.integer
+import std.type_traits
+import std.runtime
+
+/** Borrows UTF-8 text for the duration of the print operation. */
+inline fun print_scatter<T>(item: view T): string_view where is_one_of<T, string, string_view>() = string_view(item)
+
+// Only these leaf printers can borrow a writable output window.
+private inline fun print_reserve_size<T>(item: view T): usize where is_one_of<T, int8, int16, int>() = 11
+private inline fun print_reserve_size<T>(item: view T): usize where is_one_of<T, byte, uint8, uint16, uint32>() = 10
+private inline fun print_reserve_size<T>(item: view T): usize where is_one_of<T, int64, uint64>() = 20
+private inline fun print_reserve_size<T>(item: view T): usize where is_same<T, char8>() = 1
+private inline fun print_reserve_size<T>(item: view T): usize where is_same<T, bool>() = 5
+
+private inline fun reserve_width<T>(item: view T): usize {
+    if constexpr (requires { ::std.io.print_scatter(item) }) return ::std.io.print_scatter(item).size()
+    else if constexpr (requires { ::std.io.print_reserve_size(item) }) return ::std.io.print_reserve_size(item)
+    else return usize.max_value
+}
+
+private inline fun reserve_fits<T...>(available: usize, newline: bool, items: view T...): bool {
+    var width: usize = newline ? 1 : 0
+    for (item in items) {
+        val n = ::std.io.reserve_width(item)
+        if (n == usize.max_value || n > usize.max_value - width) return false
+        width += n
+    }
+    return width <= available
+}
+
+// Small strings use forward stores so a literal can fold to immediate
+// bytes even if a view aliases.
+private inline fun copy_print_text(dst: span<byte>, text: string_view): usize {
+    val size = text.size()
+    if (size > 8) return copy_utf8(dst, text, 0, false)
+    val src = text.as_bytes()
+    for (var i: usize = 0; i < size; i += 1) dst[i] = src[i]
+    return size
+}
+
+private inline fun print_reserve_define(dst: span<byte>, item: view bool): usize = copy_print_text(dst, item ? "true" : "false")
+
+private inline fun print_reserve_define(dst: span<byte>, item: view char8): usize {
+    dst[0] = item
+    return 1
+}
+
+private inline fun print_reserve_define<T>(dst: span<byte>, item: view T): usize where is_one_of<T, int8, int16, int>() {
+    val n = item as int64
+    if (n < 0) {
+        dst[0] = '-'
+        return 1 + format_decimal(dst.subspan(1, 10), (-n) as uint32)
+    }
+    return format_decimal(dst, n as uint32)
+}
+
+private inline fun print_reserve_define<T>(dst: span<byte>, item: view T): usize where is_one_of<T, byte, uint8, uint16, uint32>() = format_decimal(dst, item as uint32)
+private inline fun print_reserve_define(dst: span<byte>, item: view uint64): usize = __format_decimal64(dst, item)
+
+private inline fun print_reserve_define(dst: span<byte>, item: view int64): usize {
+    if (item < 0) {
+        dst[0] = '-'
+        val magnitude = (-(item + 1)) as uint64 + 1
+        return 1 + __format_decimal64(dst.subspan(1, 19), magnitude)
+    }
+    return __format_decimal64(dst, item as uint64)
+}
+
+private inline fun print_reserved_value<T>(data: span<byte>, pos: usize, item: view T): usize {
+    if constexpr (requires { ::std.io.print_scatter(item) } || requires { ::std.io.print_reserve_size(item) }) {
+        val width = ::std.io.reserve_width(item)
+        unsafe { __assume(pos <= data.length && width <= data.length - pos) }
+        val dst = data.subspan(pos, width)
+        if constexpr (requires { ::std.io.print_scatter(item) }) return copy_print_text(dst, ::std.io.print_scatter(item))
+        else return ::std.io.print_reserve_define(dst, item)
+    } else return 0
+}
+
+// Exact sizes are distinct from upper bounds. Never invoke user code to
+// preflight an output that might need to be retried.
+inline fun __print_value_size<T>(item: view T): usize {
+    if constexpr (requires { ::std.io.print_scatter(item) }) return ::std.io.print_scatter(item).size()
+    else if constexpr (is_integer<T>() && requires { dec(item) }) return formatted_size(dec(item))
+    else return usize.max_value
+}
+
+inline fun __print_value_size<integer_format>(item: view integer_format): usize = formatted_size(item)
+inline fun __print_value_size<bool>(item: view bool): usize = item ? 4 : 5
+inline fun __print_value_size<char8>(item: view char8): usize = 1
+inline fun __print_value_size<uint64>(item: view uint64): usize {
+    if (item > int64.max_value as uint64) return 1 + formatted_size(dec((item / 10) as int64))
+    return formatted_size(dec(item as int64))
+}
+
+/** Tracks formatted bytes in a fixed block of memory with no overflow destination. */
+struct memory_print_buffer {
+    /** Points to the start of the caller's output buffer. */
+    val data: byte*
+    /** Gets the total number of writable bytes in the buffer. */
+    val capacity: usize
+    /** Counts the bytes currently buffered, starting at `data`. */
+    var used: usize
+
+    // A missing count means arithmetic overflow. An unknown formatter
+    // returns the sentinel instead so its owner can stage the result once.
+    friend(required_bytes, print_memory, print_fixed) private static inline fun required_size<T...>(newline: bool, items: view T...): usize? {
+        var count: usize = newline ? 1 : 0
+        for (item in items) {
+            val n = ::std.io.__print_value_size(item)
+            if (n == usize.max_value) return n
+            if (n > usize.max_value - count) return null
+            count += n
+        }
+        return count
+    }
+
+    // Leave the destination untouched when a printer needs staging or the
+    // complete record may not fit. Advance the offset only on success.
+    friend(string_buffer, print_memory, print_fixed, print_to_stream_buffer) private static inline fun append_reserved<T...>(dst: span<byte>, pos: mut usize, newline: bool, items: view T...): bool {
+        if (pos > dst.length || !reserve_fits(dst.length - pos, newline, items...)) return false
+        for (item in items) pos += ::std.io.print_reserved_value(dst, pos, item)
+        if (newline) {
+            dst[pos] = '\n'
+            pos += 1
+        }
+        return true
+    }
+
+    // The descriptor owns the drain operation. Keep file, socket and pipe
+    // error handling in write_print_chunk, including partial writes.
+    friend(print_file, print_tcp, print_pipe, print_to_stream) private static unsafe inline fun write_record<Buffer, T...>(output: Buffer*, newline: bool, items: view T...): bool
+        unsafe requires __exclusive(output) {
+        unsafe {
+            var end = output.used
+            val dst = span<byte>(output.data, output.capacity)
+            if (memory_print_buffer.append_reserved(dst, end, newline, items...)) output.used = end
+            else if (!print_buffered(output, newline, items...)) return false
+            return drain_print_buffer(output)
+        }
+    }
+
+    // A line-buffered stream must still flush at each embedded LF. Single
+    // fields retain their native specializations (including text plus LF).
+    friend(print_nolock, println_nolock) private static inline fun try_print_record<T...>(channel: stream, newline: bool, items: view T...): bool?
+        requires __exclusive(channel) {
+        var count: usize = 0
+        var composite = false
+        for (item in items) {
+            if constexpr (typeof(item).is_struct) composite = true
+            if (::std.io.reserve_width(item) == usize.max_value) return null
+            count += 1
+        }
+        if ((count < 2 && !composite) || stream_line_buffered(channel) || !stream_writable(channel)) return null
+        unsafe {
+            val capacity = __stream_capacity(channel)
+            if (capacity != 0) {
+                val dst = __stream_output_buffer(channel)
+                var end = __stream_size(channel)
+                if (dst.length != capacity || end > capacity) return false
+                if (memory_print_buffer.append_reserved(dst, end, newline, items...)) {
+                    __stream_set_size(channel, end)
+                    return end < capacity || flush_nolock(channel)
+                }
+                // A conservative integer bound can exceed the tail even when
+                // the actual digits fit. Do not force an early device write.
+                val actual = memory_print_buffer.required_size(newline, items...) ?: return null
+                if (actual < capacity - end) return null
+            }
+            return scatter_record(channel, newline, items...)
+        }
+    }
+}
+
+// Borrow long text from the arguments. Pack adjacent numbers and small
+// fields in one range. No bytes have been submitted if the pack is too large.
+private unsafe fun scatter_record<T...>(channel: stream, newline: bool, items: view T...): bool?
+    unsafe requires __exclusive(channel) {
+    val inline_text_bytes: usize = 16
+    var scratch: byte[256] = {}
+    val dst = span<byte>(scratch)
+    var ranges: io_scatter[16] = {}
+    var count: usize = 0
+    var start: usize = 0
+    var pos: usize = 0
+    for (item in items) {
+        if constexpr (requires { ::std.io.print_scatter(item) }) {
+            val text = ::std.io.print_scatter(item)
+            if (text.size() > inline_text_bytes) {
+                if (start != pos) {
+                    if (count >= ranges.length) return null
+                    ranges[count] = io_scatter(dst.subspan(start, pos - start))
+                    count += 1
+                    start = pos
+                }
+                if (count >= ranges.length) return null
+                ranges[count] = io_scatter(text.as_bytes())
+                count += 1
+            } else {
+                if (text.size() > dst.length - pos) return null
+                pos += ::std.io.print_reserved_value(dst, pos, item)
+            }
+        } else {
+            if (::std.io.reserve_width(item) > dst.length - pos) return null
+            pos += ::std.io.print_reserved_value(dst, pos, item)
+        }
+    }
+    if (newline) {
+        if (pos >= dst.length) return null
+        dst[pos] = '\n'
+        pos += 1
+    }
+    if (start != pos) {
+        if (count >= ranges.length) return null
+        ranges[count] = io_scatter(dst.subspan(start, pos - start))
+        count += 1
+    }
+    return scatter_write_all_nolock(channel, span<view io_scatter>(ranges).subspan(0, count)).error == 0
+}
 
 // Each descriptor has data, capacity and used. A fixed buffer has no
 // destination for overflow. Streaming devices supply a prefix writer.
@@ -134,7 +354,7 @@ private unsafe fun print_sized_integer<Buffer>(channel: Buffer*, item: integer_f
 unsafe inline fun print_buffered<Buffer, T...>(output: value Buffer, newline: bool, items: view T...): bool
     unsafe requires __exclusive(output) {
     for (item in items) {
-        if (!print_value_nolock(output, item)) return false
+        unsafe { if (!::std.io.print_value_nolock(output, item)) return false }
     }
     if (newline) return print_value_nolock(output, '\n')
     return true
@@ -148,11 +368,8 @@ struct device_print_buffer<Output> {
     var used: usize
 }
 
-noexcept fun print_to_stream<Output, T...>(target: Output, newline: bool, items: view T...): bool {
+fun print_to_stream<Output, T...>(target: Output, newline: bool, items: view T...): bool {
     var bytes: byte[4096] = {}
     var buffer = device_print_buffer<Output>(target, &bytes[0], bytes.length, 0)
-    unsafe {
-        if (!print_buffered(&buffer, newline, items...)) return false
-        return drain_print_buffer(&buffer)
-    }
+    unsafe { return memory_print_buffer.write_record(&buffer, newline, items...) }
 }

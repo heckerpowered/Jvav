@@ -1,4 +1,4 @@
-// jvav:target arm64
+#if target.posix && target.aarch64
 namespace std.io.buffer
 
 import std.io
@@ -91,7 +91,7 @@ private unsafe noexcept fun write_blocks(dst: byte*, indices: byte*, stride: usi
     ret()
 }
 
-private unsafe noexcept fun write_hundreds<Width: int>(dst: byte*, first: int, groups: usize) {
+private unsafe noexcept fun write_hundreds<val Width: int>(dst: byte*, first: int, groups: usize) {
     val mask: string_view = decimal_indices(Width)
     val stride = Width as usize * 100
     var indices: byte[1228] = {}
@@ -112,7 +112,7 @@ private unsafe noexcept fun write_hundreds<Width: int>(dst: byte*, first: int, g
 
 // Reserve whole lines only. An exact fill, including its flush and failure
 // edge, belongs to the original scalar call. No bytes are sent here.
-private unsafe noexcept inline fun append_lines<Width: int>(buffer: mut buffered_stream, first: int, limit: int): int {
+private unsafe noexcept inline fun append_lines<val Width: int>(buffer: mut buffered_stream, first: int, limit: int): int {
     val width = Width as usize
     val data = buffer.bytes
     val start = buffer.used
@@ -163,3 +163,4 @@ private unsafe noexcept inline fun try_write_integer_lines(buffer: mut buffered_
         return append_lines<11>(buffer, first, limit)
     }
 }
+#endif

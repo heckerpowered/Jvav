@@ -1,4 +1,4 @@
-// jvav:target freestanding
+#if target.freestanding || target.wasm
 namespace std.io.archive
 
 import std.memory
@@ -15,3 +15,4 @@ fun zip_run(op: zip_operation, token: cancellation_token?): awaitable<void> { th
 
 // There is no implicit entropy provider on bare metal.
 fun zip_salt(dst: span<byte>) { throw zip_error.random_failed }
+#endif

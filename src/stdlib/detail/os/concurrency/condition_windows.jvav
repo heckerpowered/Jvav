@@ -1,0 +1,27 @@
+#if target.windows
+namespace std.detail.os.concurrency.sync
+
+import std.concurrency.sync
+import std.system.windows.errhandlingapi
+import std.system.windows.winnt
+import std.system.windows.synchapi
+import std.system.windows.processthreadsapi
+
+class native_condition {
+    private mut var gate = RTL_SRWLOCK(null)
+    private mut var event = RTL_CONDITION_VARIABLE(null)
+
+    fun acquire() { unsafe { AcquireSRWLockExclusive(&this.gate) } }
+    fun release() { unsafe { ReleaseSRWLockExclusive(&this.gate) } }
+    fun wait() {
+        unsafe { if (SleepConditionVariableSRW(&this.event, &this.gate, uint32.max_value, 0) == 0) throw __system_error(sync_error.wait_failed, GetLastError() as uintptr) }
+    }
+    fun wake(all: bool) {
+        unsafe {
+            if (all) WakeAllConditionVariable(&this.event)
+            else WakeConditionVariable(&this.event)
+        }
+    }
+}
+fun lock_thread_id(): uintptr = unsafe GetCurrentThreadId() as uintptr
+#endif

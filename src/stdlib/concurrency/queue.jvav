@@ -1,11 +1,13 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.concurrency.queue
 
+import std.detail.optimization
 import std.collections
 import std.concurrency.sync
 
 /** A bounded FIFO. All three sharing patterns use the same blocking implementation.
  * Closing rejects new pushes and lets consumers drain the remaining items. */
+[handle_policy("shared")]
 class bounded_queue<T> {
     private val changed = condition_variable()
     private val items: ring_buffer<T>
@@ -51,3 +53,4 @@ class bounded_queue<T> {
 using spsc_queue<T> = bounded_queue<T>
 using mpsc_queue<T> = bounded_queue<T>
 using mpmc_queue<T> = bounded_queue<T>
+#endif

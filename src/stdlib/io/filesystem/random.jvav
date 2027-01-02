@@ -1,10 +1,13 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.io.filesystem
 
 import std.io.filesystem.device
 import std.memory
 import std.memory.buffer
 import std.runtime
+
+/** Owner and group are decimal Unix IDs or Windows SID strings. Unix mode is absent on Windows. */
+struct file_permissions(val owner: string, val group: string, val mode: uint32?)
 
 /** Random access to a regular file. Offsets, sizes and transfer counts are bytes.
  * Direct I/O requires system-specific buffer, offset and size alignment. */
@@ -61,10 +64,12 @@ class random_file {
     }
     friend(file_lock) private fun unlock(offset: uint64, length: uint64) { change_file_lock(this.handle, offset, length, false) }
 
+    val permissions: file_permissions get() = read_permissions(this.handle)
+    val owner: string get() = this.permissions.owner
     fun set_permissions(mode: uint32) { set_file_mode(this.handle, mode) }
     fun attribute(name: string_view): byte[] = read_attribute(this.handle, checked_path(working_directory, name))
     fun set_attribute(name: string_view, data: view byte[]) { write_attribute(this.handle, checked_path(working_directory, name), data) }
-    /** Borrow only. Do not close or transfer ownership of the descriptor. */
+    /** No ownership is transferred. Do not close or transfer ownership of the descriptor. */
     unsafe fun native_handle(): uintptr = this.handle
 }
 
@@ -80,3 +85,4 @@ struct file_lock {
     file_lock(view other: file_lock) = delete
     ~file_lock() { try { this.owner.unlock(this.offset, this.length) } catch { fastfail() } }
 }
+#endif

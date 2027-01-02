@@ -7,7 +7,7 @@ import std.runtime
 // The first slot in the shared result can be traced by release_slots.
 struct async_state {
     var value: uint64
-    var error: int
+    var error: exception_status
     var done: bool
     var first: async_frame*
     var last: async_frame*
@@ -111,6 +111,10 @@ private unsafe noexcept fun state(task: object_header*): async_state* {
     unsafe { return payload(task) as void* as async_state* }
 }
 
+private unsafe noexcept fun view_state(task: view object_header*): view async_state* {
+    unsafe { return view_payload(task) as view void* as view async_state* }
+}
+
 // Both kinds of completion start with a value word. For records it points
 // inside the same allocation, past the state and its element destructor.
 // The storage remains stable even after the producer frame has been freed.
@@ -144,7 +148,7 @@ unsafe noexcept fun destroy_record(data: void*, state_size: usize) {
 private noexcept fun destroy_async_record(data: void*, length: usize) {
     unsafe {
         val task = data as async_state*
-        if (task.done && task.error == 0) destroy_record(data, sizeof(async_state))
+        if (task.done && task.error.code == 0) destroy_record(data, sizeof(async_state))
     }
 }
 
@@ -154,7 +158,7 @@ private unsafe noexcept fun initialize_task(task: object_header*, ready: bool): 
         val data = state(task)
         data.owner = current_loop().id
         data.portable = false
-        data.error = 0
+        data.error = empty_status()
         data.done = ready
         data.first = null
         data.last = null
@@ -202,7 +206,7 @@ unsafe noexcept fun async_create_ready_record(size: usize, alignment: usize, des
     unsafe { return create_record_task(size, alignment, destroy, true) }
 }
 
-unsafe noexcept fun async_error(task: object_header*): int* {
+unsafe noexcept fun async_error(task: object_header*): exception_status* {
     unsafe { return &state(task).error }
 }
 
@@ -210,7 +214,7 @@ unsafe noexcept fun async_done(task: object_header*): int {
     unsafe { return state(task).done ? 1 : 0 }
 }
 
-unsafe noexcept fun async_result(task: object_header*, error: int*) {
+unsafe noexcept fun async_result(task: object_header*, error: exception_status*) {
     unsafe {
         val data = state(task)
         if (!data.done) fastfail()
@@ -313,7 +317,7 @@ private unsafe noexcept fun complete(task: object_header*) {
     }
 }
 
-unsafe noexcept fun finish_advance(task: object_header*, available: bool, error: int) {
+unsafe noexcept fun finish_advance(task: object_header*, available: bool, error: exception_status) {
     unsafe {
         val data = state(task)
         data.value = available ? 1 : 0
@@ -435,7 +439,7 @@ struct join_cursor {
 
 private unsafe noexcept fun consume_completion(output: async_state*, task: object_header*) {
     unsafe {
-        if (output.error == 0) output.error = state(task).error
+        if (output.error.code == 0) output.error = state(task).error
         release(task)
     }
 }
@@ -550,13 +554,13 @@ unsafe noexcept fun mark_portable(task: object_header*) {
     unsafe { state(task).portable = true }
 }
 
-unsafe noexcept fun join_one(task: object_header*): int {
+unsafe noexcept fun join_one(task: view object_header*): int {
     unsafe {
         // A null task only queries whether a blocking caller may drive the loop.
-        if (task != null && state(task).done) return 1
+        if (task != null && view_state(task).done) return 1
         if (driving || current_loop().id != 0) return 0
         if (task == null) return 1
-        val saved = select_loop(state(task).owner)
+        val saved = select_loop(view_state(task).owner)
         async_run(task)
         discard select_loop(saved)
         return 1
@@ -623,8 +627,8 @@ unsafe noexcept fun async_step(block: bool): bool {
     }
 }
 
-unsafe noexcept fun async_run(root: object_header*) {
+unsafe noexcept fun async_run(root: view object_header*) {
     unsafe {
-        while (!state(root).done) discard async_step(true)
+        while (!view_state(root).done) discard async_step(true)
     }
 }

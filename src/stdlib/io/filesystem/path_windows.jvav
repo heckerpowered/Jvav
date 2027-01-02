@@ -1,8 +1,8 @@
-// jvav:target windows
+#if target.windows
 namespace std.io.filesystem.syntax
 
-fun separator(c: byte): bool = c == 47 || c == 92
-fun drive(s: string_view): bool = s.size() >= 2 && s[1] == 58 && ((s[0] >= 65 && s[0] <= 90) || (s[0] >= 97 && s[0] <= 122))
+fun separator(c: byte): bool = c == '/' || c == '\\'
+fun drive(s: string_view): bool = s.size() >= 2 && s[1] == ':' && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z'))
 fun slash(): string = "\\"
 fun absolute_root(size: usize): bool = size > 2
 fun unc_root(s: string_view): usize {
@@ -16,3 +16,4 @@ fun unc_root(s: string_view): usize {
     }
     return 1
 }
+#endif

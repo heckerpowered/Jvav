@@ -1,0 +1,344 @@
+#if target.desktop && target.posix
+namespace std.detail.os.system.process
+
+import std.system.process
+import std.collections
+import std.io
+import std.memory
+import std.memory.allocator
+import std.memory.buffer
+import std.time
+import std.utility
+import std.system.posix.types
+import std.system.posix.sys.resource
+import std.system.posix.unistd
+import std.system.posix.fcntl
+import std.system.posix.poll
+import std.system.posix.sys.socket
+import std.system.posix.string
+
+extern "C" {
+    fun posix_spawn_file_actions_init(actions: void*): int
+    fun posix_spawn_file_actions_destroy(actions: void*): int
+    fun posix_spawn_file_actions_adddup2(actions: void*, fd: int, dest: int): int
+    fun posix_spawn_file_actions_addchdir_np(actions: void*, path: view char*): int
+    fun posix_spawn(pid: int*, program: view char*, actions: void*, attributes: void*, argv: char**, env: char**): int
+    fun waitpid(pid: int, status: int*, options: int): int
+    fun kill(pid: int, signal: int): int
+}
+
+fun same_env_key(a: string_view, b: string_view): bool = a == b
+fun same_process_name(a: string_view, b: string_view): bool = a == b
+
+fun fail_query(code: int) {
+    throw __system_error(query_error(code), code as uintptr)
+}
+
+fun query_error(code: int): process_error {
+    if (code == 2 || code == 3) return process_error.not_found
+    if (code == 1 || code == 13) return process_error.access_denied
+    return process_error.query_failed
+}
+
+fun own_pid(): uint32 { unsafe { return getpid() as uint32 } }
+
+// The standalone linker has no 128-bit division runtime. Split before
+// scaling so even the product of the remainder and numerator fits uint64.
+fun tick_duration(ticks: uint64, numerator: uint32, denominator: uint32): duration {
+    if (denominator == 0) throw process_error.query_failed
+    val whole = ticks / denominator as uint64
+    val fraction = (ticks % denominator as uint64) * numerator as uint64 / denominator as uint64
+    return checked_duration(whole as bitint(128) * numerator + fraction)
+}
+
+fun append_visible(samples: mut vector<process_sample>, id: uint32) {
+    if (id == 0) return
+    try { samples.push_back(read_process(id)) }
+    catch (error: process_error) {
+        if (error != process_error.not_found && error != process_error.access_denied && error != process_error.invalid_encoding) throw error
+    }
+}
+
+fun pause_wait() { unsafe { discard usleep(1000) } }
+fun close_pipe(handle: uintptr) { unsafe { discard close(handle as int) } }
+
+fun pipe_write(handle: uintptr, src: span<view byte>): io_result {
+    unsafe {
+        var n = send(handle as int, src.data as view void*, src.length, no_signal)
+        while (n < 0 && interrupted()) n = send(handle as int, src.data as view void*, src.length, no_signal)
+        if (n < 0) return io_result(0, -1)
+        return io_result(n as usize, 0)
+    }
+}
+
+fun pipe_read(handle: uintptr, dst: span<byte>): io_result {
+    unsafe {
+        var n = unistd.read(handle as int, dst.data as void*, dst.length)
+        while (n < 0 && interrupted()) n = unistd.read(handle as int, dst.data as void*, dst.length)
+        if (n < 0) return io_result(0, -1)
+        return io_result(n as usize, 0)
+    }
+}
+
+fun pipe_ready(handle: uintptr): bool {
+    var item = pollfd(handle as int, 1, 0)
+    unsafe {
+        val n = poll(&item, 1, 0)
+        if (n < 0 && !interrupted()) throw __system_error(process_error.pipe_failed, (*process_errno()) as uintptr)
+        return n > 0
+    }
+}
+
+// Ignore a closed stream and let read_some distinguish buffered data,
+// EOF and errors. A hangup can arrive together with the last bytes.
+fun wait_pipes(output: uintptr, error: uintptr): pair<bool, bool> {
+    var fds: pollfd[2] = {
+        pollfd(output != 0 ? output as int : -1, POLLIN as int16, 0),
+        pollfd(error != 0 ? error as int : -1, POLLIN as int16, 0)
+    }
+    unsafe {
+        while (poll(&fds[0], 2, -1) < 0) {
+            if (!interrupted()) throw __system_error(process_error.pipe_failed, (*process_errno()) as uintptr)
+        }
+    }
+    return pair<bool, bool>(fds[0].revents != 0, fds[1].revents != 0)
+}
+
+private fun wait_child(pid: int, options: int): int {
+    var status = 0
+    unsafe {
+        var result = waitpid(pid, &status, options)
+        while (result < 0 && interrupted()) result = waitpid(pid, &status, options)
+        if (result == 0) return -2
+        if (result < 0) return -1
+        return status
+    }
+}
+
+// A detached waiter receives only a PID. Never share managed objects with it.
+noexcept fun reap_child(argument: void*): void* {
+    unsafe { discard wait_child(argument as uintptr as int, 0) }
+    return null
+}
+
+class native_child {
+    val id: uint32
+    val wait_source: uintptr get() = this.id as uintptr
+    private mut var live = true
+
+    friend(launch) private native_child(pid: int) { this.id = pid as uint32 }
+
+    ~native_child() {
+        if (this.live && wait_child(this.id as int, no_hang) == -2) {
+            unsafe { if (!background_wait(this.id as int)) discard wait_child(this.id as int, 0) }
+        }
+    }
+
+    fun status(block: bool): process_result? {
+        if (!this.live) throw process_error.wait_failed
+        var flags = no_hang
+        if (block) flags = 0
+        val code = wait_child(this.id as int, flags)
+        if (code == -2) return null
+        this.live = false
+        if (code < 0) throw process_error.wait_failed
+        if ((code & 127) != 0) return process_result(code & 127, true)
+        return process_result((code >> 8) & 255)
+    }
+
+    fun terminate() {
+        if (!this.live) throw process_error.kill_failed
+        unsafe { if (kill(this.id as int, 9) != 0) throw __system_error(process_error.kill_failed, (*process_errno()) as uintptr) }
+    }
+}
+
+// Storage for the opaque file actions (a pointer on Darwin, a record on glibc).
+class spawn_actions {
+    val storage = byte[](128)
+    var initialized = false
+    var input = -1
+    var output = -1
+    var error = -1
+
+    ~spawn_actions() {
+        unsafe {
+            if (this.initialized) discard posix_spawn_file_actions_destroy(this.storage.writable.data as void*)
+            if (this.input >= 0) discard close(this.input)
+            if (this.output >= 0) discard close(this.output)
+            if (this.error >= 0) discard close(this.error)
+        }
+    }
+}
+
+// Keep transient descriptors out of the stdio range, even when the parent
+// started with a closed standard stream. F_DUPFD starts searching at fd 3.
+private fun prepare_fd(raw: int): int {
+    unsafe {
+        var fd = raw
+        if (fd < 3) {
+            fd = fcntl(raw, 0, 3)
+            discard close(raw)
+        }
+        if (fd >= 0 && fcntl(fd, 2, 1) < 0) {
+            discard close(fd)
+            return -1
+        }
+        return fd
+    }
+}
+
+private fun redirect_fd(mode: redirect, index: int, streams: mut process_streams): int {
+    if (mode == redirect.inherit) return -1
+    unsafe {
+        if (mode == redirect.null_device) {
+            val fd = open(c"/dev/null", O_RDWR | O_CLOEXEC)
+            if (fd >= 0) {
+                val ready = prepare_fd(fd)
+                if (ready >= 0) return ready
+            }
+            throw process_error.pipe_failed
+        }
+        var pair: int[2] = {}
+        // A socket pair lets the parent suppress SIGPIPE without changing
+        // the process-wide signal disposition when a child closes stdin.
+        if (index == 0) {
+            if (socketpair(AF_UNIX, SOCK_STREAM, 0, &pair[0]) != 0) throw __system_error(process_error.pipe_failed, (*process_errno()) as uintptr)
+        } else if (pipe(&pair[0]) != 0) throw __system_error(process_error.pipe_failed, (*process_errno()) as uintptr)
+        val parent = prepare_fd(pair[0])
+        val child = prepare_fd(pair[1])
+        if (parent < 0 || child < 0 || (index == 0 && !prepare_writer(parent))) {
+            if (parent >= 0) discard close(parent)
+            if (child >= 0) discard close(child)
+            throw process_error.pipe_failed
+        }
+        if (index == 0) streams.input.attach(parent as uintptr)
+        else if (index == 1) streams.output.attach(parent as uintptr)
+        else streams.error.attach(parent as uintptr)
+        return child
+    }
+}
+
+// argv and envp hold these addresses until posix_spawn returns. Growing the
+// allocator never moves a string whose address is already in either table.
+private fun terminated(strings: mut linear_allocator, text: string_view): char* {
+    if (text.size() == usize.max_value) throw process_error.start_failed
+    val data = strings.try_allocate<byte>(text.size() + 1)
+    unsafe {
+        if (data == null) throw process_error.start_failed
+        if (!text.empty()) copy_bytes(data, text.as_bytes().data, text.size())
+        data[text.size()] = '\0'
+        return data as void* as char*
+    }
+}
+
+private unsafe fun overridden(entry: char*, keys: vector<string>): bool {
+    unsafe {
+        val text = entry as void* as view char8*
+        val bytes = span<view char8>(text, strlen(text))
+        for (key in keys) {
+            val name = string_view(key)
+            if (bytes.length <= name.size() || bytes[name.size()] != '=') continue
+            var i: usize = 0
+            while (i < name.size() && bytes[i] == name[i]) i += 1
+            if (i == name.size()) return true
+        }
+        return false
+    }
+}
+
+private fun check_spawn(status: int, reason: process_error) {
+    if (status != 0) throw __system_error(reason, status as uintptr)
+}
+
+// Darwin's posix_spawnp can fall back to /bin/sh on ENOEXEC. Try each
+// candidate directly instead, without a racy access check before spawning.
+private unsafe fun spawn_program(program: string_view, actions: void*, argv: char**, env: char**): int {
+    var pid = 0
+    var last_error = 0
+    unsafe {
+        for (var i: usize = 0; i < program.size(); i += 1) {
+            if (program[i] == '/') {
+                check_spawn(posix_spawn(&pid, argv[0], actions, null, argv, env), process_error.start_failed)
+                return pid
+            }
+        }
+        var path: view char* = c"/usr/bin:/bin"
+        for (var i: usize = 0; env[i] != null; i += 1) {
+            val entry = env[i]
+            if (entry[0] == 'P' && entry[1] == 'A' && entry[2] == 'T' && entry[3] == 'H' && entry[4] == '=') {
+                path = &entry[5]
+                break
+            }
+        }
+        val directories = span<view byte>(path as view void* as view uint8*, strlen(path as view void* as view char8*))
+        var begin: usize = 0
+        while (begin <= directories.length) {
+            var end = begin
+            while (end < directories.length && directories[end] != ':') end += 1
+            var offset = end - begin
+            if (offset != 0) offset += 1
+            val name = byte[](offset + program.size() + 1)
+            if (offset != 0) {
+                name.put(0, directories.subspan(begin, offset - 1))
+                name.writable[offset - 1] = '/'
+            }
+            name.put(offset, program.as_bytes())
+            val error = posix_spawn(&pid, name.bytes.data as view void* as view char*, actions, null, argv, env)
+            if (error == 0) return pid
+            // ENOENT, EACCES and ENOTDIR allow a later PATH entry to match.
+            if (error != 2 && error != 13 && error != 20) throw __system_error(process_error.start_failed, error as uintptr)
+            if (last_error != 13) last_error = error
+            begin = end + 1
+        }
+    }
+    throw __system_error(process_error.start_failed, last_error as uintptr)
+}
+
+fun launch(program: string, args: vector<string>, directory: string, keys: vector<string>, values: vector<string>, stdin: redirect, stdout: redirect, stderr: redirect, streams: mut process_streams): native_child {
+    val actions = spawn_actions()
+    var strings = linear_allocator()
+    val pointers = byte[]((args.size() + 2) * sizeof(uintptr))
+    unsafe {
+        val argv = span<char*>(pointers.writable.data as void* as char**, args.size() + 2)
+        argv[0] = terminated(strings, program)
+        for (var i: usize = 0; i < args.size(); i += 1) argv[i + 1] = terminated(strings, args[i])
+        val inherited = inherited_env()
+        if (inherited == null) throw process_error.start_failed
+        var count: usize = 0
+        while (inherited[count] != null) count += 1
+        val environment = byte[]((count + keys.size() + 1) * sizeof(uintptr))
+        val env = span<char*>(environment.writable.data as void* as char**, count + keys.size() + 1)
+        var used: usize = 0
+        for (var i: usize = 0; i < count; i += 1) {
+            if (keys.size() != 0 && overridden(inherited[i], keys)) continue
+            env[used] = inherited[i]
+            used += 1
+        }
+        for (var i: usize = 0; i < keys.size(); i += 1) {
+            env[used] = terminated(strings, keys[i] + "=" + values[i])
+            used += 1
+        }
+        val storage = actions.storage.writable.data as void*
+        check_spawn(posix_spawn_file_actions_init(storage), process_error.start_failed)
+        actions.initialized = true
+        if (!directory.empty()) check_spawn(posix_spawn_file_actions_addchdir_np(storage, terminated(strings, directory)), process_error.start_failed)
+        actions.input = redirect_fd(stdin, 0, streams)
+        actions.output = redirect_fd(stdout, 1, streams)
+        actions.error = redirect_fd(stderr, 2, streams)
+        if (actions.input >= 0) check_spawn(posix_spawn_file_actions_adddup2(storage, actions.input, 0), process_error.pipe_failed)
+        if (actions.output >= 0) check_spawn(posix_spawn_file_actions_adddup2(storage, actions.output, 1), process_error.pipe_failed)
+        if (actions.error >= 0) check_spawn(posix_spawn_file_actions_adddup2(storage, actions.error, 2), process_error.pipe_failed)
+        return native_child(spawn_program(program, storage, argv.data, env.data))
+    }
+}
+
+fun native_priority(info: process_sample): int {
+    unsafe {
+        *process_errno() = 0
+        val value = getpriority(0, info.id)
+        if (value == -1 && *process_errno() != 0) throw query_error(*process_errno())
+        if (observed_exit(info)) throw process_error.not_found
+        return value
+    }
+}
+#endif

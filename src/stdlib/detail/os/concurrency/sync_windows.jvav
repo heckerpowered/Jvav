@@ -1,0 +1,47 @@
+#if target.windows
+namespace std.detail.os.concurrency.sync
+
+import std.concurrency.sync
+import std.system.windows.errhandlingapi
+import std.system.windows.synchapi
+import std.system.windows.handleapi
+import std.runtime
+
+class native_mutex {
+    private val handle: uintptr
+
+    native_mutex() {
+        unsafe { this.handle = CreateSemaphoreExW(null, 1, 1, null, 0, 0x100002) }
+    }
+    ~native_mutex() { unsafe { if (this.handle != 0) discard CloseHandle(this.handle) } }
+
+    fun acquire() {
+        if (this.handle == 0) throw sync_error.creation_failed
+        unsafe {
+            val result = WaitForSingleObject(this.handle, uint32.max_value)
+            if (result == uint32.max_value) throw __system_error(sync_error.wait_failed, GetLastError() as uintptr)
+            if (result != 0) throw sync_error.wait_failed
+        }
+    }
+
+    fun try_acquire(ns: int64): bool {
+        if (this.handle == 0) throw sync_error.creation_failed
+        var ms: uint64 = 0
+        if (ns > 0) ms = (ns as uint64 + 999999) / 1000000
+        unsafe {
+            while (true) {
+                // INFINITE is reserved. Split longer intervals into finite waits.
+                val part: uint32 = ms >= uint32.max_value as uint64 ? 0xfffffffe : ms as uint32
+                val result = WaitForSingleObject(this.handle, part)
+                if (result == 0) return true
+                if (result == uint32.max_value) throw __system_error(sync_error.wait_failed, GetLastError() as uintptr)
+                if (result != 258) throw sync_error.wait_failed
+                ms -= part as uint64
+                if (ms == 0) return false
+            }
+        }
+    }
+
+    fun release() { unsafe { if (ReleaseSemaphore(this.handle, 1, null) == 0) fastfail() } }
+}
+#endif

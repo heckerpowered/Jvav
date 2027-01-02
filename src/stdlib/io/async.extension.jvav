@@ -71,7 +71,7 @@ private async fun write_range<Output>(output: Output, data: byte[], count: usize
     }
 }
 
-/** Shared byte arrays are retained until completion. Borrowed byte ranges
+/** Shared byte arrays are retained until completion. Byte ranges supplied as views
  * are snapshotted before returning so the operation can outlive the caller. */
 fun write_async<Output, Source>(output: Output, source: Source): awaitable<void> {
     if constexpr (typeof(Source) == typeof(write_cursor)) {

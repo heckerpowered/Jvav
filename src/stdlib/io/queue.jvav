@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.io.async
 
 import std.io.filesystem
@@ -14,7 +14,7 @@ enum io_queue_error { busy, invalid_interval }
 struct transfer_result(val bytes: usize, val error: int)
 
 /** Reusable storage with one outstanding request. Access on the scheduler
- * thread only. Do not touch previous borrows while a transfer is pending. */
+ * thread only. Do not touch previously obtained views while a transfer is pending. */
 class io_buffer {
     private val data: byte[]
     private mut var busy = false
@@ -141,3 +141,4 @@ private async fun drain_requests(pending: vector<awaitable<transfer_result>>): a
     for (request in pending) results.push_back(request.result())
     return results
 }
+#endif

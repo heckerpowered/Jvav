@@ -1,0 +1,39 @@
+#if target.darwin
+namespace std.io.filesystem.device
+
+import std.system.posix.dlfcn
+import std.io.filesystem
+import std.memory.buffer
+import std.system.posix.fcntl
+
+using mode_bits = uint16
+constexpr val direct_flag = 0
+extern "C" import "libSystem.dylib!__error" fun random_errno(): int*
+
+unsafe fun enable_direct(fd: int): bool = unsafe fcntl(fd, 48, 1) == 0
+unsafe fun get_attribute(fd: int, name: view char*, data: byte*, size: usize): isize = unsafe fgetxattr(fd, name, data, size, 0, 0)
+unsafe fun put_attribute(fd: int, name: view char*, data: view byte*, size: usize): int = unsafe fsetxattr(fd, name, data, size, 0, 0)
+fun clone_file(source: byte[], destination: byte[]) {
+    unsafe { if (clonefile(source.bytes.data as view void* as view char*, destination.bytes.data as view void* as view char*, 0) != 0) throw __system_error(file_error.write_failed, (*random_errno()) as uintptr) }
+}
+fun reserve_file(fd: uintptr, old: uint64, size: uint64) {
+    var data: uint64[4] = { 0x300000004, 0, size - old, 0 }
+    unsafe { if (fcntl(fd as int, 42, &data[0]) != 0) throw __system_error(file_error.write_failed, (*random_errno()) as uintptr) }
+    resize_file(fd, size)
+}
+fun discard_file_range(fd: uintptr, offset: uint64, length: uint64) {
+    var data: uint64[3] = { 0, offset, length }
+    unsafe { if (fcntl(fd as int, 99, &data[0]) != 0) throw __system_error(file_error.write_failed, (*random_errno()) as uintptr) }
+}
+fun change_file_lock(fd: uintptr, offset: uint64, length: uint64, acquire: bool) {
+    var data: uint64[3] = { offset, length, 0 }
+    data[2] = (acquire ? 3 as uint64 : 2 as uint64) << 32
+    unsafe { if (fcntl(fd as int, 90, &data[0]) != 0) throw __system_error(file_error.lock_failed, (*random_errno()) as uintptr) }
+}
+
+unsafe fun open_acl_library(): void* = unsafe dlopen(c"/usr/lib/libSystem.B.dylib", 2)
+fun missing_acl(code: int): bool {
+    if (code == 45) throw __system_error(file_error.unsupported, code as uintptr)
+    return code == 2 || code == 93
+}
+#endif

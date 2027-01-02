@@ -1,7 +1,11 @@
-// jvav:target wasm
+#if target.wasm
 namespace std.io
 
+import std.detail.optimization
 import std.format
+import std.io.device
+import std.system
+import std.type_traits
 
 // Keep UTF-8 output available during module initialization, before the
 // embedding application can access the module's exported memory.
@@ -27,23 +31,51 @@ private fun write_text_or_scalar(item: byte): bool = jvav_write_u32(item as uint
 private fun write_text_or_scalar(item: float): bool = jvav_write_f64(item as double)
 private fun write_text_or_scalar(item: double): bool = jvav_write_f64(item)
 
-private inline fun write_signed<N: int>(item: bitint(N)): bool where N <= 64 {
+private inline fun write_signed<val N: int>(item: bitint(N)): bool where N <= 64 {
     if constexpr (N <= 32) return jvav_write_i32(item as int)
     else return jvav_write_i64(item as int64)
 }
-private inline fun write_unsigned<N: int>(item: ubitint(N)): bool where N <= 64 {
+private inline fun write_unsigned<val N: int>(item: ubitint(N)): bool where N <= 64 {
     if constexpr (N <= 32) return jvav_write_u32(item as uint32)
     else return jvav_write_u64(item as uint64)
 }
-private inline fun write_value<T>(item: value T): bool {
-    if constexpr (requires { write_signed(item) }) return write_signed(item)
-    else if constexpr (requires { write_unsigned(item) }) return write_unsigned(item)
-    else if constexpr (requires { wasm_radix_text(item) }) return write_text_or_scalar(wasm_radix_text(item))
-    else return write_text_or_scalar(item)
+
+// A stream printer can run before the host has access to module memory.
+// Send its bytes through the same scalar import as ordinary Wasm text.
+private fun write_host_bytes(channel: stream, data: view byte*, count: usize): usize {
+    unsafe {
+        if (!write_text_or_scalar(string_view(data as view char8*, count))) return 0
+    }
+    return count
 }
 
+private inline fun write_formatted<T>(item: T): bool {
+    var output = stream_layout(0, null, 0, 0, 0, false, null, write_host_bytes)
+    unsafe {
+        val channel = &output as void* as stream
+        __assume(__exclusive(channel))
+        return ::std.io.print_one_nolock(channel, item)
+    }
+}
+
+private inline fun write_value<T>(item: T): bool {
+    if constexpr (is_enum<T>() || typeof(T).variant_name != "") return write_formatted(item)
+    else if constexpr (requires { write_signed(item) }) return write_signed(item)
+    else if constexpr (requires { write_unsigned(item) }) return write_unsigned(item)
+    else if constexpr (requires { wasm_radix_text(item) }) return write_text_or_scalar(wasm_radix_text(item))
+    else if constexpr (requires { write_text_or_scalar(item) }) return write_text_or_scalar(item)
+    else return write_formatted(item)
+}
+
+[shell_output("status")]
+inline fun print(): bool = true
+[shell_output("status")]
+inline fun println(): bool = jvav_write_byte(10)
+
 /** Writes each item in order, stopping if the host rejects a write. */
-inline fun print<T...>(items: view T...): bool {
+[shell_output("status")]
+inline fun print<First, T...>(first: First, items: view T...): bool {
+    if (!write_value(first)) return false
     for (item in items) {
         if (!write_value(item)) return false
     }
@@ -51,4 +83,6 @@ inline fun print<T...>(items: view T...): bool {
 }
 
 /** Writes the items followed by a line feed. */
-inline fun println<T...>(items: view T...): bool = print(items...) && jvav_write_byte(10)
+[shell_output("status")]
+inline fun println<First, T...>(first: First, items: view T...): bool = print(first, items...) && jvav_write_byte(10)
+#endif

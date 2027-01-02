@@ -1,0 +1,6 @@
+#if target.darwin
+namespace std.detail.os.memory.mapping
+
+constexpr val ms_sync: int = 0x10
+extern "C" import "libSystem.dylib!__error" fun mapping_errno(): int*
+#endif

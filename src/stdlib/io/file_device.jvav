@@ -1,9 +1,11 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.io.file.device
 
 import std.memory.allocator
+import std.detail.optimization
 
 /** Keeps a mapped file range alive until its last owner releases it. */
+[managed_storage("owner")]
 class file_mapping
 
 // The path is NUL-terminated. Empty files and failures need no owner.
@@ -14,10 +16,11 @@ class file_mapping
  */
 extern "C" unsafe fun jvav_open_file_mapping(path: view uint8*, loading: int, data: uint8**, length: usize*, status: int*): file_mapping
 
-/** Owns an output file and the handle slot shared by its borrowers. */
+/** Owns an output file and the handle slot shared by its non-owning references. */
+[managed_storage("owner")]
 class file_owner
 
-// The descriptor slot is borrowed from the returned owner, including after close.
+// The descriptor slot belongs to the returned owner, including after close.
 extern "C" {
     /**
      * Creates an output file and returns its owner. The handle slot remains valid only while the
@@ -26,7 +29,7 @@ extern "C" {
     unsafe fun jvav_create_file(path: view byte*, slot: uintptr**, status: int*): file_owner
     /** Transfers an open output descriptor to a shared, closeable owner. */
     unsafe fun jvav_adopt_output(handle: uintptr, slot: uintptr**): file_owner
-    /** Borrows a descriptor to map an existing regular file. */
+    /** Maps an existing regular file without taking ownership of its descriptor. */
     unsafe fun jvav_map_descriptor(handle: uintptr, data: uint8**, length: usize*, status: int*): file_mapping
     /**
      * Attempts to write up to `count` bytes and reports the number written through `sent`. Check
@@ -39,6 +42,11 @@ extern "C" {
      */
     unsafe fun jvav_close_output_file(slot: uintptr*): int
 }
+
+// Internal variants keep the original system code across owner and buffer cleanup.
+extern "C" unsafe fun __jvav_open_file_mapping_with_cause(path: view uint8*, loading: int, data: uint8**, length: usize*, status: int*, cause: uintptr*): file_mapping
+extern "C" unsafe fun __jvav_map_descriptor_with_cause(handle: uintptr, data: uint8**, length: usize*, status: int*, cause: uintptr*): file_mapping
+extern "C" unsafe fun __jvav_create_file_with_cause(path: view uint8*, slot: uintptr**, status: int*, cause: uintptr*): file_owner
 
 /** A successful empty mapping has no region. A failed owner allocation releases the mapping. */
 fun check_mapping_storage(data: byte*, length: usize) {
@@ -53,3 +61,4 @@ fun check_output_storage(slot: uintptr*) {
         if (slot == null) throw allocation_error.out_of_memory
     }
 }
+#endif

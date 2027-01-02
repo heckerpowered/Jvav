@@ -1,4 +1,4 @@
-// jvav:target freestanding
+#if target.freestanding
 namespace std.detail.native
 
 import std.runtime
@@ -8,3 +8,4 @@ unsafe noexcept fun async_clock(): uint64 = fastfail()
 unsafe noexcept fun async_events(delay: uint64) {
     if (delay != 0) fastfail()
 }
+#endif

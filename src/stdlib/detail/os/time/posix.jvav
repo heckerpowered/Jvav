@@ -1,0 +1,33 @@
+#if target.posix
+namespace std.detail.os.time.clock
+
+import std.detail.optimization
+import std.time
+import std.system.posix.types
+import std.system.posix.time
+
+[bootstrap_operation("forward monotonic_nanoseconds")]
+fun monotonic_nanoseconds(): int64 {
+    // Darwin can supply the same clock directly in nanoseconds. A zero
+    // result needs the status-returning call to distinguish failure.
+    unsafe {
+        if constexpr (requires { clock_gettime_nsec_np(CLOCK_MONOTONIC) }) {
+            val ticks = clock_gettime_nsec_np(CLOCK_MONOTONIC)
+            if (ticks != 0 && ticks <= int64.max_value as uint64) return ticks as int64
+        }
+    }
+    var sample = timespec(0, 0)
+    unsafe {
+        if (clock_gettime(CLOCK_MONOTONIC, &sample) != 0) throw time_error.clock_unavailable
+    }
+    return checked_duration(sample.tv_sec as bitint(128) * 1000000000 + sample.tv_nsec).nanoseconds
+}
+
+fun wall_time(): timestamp {
+    var sample = timespec(0, 0)
+    unsafe {
+        if (clock_gettime(CLOCK_REALTIME, &sample) != 0) throw time_error.clock_unavailable
+    }
+    return timestamp.from_unix_seconds(sample.tv_sec, sample.tv_nsec as int)
+}
+#endif

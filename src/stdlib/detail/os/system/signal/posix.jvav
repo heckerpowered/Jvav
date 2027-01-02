@@ -1,0 +1,136 @@
+#if target.desktop && target.posix
+namespace std.detail.os.system.signal
+
+import std.system.signal
+import std.concurrency.atomic
+import std.memory
+import std.memory.buffer
+import std.system.posix.unistd
+import std.system.posix.fcntl
+
+constexpr val default_signals: uint32 = 0x8004
+
+fun native_signal(value: system_signal): int = match (value) {
+    system_signal.hangup -> 1
+    system_signal.interrupt -> 2
+    system_signal.quit -> 3
+    system_signal.broken_pipe -> 13
+    system_signal.alarm -> 14
+    system_signal.terminate -> 15
+    system_signal.background_read -> 21
+    system_signal.background_write -> 22
+    system_signal.cpu_limit -> 24
+    system_signal.file_size_limit -> 25
+    system_signal.virtual_alarm -> 26
+    system_signal.profiling -> 27
+    system_signal.window_changed -> 28
+    else -> platform_signal(value)
+}
+
+private fun received_signal(number: int): system_signal? {
+    for (var i = 0; i <= bit_cast<int>(system_signal.status_request); i += 1) {
+        val value = unsafe bit_cast_unchecked<system_signal>(i)
+        if (native_signal(value) == number) return value
+    }
+    return null
+}
+
+private var destination = atomic<int>(-1)
+private var callbacks = atomic<int>(0)
+
+// The handler must not allocate, enter the scheduler or block on a full pipe.
+// Count in-flight users before loading the descriptor to protect against reuse.
+private noexcept fun notify_signal(number: int) {
+    unsafe {
+        val error = signal_errno()
+        val saved = *error
+        discard callbacks.fetch_add(1)
+        val fd = destination.load()
+        var value = number as uint8
+        if (fd >= 0) discard unistd.write(fd, &value as view void*, 1)
+        discard callbacks.fetch_sub(1)
+        *error = saved
+    }
+}
+
+private fun prepare(fd: int): bool {
+    unsafe { return fcntl(fd, 2, 1) == 0 && fcntl(fd, 4, O_NONBLOCK) == 0 }
+}
+
+class signal_device {
+    private val previous = byte[](32 * 256)
+    private mut var installed: uint32 = 0
+    private mut var reader = -1
+    val source: uintptr get() = this.reader as uintptr
+
+    fun install(mask: uint32 = default_signals): bool {
+        if (mask == 0 || (mask & 1) != 0) return false
+        for (var number = 1; number < 32; number += 1) {
+            if ((mask & ((1 as uint32) << number)) != 0 && received_signal(number) == null) return false
+        }
+        var pair: int[2] = {}
+        unsafe {
+            if (pipe(&pair[0]) != 0) return false
+            this.reader = pair[0]
+            destination.store(pair[1])
+            if (!prepare(pair[0]) || !prepare(pair[1])) {
+                this.release()
+                return false
+            }
+            val action = signal_action(notify_signal)
+            for (var number = 1; number < 32; number += 1) {
+                val bit = (1 as uint32) << number
+                if ((mask & bit) == 0) continue
+                val saved = this.previous.writable.data + (number as usize * 256)
+                if (sigaction(number, &action as view void*, saved) != 0) {
+                    this.restore()
+                    return false
+                }
+                this.installed = this.installed | bit
+            }
+            return true
+        }
+    }
+
+    fun restore() {
+        unsafe {
+            for (var number = 31; number > 0; number -= 1) {
+                val bit = (1 as uint32) << number
+                if ((this.installed & bit) == 0) continue
+                val saved = this.previous.bytes.data + (number as usize * 256)
+                discard sigaction(number, saved, null)
+            }
+            this.installed = 0
+        }
+        this.release()
+    }
+
+    private fun release() {
+        val fd = destination.exchange(-1)
+        while (callbacks.load() != 0) {}
+        unsafe {
+            discard unistd.close(fd)
+            discard unistd.close(this.reader)
+        }
+        this.reader = -1
+    }
+
+    fun receive(): system_signal? {
+        var value: uint8 = 0
+        unsafe {
+            while (true) {
+                val n = unistd.read(this.reader, &value as void*, 1)
+                if (n == 1) {
+                    val signal = received_signal(value as int)
+                    if (signal != null) return signal
+                    continue
+                }
+                if (n == 0) throw signal_error.read_failed
+                val error = *signal_errno()
+                if (error == signal_again) return null
+                if (error != 4) throw signal_error.read_failed
+            }
+        }
+    }
+}
+#endif

@@ -1,6 +1,7 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.concurrency.thread
 
+import std.detail.os.concurrency.pool
 import std.collections
 import std.concurrency.sync
 import std.concurrency.async
@@ -114,3 +115,4 @@ class thread_pool {
         }
     }
 }
+#endif

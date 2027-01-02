@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.io.terminal
 
 import std.system
@@ -9,8 +9,23 @@ import std.io.terminal.device
 enum terminal_error { unavailable, input_failed, output_failed }
 struct terminal_size(val columns: int, val rows: int)
 
+enum terminal_key {
+    unknown, character, enter, escape, tab, backspace, arrow_up, arrow_down, arrow_left, arrow_right,
+    home, end, insert, delete_key, page_up, page_down, print_screen, scroll_lock, pause, menu,
+    f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12,
+    f13, f14, f15, f16, f17, f18, f19, f20, f21, f22, f23, f24
+}
+
+/** One key press. Character holds a Unicode scalar for text input. Modifiers
+ * are limited to information reported by the host or terminal protocol. */
+struct key_event(val key: terminal_key, val character: char32? = null, val shift: bool = false, val alt: bool = false, val control: bool = false, val meta: bool = false, val repeat_count: uint32 = 1, val native_code: int? = null)
+
 /** An isolated foreground and weight. A redirected destination receives only the text. */
-struct styled_text(val text: string, val color: int, val strong: bool) {
+struct styled_text(val text: string, val color: int, val strong: bool) : formattable {
+    inline view fun format_to<Output: output_buffer>(out: Output) {
+        out.print(string_view(this.text))
+    }
+
     view fun render(channel: stream): string {
         if (!supports_ansi(channel)) return text
         val start = strong ? "1;" : ""
@@ -96,4 +111,12 @@ struct terminal {
     static fun hide_cursor(channel: stream = stdout()): terminal_guard = terminal_guard(channel, "?25l", "?25h")
     static fun alternate_screen(channel: stream = stdout()): terminal_guard = terminal_guard(channel, "?1049h", "?1049l")
     static fun read_key(echo: bool = false): char32 = key(echo)
+    /** Read a key without echo. POSIX uses a bounded inter-byte delay to
+     * distinguish Escape from an Alt chord or an escape sequence. Windows
+     * uses console key-down records and preserves the repeat count. */
+    static fun read_key_event(escape_timeout_ms: int = 35): key_event {
+        if (escape_timeout_ms < 0) throw terminal_error.input_failed
+        return read_event(escape_timeout_ms)
+    }
 }
+#endif

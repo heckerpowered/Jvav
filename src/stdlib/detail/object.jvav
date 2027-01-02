@@ -1,10 +1,19 @@
 namespace std.detail.native
 
+import std.detail.optimization
 import std.memory.resource
 import std.memory.allocator
 import std.memory.pages
 import std.memory
 import std.runtime
+
+// Keep the code first for the bootstrap backend's scalar error channel.
+struct exception_status {
+    var code: int
+    var payload: uintptr
+}
+
+inline noexcept fun empty_status(): exception_status = exception_status(0, 0)
 
 // Inline headers share the first four bytes. The low
 // byte selects the layout, the other 24 bits count additional owners.
@@ -50,6 +59,9 @@ unsafe noexcept fun extended(owner: object_header*): extended_header* {
 // Arrays, text and regions share this payload convention.
 unsafe noexcept fun payload(owner: object_header*): uint8* {
     unsafe { return (owner as void* as uint8*) + sizeof(extended_header) }
+}
+unsafe noexcept fun view_payload(owner: view object_header*): view uint8* {
+    unsafe { return (owner as view void* as view uint8*) + sizeof(extended_header) }
 }
 
 // The native helpers are linked from a separate compilation with its own
@@ -276,6 +288,7 @@ noexcept fun trim_class_pages() {
     }
 }
 
+[native_policy("outline")]
 private unsafe noexcept fun open_class_page(key: usize, stride: usize, children: usize, side: bool): class_page* {
     unsafe {
         val p = take_class_page(side)
@@ -293,6 +306,7 @@ private unsafe noexcept fun open_class_page(key: usize, stride: usize, children:
     }
 }
 
+[native_policy("inline")]
 unsafe noexcept fun side_counter(owner: object_header*): uint8* {
     val slot = owner as uintptr + 1
     val base = slot & ~class_page_mask
@@ -301,6 +315,7 @@ unsafe noexcept fun side_counter(owner: object_header*): uint8* {
 
 // Permute only complete tiles. A short tail remains in allocation order.
 // The page key fixes the permutation until every slot has been returned.
+[native_policy("inline")]
 private noexcept fun class_position(index: usize, limit: usize, order: usize, side: bool): usize {
     if (order == 0 || order >= 5) return index
     val mask: usize = order == 4 ? 4095 : 1023
@@ -316,6 +331,7 @@ private noexcept fun class_position(index: usize, limit: usize, order: usize, si
 
 // Both the wide order and its compact fallback use the natural shape
 // lock. A full budget never requires acquiring a second lock or retrying.
+[native_policy("inline")]
 private unsafe noexcept fun take_class_slot(stride: usize, children: usize, side: bool, order: usize): uintptr {
     val shape = (stride / 8 * 9 + children) * 2 + (side ? 1 as usize : 0)
     val requested = order * pool_shapes + shape
@@ -355,10 +371,12 @@ private unsafe noexcept fun take_class_slot(stride: usize, children: usize, side
     }
 }
 
+[native_policy("inline")]
 unsafe noexcept fun new_pooled_class(bytes: usize, children: usize, prefix: usize, alignment: usize, clear: usize, extra: usize): object_header* {
     unsafe { return new_placed_class(bytes, children, prefix, alignment, clear, extra, 0) }
 }
 
+[native_policy("inline")]
 unsafe noexcept fun new_placed_class(bytes: usize, children: usize, prefix: usize, alignment: usize, clear: usize, extra: usize, order: usize): object_header* {
     if constexpr (!has_class_pool()) fastfail()
     val side = prefix == 1
@@ -389,6 +407,7 @@ unsafe noexcept fun new_placed_class(bytes: usize, children: usize, prefix: usiz
     }
 }
 
+[native_policy("outline")]
 private unsafe noexcept fun destroy_pooled_class(owner: object_header*) {
     if constexpr (!has_class_pool()) fastfail()
     val side = (owner as uintptr & 1) != 0
@@ -696,6 +715,7 @@ struct overflow_count {
 
 var overflows: overflow_count* = null
 
+[native_policy("cold")]
 unsafe noexcept fun retain_overflow(owner: object_header*) {
     unsafe {
         if constexpr (propagates_allocation_failure) {
@@ -723,6 +743,7 @@ unsafe noexcept fun retain_overflow(owner: object_header*) {
     }
 }
 
+[native_policy("cold")]
 unsafe noexcept fun drop_overflow(owner: object_header*): bool {
     unsafe {
         if constexpr (propagates_allocation_failure) {
@@ -751,6 +772,7 @@ unsafe noexcept fun drop_overflow(owner: object_header*): bool {
     return false
 }
 
+[native_policy("inline")]
 unsafe noexcept fun retain(owner: object_header*) {
     unsafe {
         if constexpr (requires { change_shared(owner, true) }) {
@@ -768,7 +790,7 @@ unsafe noexcept fun retain(owner: object_header*) {
 }
 
 // A mutable binding may be replaced while an earlier field address is live.
-// The borrowing frame owns these entries, never the raw pointer copies.
+// The frame that takes the address owns these entries, never the raw pointer copies.
 struct object_borrow {
     var count: usize
     var capacity: usize
@@ -829,6 +851,7 @@ private unsafe noexcept fun grow_borrows(head: object_borrow*, status: int*): ob
     }
 }
 
+[native_policy("outline")]
 private unsafe noexcept fun append_borrow(head: object_borrow*, owner: object_header*, status: int*): object_borrow* {
     unsafe {
         var record = head
@@ -873,6 +896,7 @@ unsafe noexcept fun end_object_borrows(head: object_borrow*) {
     }
 }
 
+[native_policy("inline")]
 private unsafe noexcept fun drop_reference(owner: object_header*): bool {
     unsafe {
         if constexpr (requires { change_shared(owner, false) }) return change_shared(owner, false)
@@ -892,13 +916,15 @@ private unsafe noexcept fun drop_reference(owner: object_header*): bool {
     }
 }
 
+[native_policy("inline")]
 unsafe noexcept fun release(owner: object_header*) {
     unsafe {
         if (drop_reference(owner)) destroy_object(owner)
     }
 }
 
-// Keep recursive destruction off the common path of a temporary borrow.
+// Keep recursive destruction off the common path of a temporary reference.
+[native_policy("inline")]
 private unsafe noexcept fun destroy_object(owner: object_header*) {
     unsafe {
         if ((owner as uintptr & 1) != 0 || owner.state == pooled_tag) destroy_pooled_class(owner)
@@ -906,6 +932,7 @@ private unsafe noexcept fun destroy_object(owner: object_header*) {
     }
 }
 
+[native_policy("outline")]
 private unsafe noexcept fun destroy_other_object(owner: object_header*) {
     unsafe {
         // The last owner has zero additional owners, leaving just the tag.

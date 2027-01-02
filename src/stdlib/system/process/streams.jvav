@@ -1,7 +1,7 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.system.process
 
-import std.system.process.device
+import std.detail.os.system.process
 import std.io
 import std.memory
 import std.memory.buffer
@@ -97,3 +97,4 @@ class process_buffer {
 
     fun finish(): byte[] = copy_of(this.data.bytes.subspan(0, this.used))
 }
+#endif

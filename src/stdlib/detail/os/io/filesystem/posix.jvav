@@ -1,0 +1,192 @@
+#if target.desktop && target.posix
+namespace std.io.filesystem.device
+
+import std.io.filesystem
+import std.format
+
+import std.system.posix
+import std.system.posix.dlfcn
+import std.memory
+import std.memory.buffer
+import std.text.utf8
+
+private fun posix_error(status: isize): file_error {
+    if (status == -2) return file_error.not_found
+    if (status == -17) return file_error.already_exists
+    if (status == -13 || status == -1) return file_error.access_denied
+    if (status == -20) return file_error.not_directory
+    if (status == -21) return file_error.not_regular
+    if (status == -18) return file_error.rename_failed
+    return platform_error(status)
+}
+
+fun native_open(base: uintptr, name: byte[], access: fs_access): uintptr {
+    var flags = fs_read_flags
+    if (access == fs_access.new_directory) {
+        unsafe {
+            val status = __syscall3(fs_mkdir, base, name.bytes.data as uintptr, 0x1c0)
+            if (status < 0) throw __system_error(posix_error(status), (-status) as uintptr)
+        }
+        flags = fs_directory_flags | fs_link_flag
+    }
+    if (access == fs_access.child_file) flags = fs_read_flags | fs_link_flag
+    if (access == fs_access.create || access == fs_access.private_file) flags = fs_write_flags | fs_exclusive
+    if (access == fs_access.overwrite) flags = fs_write_flags | fs_truncate
+    if (access == fs_access.append) flags = fs_write_flags | fs_append
+    if (access == fs_access.directory) flags = fs_directory_flags
+    if (access == fs_access.child_directory) flags = fs_directory_flags | fs_link_flag
+    val mode: usize = access == fs_access.private_file ? 0x180 : 0x1b6
+    unsafe {
+        var fd = __syscall6(fs_open, base, name.bytes.data as uintptr, flags, mode, 0, 0)
+        while (fd == -4) fd = __syscall6(fs_open, base, name.bytes.data as uintptr, flags, mode, 0, 0)
+        if (fd < 0) throw __system_error(posix_error(fd), (-fd) as uintptr)
+        return fd as uintptr
+    }
+}
+
+/** Returns zero on success or the native error code from the single close attempt. */
+fun native_close_status(fd: uintptr): uintptr {
+    val status = unsafe __syscall3(close_number, fd, 0, 0)
+    return (-status) as uintptr
+}
+
+fun native_close(fd: uintptr): bool = native_close_status(fd) == 0
+
+fun native_read(fd: uintptr, dst: span<byte>): usize {
+    val count = dst.length > 0x7fffffff ? 0x7fffffff as usize : dst.length
+    unsafe {
+        var n = __syscall3(read_number, fd, dst.data as uintptr, count)
+        while (n == -4) n = __syscall3(read_number, fd, dst.data as uintptr, count)
+        if (n < 0) throw __system_error(file_error.read_failed, (-n) as uintptr)
+        return n as usize
+    }
+}
+
+private unsafe fun stat_record(record: uintptr): file_info {
+    unsafe {
+        val kind = *((record + stat_mode_offset) as uint16*) & 0xf000
+        if (kind == 0x4000) return file_info(file_kind.directory, 0)
+        if (kind == 0xa000) return file_info(file_kind.symlink, 0)
+        if (kind == 0x1000) return file_info(file_kind.fifo, 0)
+        if (kind == 0x2000) return file_info(file_kind.character_device, 0)
+        if (kind == 0x6000) return file_info(file_kind.block_device, 0)
+        if (kind == 0xc000) return file_info(file_kind.socket, 0)
+        if (kind != 0x8000) return file_info(file_kind.other, 0)
+        return file_info(file_kind.regular, *((record + stat_size_offset) as uint64*))
+    }
+}
+
+fun read_permissions(fd: uintptr): file_permissions {
+    var record: uint64[32] = {}
+    unsafe {
+        val address = &record[0] as uintptr
+        val status = __syscall3(fstat_number, fd, address, 0)
+        if (status < 0) throw __system_error(posix_error(status), (-status) as uintptr)
+        val uid = (address + stat_uid_offset) as uint32*
+        val mode = *((address + stat_mode_offset) as uint16*)
+        return file_permissions(decimal(uid[0] as int64), decimal(uid[1] as int64), (mode & 4095) as uint32)
+    }
+}
+
+fun descriptor_info(fd: uintptr): file_info {
+    var record: uint64[32] = {}
+    unsafe {
+        val address = &record[0] as uintptr
+        val status = __syscall3(fstat_number, fd, address, 0)
+        if (status < 0) throw __system_error(posix_error(status), (-status) as uintptr)
+        return stat_record(address)
+    }
+}
+
+fun native_info(base: uintptr, name: byte[]): file_info {
+    var record: uint64[32] = {}
+    unsafe {
+        val address = &record[0] as uintptr
+        val status = __syscall6(fs_stat, base, name.bytes.data as uintptr, address, fs_no_follow, 0, 0)
+        if (status < 0) throw __system_error(posix_error(status), (-status) as uintptr)
+        return stat_record(address)
+    }
+}
+
+fun native_mkdir(base: uintptr, name: byte[]) {
+    unsafe {
+        val status = __syscall3(fs_mkdir, base, name.bytes.data as uintptr, 0x1ff)
+        if (status == -17 && native_info(base, name).is_directory()) return
+        if (status < 0) throw __system_error(posix_error(status), (-status) as uintptr)
+    }
+}
+
+fun native_remove(base: uintptr, name: byte[], folder: bool) {
+    unsafe {
+        val status = __syscall3(fs_unlink, base, name.bytes.data as uintptr, folder ? fs_remove_dir : 0)
+        if (status < 0) throw __system_error(posix_error(status), (-status) as uintptr)
+    }
+}
+
+fun native_move(base: uintptr, source: byte[], destination: byte[], overwrite: bool) {
+    unsafe {
+        val status = __syscall6(fs_rename, base, source.bytes.data as uintptr, base, destination.bytes.data as uintptr, overwrite ? 0 as usize : fs_no_replace, 0)
+        if (status < 0) throw __system_error(posix_error(status), (-status) as uintptr)
+    }
+}
+
+// Both getdirentries64 and getdents64 put d_reclen at offset 16.
+fun native_entries(fd: uintptr, storage: byte[]): usize {
+    var offset: uint64 = 0
+    unsafe {
+        val data = storage.writable.data as uintptr
+        var n = __syscall6(fs_entries, fd, data, storage.size(), &offset as uintptr, 0, 0)
+        while (n == -4) n = __syscall6(fs_entries, fd, data, storage.size(), &offset as uintptr, 0, 0)
+        if (n < 0) throw __system_error(file_error.read_failed, (-n) as uintptr)
+        return n as usize
+    }
+}
+
+unsafe fun entry_path(data: span<view byte>, consumed: usize*): path {
+    if (data.length <= fs_name_offset) throw file_error.read_failed
+    val size = data[16] as usize | (data[17] as usize << 8)
+    if (size <= fs_name_offset || size > data.length) throw file_error.read_failed
+    var end = fs_name_offset
+    while (end < size && data[end] != '\0') end += 1
+    if (end == size || end == fs_name_offset) throw file_error.read_failed
+    val bytes = data.subspan(fs_name_offset, end - fs_name_offset)
+    unsafe {
+        *consumed = size
+        return path.from_bytes(bytes)
+    }
+}
+
+fun rooted_name(name: string_view): bool = name.size() != 0 && name[0] == '/'
+
+using acl_get = extern "C" (int) -> void*
+using acl_text = extern "C" (void*, isize*) -> void*
+using acl_parse = extern "C" (view byte*) -> void*
+using acl_set = extern "C" (int, void*) -> int
+using acl_free_fn = extern "C" (void*) -> int
+
+class acl_library {
+    private val handle: void*
+    acl_library() {
+        unsafe {
+            val handle = open_acl_library()
+            if (handle == null) throw file_error.unsupported
+            this.handle = handle
+        }
+    }
+    ~acl_library() { unsafe { discard dlclose(this.handle) } }
+    unsafe fun bind<T>(name: view char*): T {
+        constexpr { assert(sizeof(T) == sizeof(uintptr)) }
+        unsafe {
+            var p = dlsym(this.handle, name)
+            if (p == null) throw file_error.unsupported
+            return *(&p as void* as T*)
+        }
+    }
+}
+struct acl_storage(val address: void*, val release: acl_free_fn) {
+    ~acl_storage() {
+        val drop = this.release
+        unsafe { discard drop(this.address) }
+    }
+}
+#endif

@@ -1,4 +1,4 @@
-// jvav:target windows
+#if target.windows
 namespace std.system.windows.virtualization
 
 import std.memory
@@ -121,3 +121,4 @@ private unsafe fun collect_stores(stores: volatile uint16*, instructions: span<v
         return STATUS_SUCCESS
     }
 }
+#endif

@@ -1,34 +1,58 @@
 namespace std.concurrency.coroutine
 
+import std.detail.optimization
 import std.runtime
 
 // The native backend supplies the bodies and owns the hidden frame.
 /** A shared, manually driven computation. Its body starts on the first resume. */
+[frame_type("coroutine")]
 class coroutine<T> {
     private coroutine() {}
     /** Run until the next yield or completion. Only valid while suspended. */
+    [frame_operation("resume")]
+    [frame_entry("coroutine_resume")]
     fun resume() {}
+    [frame_operation("done")]
+    [frame_entry("coroutine_done")]
     fun done(): bool = false
+    [frame_operation("running")]
+    [frame_entry("coroutine_running")]
     fun running(): bool = false
+    [frame_operation("suspended")]
+    [frame_entry("coroutine_suspended")]
     fun suspended(): bool = false
     /** Read the final value after successful completion. */
+    [frame_operation("result")]
+    [frame_entry("coroutine_result")]
     fun result(): T = fastfail()
     /** Release a suspended frame without executing the rest of the body. */
+    [frame_operation("close")]
+    [frame_entry("coroutine_close")]
     fun close() {}
 }
 
 /** Each traversal starts with a fresh frame and the original arguments. */
+[frame_type("generator")]
 class generator<T> {
     private generator() {}
+    [frame_operation("iterator")]
+    [frame_entry("coroutine_iterator")]
     fun iterator(): generator_iterator<T> = fastfail()
 }
 
 /** A single traversal. Copies share a position and one buffered element. */
+[frame_type("generator_iterator")]
 class generator_iterator<T> {
     private generator_iterator() {}
     /** Advance only if there is no buffered element. */
+    [frame_operation("has_next")]
+    [frame_entry("coroutine_has_next")]
     fun has_next(): bool = false
     /** Consume one element. Calling next after exhaustion is invalid. */
+    [frame_operation("next")]
+    [frame_entry("coroutine_next")]
     fun next(): T = fastfail()
+    [frame_operation("close")]
+    [frame_entry("coroutine_close")]
     fun close() {}
 }

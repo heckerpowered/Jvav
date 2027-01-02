@@ -1,0 +1,6 @@
+#if target.linux && target.aarch64
+namespace std.detail.os.concurrency.sync
+
+constexpr val lock_uid_offset: usize = 24
+constexpr val flock_number: usize = 32
+#endif

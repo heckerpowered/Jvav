@@ -1,104 +1,89 @@
 namespace std.io
 
+import std.detail.optimization
 import std.io.buffer
+import std.format.integer
 import std.memory
+import std.type_traits
 import std.system
 
-// A fixed buffer reports a full destination on the first short write.
-// As with other devices, an empty request does not access the output.
+// An owning buffer accepts an entire append in one operation.
 nodiscard inline fun write_all<byte_buffer>(output: byte_buffer, src: span<view byte>): io_result {
     if (src.length == 0) return io_result(0, 0)
     return output.write_some(src)
 }
 
-/** Tracks formatted bytes in a fixed block of memory with no overflow destination. */
-struct memory_print_buffer {
-    /** Points to the start of the borrowed output buffer. */
-    val data: byte*
-    /** Gets the total number of writable bytes in the buffer. */
-    val capacity: usize
-    /** Counts the bytes currently buffered, starting at `data`. */
-    var used: usize
-}
-
-// Publish the appended range only after all items and the optional LF fit.
-private noexcept inline fun print_memory<T...>(buffer: byte_buffer, newline: bool, items: view T...): bool {
-    val data = buffer.bytes
-    if (buffer.size > data.length) return false
-    var output = memory_print_buffer(data.data, data.length, buffer.size)
-    unsafe {
-        if (!print_buffered(&output, newline, items...)) return false
+private inline fun print_memory<T...>(buffer: byte_buffer, newline: bool, items: view T...): bool {
+    val start = buffer.size
+    val dst = buffer.bytes
+    if (start > dst.length) return false
+    var end = start
+    if (memory_print_buffer.append_reserved(dst, end, newline, items...)) {
+        buffer.size = end
+        return true
     }
+    val count = memory_print_buffer.required_size(newline, items...) ?: usize.max_value
+    if (count == usize.max_value) {
+        val staged = memory_buffer(0)
+        if (!print_to_stream(staged, newline, items...)) return false
+        return buffer.write_some(staged.bytes.subspan(0, staged.size)).error == 0
+    }
+    if (count > usize.max_value - start) return false
+    if (count > dst.length - start) buffer.reserve(start + count)
+    val data = buffer.bytes
+    var output = memory_print_buffer(data.data, data.length, start)
+    unsafe { if (!print_buffered(&output, newline, items...)) return false }
     buffer.size = output.used
     return true
 }
 
-/**
- * Appends the values to the byte buffer without adding a newline. No separators are
- * inserted.
- *
- * **Returns** `true` on success. If the output does not fit or formatting fails, returns
- * `false` and leaves `size` unchanged.
- */
-inline fun print<byte_buffer, T...>(buffer: byte_buffer, items: view T...): bool =
-    print_memory(buffer, false, items...)
-
-/**
- * Appends the values to the byte buffer and appends a line feed (LF). No separators are
- * inserted.
- *
- * **Returns** `true` on success. If the output does not fit or formatting fails, returns
- * `false` and leaves `size` unchanged.
- */
-inline fun println<byte_buffer, T...>(buffer: byte_buffer, items: view T...): bool =
-    print_memory(buffer, true, items...)
-
-/**
- * Appends the values to the byte buffer without adding a newline. No separators are
- * inserted.
- *
- * **Returns** `true` on success. If the output does not fit or formatting fails, returns
- * `false` and leaves `size` unchanged.
- */
-inline fun byte_buffer.print<T...>(items: view T...): bool = print_memory(this, false, items...)
-
-/**
- * Appends the values to the byte buffer and appends a line feed (LF). No separators are
- * inserted.
- *
- * **Returns** `true` on success. If the output does not fit or formatting fails, returns
- * `false` and leaves `size` unchanged.
- */
-inline fun byte_buffer.println<T...>(items: view T...): bool = print_memory(this, true, items...)
-
-// The compiler supplies the checked byte count of the borrowed parts.
-// Reserve the whole range before writing and publish its size only once.
-private unsafe noexcept fun print_buffer_parts(buffer: byte_buffer, parts: string*, count: usize, total: usize, newline: bool): bool {
+// Check the complete record, including LF, before accessing the caller's storage.
+private inline fun print_fixed<T...>(buffer: byte_buffer_view, newline: bool, items: view T...): usize {
     val data = buffer.bytes
-    var pos = buffer.size
-    if (pos > data.length || total > data.length - pos) return false
-    if (newline && total == data.length - pos) return false
-    unsafe {
-        __assume(__readable(parts, count))
-        for (var i: usize = 0; i < count; i += 1) {
-            val part = parts[i]
-            val text = string_view(part)
-            pos += copy_utf8(data.subspan(pos, text.size()), text, 0, false)
-        }
+    val start = buffer.size
+    var end = start
+    if (memory_print_buffer.append_reserved(data, end, newline, items...)) {
+        buffer.positions.size = end
+        return end - start
     }
-    if (newline) {
-        data[pos] = 10
-        pos += 1
+    val count = memory_print_buffer.required_size(newline, items...) ?: usize.max_value
+    if (count == usize.max_value) {
+        val staged = memory_buffer(0)
+        if (!print_to_stream(staged, newline, items...)) throw stream_error.write_failed
+        return buffer.write_some(staged.bytes.subspan(0, staged.size)).bytes
     }
-    buffer.size = pos
-    return true
+    if (start > data.length || count > data.length - start) throw buffer_error.overflow
+    var output = memory_print_buffer(data.data, data.length, start)
+    unsafe { if (!print_buffered(&output, newline, items...)) throw stream_error.write_failed }
+    buffer.positions.size = output.used
+    return output.used - start
 }
+
+/** Appends formatted bytes, growing the buffer as needed. Returns false on formatting failure. */
+[shell_output("status")]
+inline fun print<byte_buffer, T...>(buffer: byte_buffer, items: view T...): bool = print_memory(buffer, false, items...)
+/** Returns the byte count appended. Throws `buffer_error.overflow` before writing if the bytes do not fit. */
+[shell_output("status")]
+inline fun print<First, T...>(buffer: First, items: view T...): usize where is_same<First, byte_buffer_view>() = print_fixed(buffer, false, items...)
+
+/** Appends formatted bytes and LF, growing the buffer as needed. Returns false on formatting failure. */
+[shell_output("status")]
+inline fun println<byte_buffer, T...>(buffer: byte_buffer, items: view T...): bool = print_memory(buffer, true, items...)
+/** Returns the byte count including LF. Throws `buffer_error.overflow` before writing if the line does not fit. */
+[shell_output("status")]
+inline fun println<First, T...>(buffer: First, items: view T...): usize where is_same<First, byte_buffer_view>() = print_fixed(buffer, true, items...)
+
+inline fun byte_buffer.print<T...>(items: view T...): bool = print_memory(this, false, items...)
+inline fun byte_buffer_view.print<T...>(items: view T...): usize = print_fixed(this, false, items...)
+
+inline fun byte_buffer.println<T...>(items: view T...): bool = print_memory(this, true, items...)
+inline fun byte_buffer_view.println<T...>(items: view T...): usize = print_fixed(this, true, items...)
 
 /** Tracks formatted bytes waiting to be written to a stream. */
 struct stream_print_buffer {
     /** Identifies the stream that receives buffered bytes. */
     val channel: stream
-    /** Points to the start of the borrowed output buffer. */
+    /** Points to the start of the caller's output buffer. */
     val data: byte*
     /** Gets the total number of writable bytes in the buffer. */
     val capacity: usize
@@ -120,6 +105,11 @@ private noexcept inline fun print_to_stream_buffer<T...>(buffer: buffered_stream
     val data = buffer.bytes
     var output = stream_print_buffer(buffer.channel, data.data, data.length, buffer.used)
     if (data.length == 0 || output.used > data.length) return false
+    var end = buffer.used
+    if (memory_print_buffer.append_reserved(data, end, newline, items...)) {
+        buffer.used = end
+        return end < data.length || buffer.flush()
+    }
     unsafe {
         var ok = print_buffered(&output, newline, items...)
         if (ok && output.used == data.length) ok = drain_print_buffer(&output)
@@ -136,6 +126,7 @@ private noexcept inline fun print_to_stream_buffer<T...>(buffer: buffered_stream
  * **Returns** `true` on success, or `false` on failure. Call `flush` to send any bytes still
  * in the buffer.
  */
+[shell_output("status")]
 inline fun print<buffered_stream, T...>(buffer: buffered_stream, items: view T...): bool =
     print_to_stream_buffer(buffer, false, items...)
 
@@ -146,6 +137,7 @@ inline fun print<buffered_stream, T...>(buffer: buffered_stream, items: view T..
  * **Returns** `true` on success, or `false` on failure. Call `flush` to send any bytes still
  * in the buffer.
  */
+[shell_output("status")]
 inline fun println<buffered_stream, T...>(buffer: buffered_stream, items: view T...): bool =
     print_to_stream_buffer(buffer, true, items...)
 
@@ -166,3 +158,12 @@ inline fun buffered_stream.print<T...>(items: view T...): bool = print(this, ite
  * in the buffer.
  */
 inline fun buffered_stream.println<T...>(items: view T...): bool = println(this, items...)
+
+private inline fun print_device<Output, T...>(buffer: buffered_writer<Output>, newline: bool, items: view T...): bool = print_to_stream(buffer, newline, items...)
+
+concept buffered_writer_type<T>(buffer: T) = requires { print_device(buffer, false) }
+
+[shell_output("status")]
+inline fun print<First, T...>(buffer: First, items: view T...): bool where buffered_writer_type<First> = print_device(buffer, false, items...)
+[shell_output("status")]
+inline fun println<First, T...>(buffer: First, items: view T...): bool where buffered_writer_type<First> = print_device(buffer, true, items...)

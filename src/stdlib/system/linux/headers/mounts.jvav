@@ -1,7 +1,0 @@
-// jvav:target linux
-namespace std.io.storage.detail
-
-extern "C" import "libc.so.6" {
-    fun getmntent_r(stream: void*, entry: void*, buffer: char*, size: int): void*
-    fun statvfs(path: view char*, data: void*): int
-}

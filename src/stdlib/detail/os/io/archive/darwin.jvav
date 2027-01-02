@@ -1,0 +1,14 @@
+#if target.darwin
+namespace std.detail.os.io.archive
+
+import std.io.archive
+import std.io.filesystem
+import std.system.posix
+
+fun zip_set_time(fd: uintptr, seconds: int64) {
+    var times: int64[4] = {seconds, 0, seconds, 0}
+    unsafe {
+        if (__syscall3(futimes_number, fd, &times[0] as uintptr, 0) < 0) throw file_error.write_failed
+    }
+}
+#endif

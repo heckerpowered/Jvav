@@ -1,0 +1,28 @@
+#if target.linux
+namespace std.detail.os.system.signal
+
+import std.system.signal
+
+extern "C" import "libc.so.6!__errno_location" fun signal_errno(): int*
+extern "C" import "libc.so.6!sigaction" fun sigaction(number: int, action: view void*, previous: void*): int
+constexpr val signal_again = 11
+
+fun platform_signal(value: system_signal): int = match (value) {
+    system_signal.user1 -> 10
+    system_signal.user2 -> 12
+    system_signal.child -> 17
+    system_signal.continued -> 18
+    system_signal.terminal_stop -> 20
+    system_signal.urgent -> 23
+    system_signal.io_ready -> 29
+    system_signal.power_failure -> 30
+    else -> -1
+}
+
+// glibc sigaction on x86-64 and AArch64. SA_RESTART after an interrupt.
+struct signal_action(val handler: extern "C" (int) -> void) {
+    val mask: uint64[16] = {}
+    val flags: int = 0x10000000
+    val restorer: uintptr = 0
+}
+#endif

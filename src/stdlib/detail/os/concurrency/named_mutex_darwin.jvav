@@ -1,0 +1,16 @@
+#if target.darwin
+namespace std.detail.os.concurrency.sync
+
+import std.system.posix.fcntl
+
+constexpr val lock_uid_offset: usize = 16
+constexpr val lock_contention: int = 35 // EWOULDBLOCK
+
+extern "C" import "libSystem.dylib" {
+    fun __error(): int*
+}
+
+unsafe fun file_lock(fd: int, operation: int): int {
+    unsafe { return flock(fd, operation) == 0 ? 0 : *__error() }
+}
+#endif

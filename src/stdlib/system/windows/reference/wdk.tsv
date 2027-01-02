@@ -40,7 +40,7 @@ ExFreePool ExFreePoolWithTag	Releases an allocation from kernel pool memory.	释
 IoCreateDevice	Creates a device object for the driver.	为驱动创建设备对象。
 IoDeleteDevice	Marks the device object for deletion.	将设备对象标记为待删除。
 IoCompleteRequest IofCompleteRequest	Completes the specified I/O request.	完成指定的 I/O 请求。
-RtlInitUnicodeString	Initializes a counted string that borrows the supplied buffer.	初始化借用传入缓冲区的计数字符串。
+RtlInitUnicodeString	Initializes a counted string that refers to the supplied buffer.	初始化指向传入缓冲区的计数字符串。
 FltRegisterFilter	Registers a file system minifilter with the filter manager.	向筛选器管理器注册文件系统微筛选器。
 KeGetCurrentProcessorNumberEx@learn	ntddk/nf-ntddk-kegetcurrentprocessornumberex	ntddk/nf-ntddk-kegetcurrentprocessornumberex
 MmAllocateContiguousMemory@learn	ntddk/nf-ntddk-mmallocatecontiguousmemory	ntddk/nf-ntddk-mmallocatecontiguousmemory

@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.concurrency.sync.waiters.detail
 
 import std.concurrency.sync
@@ -55,3 +55,4 @@ fun signal_sleep(key: uintptr, all: bool) {
         return
     }
 }
+#endif

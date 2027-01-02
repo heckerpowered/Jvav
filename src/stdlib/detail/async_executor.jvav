@@ -19,8 +19,8 @@ unsafe noexcept fun jvav_async_close(id: uintptr) {
 unsafe noexcept fun jvav_async_enter(id: uintptr): uintptr {
     unsafe { return select_loop(id) }
 }
-unsafe noexcept fun jvav_async_join_one(task: void*): int {
-    unsafe { return join_one(task as object_header*) }
+unsafe noexcept fun jvav_async_join_one(task: view void*): int {
+    unsafe { return join_one(task as view object_header*) }
 }
 unsafe noexcept fun jvav_async_portable(task: void*) {
     unsafe { mark_portable(task as object_header*) }

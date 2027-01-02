@@ -1,11 +1,13 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.concurrency.sync
 
-import std.concurrency.sync.device
+import std.detail.optimization
+import std.detail.os.concurrency.sync
 import std.runtime
 
 /** The condition owns its mutex. Test and update the predicate under lock.
  * Wait in a loop, since a wake need not imply that the predicate is true. */
+[handle_policy("shared")]
 class condition_variable {
     private val state = native_condition()
 
@@ -28,6 +30,7 @@ struct condition_guard {
 }
 
 /** Counting permits. A release may be made by another thread. */
+[handle_policy("shared")]
 class semaphore {
     private val changed = condition_variable()
     private mut var permits: usize
@@ -73,6 +76,7 @@ struct permit_guard {
 }
 
 /** A single countdown. Waiting after zero returns immediately. */
+[handle_policy("shared")]
 class latch {
     private val changed = condition_variable()
     private mut var remaining: usize
@@ -94,6 +98,7 @@ class latch {
 }
 
 /** Reusable rendezvous. Exactly one participant returns true in each round. */
+[handle_policy("shared")]
 class barrier {
     private val changed = condition_variable()
     private val participants: usize
@@ -121,6 +126,7 @@ class barrier {
 }
 
 /** Only a successful call completes initialization. Do not reenter this flag. */
+[handle_policy("shared")]
 class once_flag {
     private val gate = basic_mutex()
     private mut var done = false
@@ -132,6 +138,7 @@ class once_flag {
     }
 }
 
+[handle_policy("shared")]
 class recursive_mutex {
     private val changed = condition_variable()
     private mut var depth: usize = 0
@@ -161,6 +168,7 @@ struct recursive_guard {
 }
 
 /** Multiple readers or one writer. New readers wait behind pending writers. */
+[handle_policy("shared")]
 class shared_mutex {
     private val changed = condition_variable()
     private mut var readers: usize = 0
@@ -205,3 +213,4 @@ struct shared_guard {
     shared_guard(view other: shared_guard) = delete
     ~shared_guard() { try { this.owner.unlock(this.reader) } catch { fastfail() } }
 }
+#endif

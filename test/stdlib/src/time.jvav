@@ -3,6 +3,7 @@ namespace stdlib_tests.time
 import std.time
 import std.io
 import std.io.buffer
+import std.memory.buffer
 import std.concurrency.async
 import std.testing
 
@@ -103,17 +104,17 @@ fun timestamp_text_keeps_utc_and_out_of_range_forms() {
 
 [test]
 fun time_values_print_into_a_fixed_buffer() {
-    val buffer = memory_buffer(64)
+    val buffer = memory_buffer(byte[](64))
     val expected: string_view = "1.5s 42µs 1969-12-31T23:59:59.999Z"
-    assert_true(buffer.print(milliseconds(1500), " ", microseconds(42), " ", timestamp.from_unix_milliseconds(-1)))
+    assert_true(buffer.print(milliseconds(1500), " ", microseconds(42), " ", timestamp.from_unix_milliseconds(-1)) == expected.size())
     assert_true(buffer.size == expected.size())
     val bytes = buffer.bytes
     for (var i: usize = 0; i < expected.size(); i += 1) {
         if (i >= bytes.length) fail()
         assert_true(bytes[i] == expected[i])
     }
-    val short_buffer = memory_buffer(2)
-    assert_false(short_buffer.print(milliseconds(123)))
+    val short_buffer = memory_buffer(byte[](2))
+    try { discard short_buffer.print(milliseconds(123)); fail() } catch (buffer_error.overflow) {}
     assert_true(short_buffer.size == 0)
 }
 

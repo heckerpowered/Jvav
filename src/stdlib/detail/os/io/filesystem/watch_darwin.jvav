@@ -1,0 +1,66 @@
+#if target.darwin
+namespace std.io.filesystem.device
+
+import std.io.filesystem
+import std.collections
+import std.memory.buffer
+import std.system.posix
+import std.system.posix.types
+import std.system.darwin.sys.event
+
+fun detailed_entry(base: uintptr, name: byte[], info: file_info): entry_snapshot? {
+    var data: uint64[32] = {}
+    unsafe {
+        if (__syscall6(fs_stat, base, name.bytes.data as uintptr, &data[0] as uintptr, fs_no_follow, 0, 0) < 0) throw file_error.read_failed
+    }
+    // stat64 packs dev, mode and link count in its first eight bytes.
+    val id = watch_identity(data[0] & 0xffffffff, data[1], data[15] & 0xffffffff, data[10], data[11])
+    val attributes = ((data[0] >> 32) & 0xffff) | (data[14] & 0xffffffff00000000)
+    val size = info.kind == file_kind.regular ? data[12] : 0
+    return entry_snapshot(info.kind, size, data[mtime_index], data[mtime_index + 1], id, attributes, data[2], data[0] >> 48)
+}
+
+class directory_notifications {
+    private val root: uintptr
+    private var queue: int = -1
+    private val children = vector<uintptr>()
+
+    directory_notifications(handle: uintptr, recursive: bool) {
+        this.root = handle
+        this.queue = unsafe kqueue()
+        if (this.queue < 0) throw file_error.open_failed
+        try { this.subscribe(handle) } catch {
+            discard native_close(this.queue as uintptr)
+            this.queue = -1
+            throw file_error.open_failed
+        }
+    }
+    ~directory_notifications() {
+        if (this.queue >= 0) discard native_close(this.queue as uintptr)
+        for (child in this.children) discard native_close(child)
+    }
+    private fun subscribe(handle: uintptr) {
+        // kevent64_s, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_DELETE through NOTE_REVOKE.
+        var change: uint64[6] = { handle, 0x0000007f0021fffc, 0, 0, 0, 0 }
+        if (unsafe kevent64(this.queue, &change[0] as void*, 1, null, 0, 0, null) < 0) throw file_error.open_failed
+    }
+    fun needs_entries(): bool = true
+    fun track(item: directory_entry) {
+        // A write to an existing file need not affect its parent's vnode.
+        if (!item.is_file() && !item.is_directory()) return
+        val path = checked_path(this.root, item.location.text)
+        val fd = unsafe __syscall6(fs_open, this.root, path.bytes.data as uintptr, 0x01008104, 0, 0, 0)
+        if (fd == -2) return
+        if (fd < 0) throw file_error.open_failed
+        this.children.push_back(fd as uintptr)
+        this.subscribe(fd as uintptr)
+    }
+    fun wait(timeout_ms: int): bool {
+        var event: uint64[6] = {}
+        var timeout = timespec((timeout_ms / 1000) as int64, (timeout_ms % 1000) as int64 * 1000000)
+        val n = unsafe kevent64(this.queue, null, 0, &event[0] as void*, 1, 0, timeout_ms < 0 ? null : &timeout)
+        if (n < 0) throw file_error.read_failed
+        return n > 0
+    }
+}
+#endif

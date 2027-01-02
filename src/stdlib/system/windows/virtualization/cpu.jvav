@@ -1,4 +1,4 @@
-// jvav:target windows
+#if target.windows
 namespace std.system.windows.virtualization.detail
 
 import std.intrinsic.x86_64
@@ -121,3 +121,4 @@ unsafe naked fun write_msr(index: uint32, value: uint64) {
     wrmsr()
     ret()
 }
+#endif

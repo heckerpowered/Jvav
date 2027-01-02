@@ -25,7 +25,7 @@ concept interface flushable_stream {
 
 enum stream_error { read_failed, write_failed, truncated, invalid_size, invalid_encoding }
 
-/** The cursor borrows the source. Position counts accepted bytes, even on a failed write. */
+/** The cursor refers to the source without taking ownership. Position counts accepted bytes, even on a failed write. */
 struct write_cursor {
     val source: span<view byte>
     friend(write_async) private val progress = write_progress()
@@ -171,16 +171,16 @@ class line_storage {
     }
     forceinline fun append(value: byte) {
         val pos = this.size
-        if (pos < this.local.length && value != 10) {
+        if (pos < this.local.length && value != '\n') {
             span<byte>(this.local)[pos] = value
             this.size = pos + 1
             return
         }
-        if (value == 10) {
+        if (value == '\n') {
             if (pos != 0) {
                 val last = pos - 1
                 val previous = last < this.local.length ? span<view byte>(this.local)[last] : this.extended!!.bytes[last]
-                if (previous == 13) this.size = last
+                if (previous == '\r') this.size = last
             }
             this.available = true
             return
@@ -205,14 +205,14 @@ class line_storage {
         while (remaining.length - end >= 8) {
             var word: uint64[1] = {}
             unsafe { copy_bytes(&word[0] as void* as byte*, remaining.data + end, 8) }
-            val diff = word[0] ^ (ones * 10)
+            val diff = word[0] ^ (ones * '\n')
             if (((diff - ones) & ~diff & (ones << 7)) != 0) break
             end += 8
         }
-        while (end < remaining.length && remaining[end] != 10) end += 1
+        while (end < remaining.length && remaining[end] != '\n') end += 1
         val lf = end != remaining.length
         var count = end
-        if (lf && count != 0 && remaining[count - 1] == 13) count -= 1
+        if (lf && count != 0 && remaining[count - 1] == '\r') count -= 1
         if (count <= this.local.length) {
             if (count != 0) unsafe { copy_bytes(&this.local[0], remaining.data, count) }
         } else {
@@ -271,14 +271,14 @@ fun lines<Input>(input: Input): line_range<Input> = line_range<Input>(input)
 class stream_chunk_cursor<Input>(private val input: Input, private val data: byte[]) {
     private mut var size: usize = 0
     private mut var ended = false
-    fun has_next(): bool {
+    inline fun has_next(): bool {
         if (!this.ended && this.size == 0) {
             this.size = read(this.input, this.data.writable)
             this.ended = this.size == 0
         }
         return !this.ended
     }
-    fun next(): span<view byte> {
+    inline fun next(): span<view byte> {
         if (!this.has_next()) throw stream_error.truncated
         val count = this.size
         this.size = 0
@@ -287,11 +287,11 @@ class stream_chunk_cursor<Input>(private val input: Input, private val data: byt
 }
 
 struct chunk_range<Input>(val input: Input, val size: usize) {
-    fun iterator(): stream_chunk_cursor<Input> = stream_chunk_cursor<Input>(this.input, byte[](this.size))
+    inline fun iterator(): stream_chunk_cursor<Input> = stream_chunk_cursor<Input>(this.input, byte[](this.size))
 }
 
 /** A short read yields a short chunk. Copy its bytes before advancing the iterator. */
-fun chunks<Input>(input: Input, size: usize): chunk_range<Input> {
+inline fun chunks<Input>(input: Input, size: usize): chunk_range<Input> {
     if (size == 0) throw stream_error.invalid_size
     return chunk_range<Input>(input, size)
 }

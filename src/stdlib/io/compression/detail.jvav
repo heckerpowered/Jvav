@@ -1,5 +1,6 @@
 namespace std.io.compression.detail
 
+import std.detail.optimization
 import std.memory
 
 // The reflected CRC-32 polynomial, four input bits per lookup.
@@ -16,6 +17,7 @@ fun update_crc(crc: uint32, value: byte): uint32 {
 
 // The native ARM64 implementation consumes complete little-endian words.
 // Keep the final short tail and the portable implementation in byte order.
+[native_kernel("arm_crc.crc_words_fast")]
 private fun crc_words(crc: uint32, bytes: span<view byte>): uint32 {
     var value = crc
     for (var i: usize = 0; i < bytes.length; i += 1) value = update_crc(value, bytes[i])
@@ -24,6 +26,7 @@ private fun crc_words(crc: uint32, bytes: span<view byte>): uint32 {
 
 // Only pass complete 128-byte groups. The hardware implementation folds
 // eight 16-byte lanes, with a serial fallback on other targets.
+[native_kernel("arm_pmull_crc_sha3.crc_blocks_fast")]
 private fun crc_blocks(crc: uint32, bytes: span<view byte>): uint32 = crc_words(crc, bytes)
 
 fun update_crc(crc: uint32, bytes: span<view byte>): uint32 {
@@ -60,6 +63,7 @@ private fun adler_chunk(check: uint32, bytes: span<view byte>): uint32 {
 
 // The accelerated path uses one dot product per 16-byte lane group.
 // Only pass a non-empty multiple of 64, at most 4096 bytes.
+[native_kernel("arm_dotprod.adler_blocks_fast")]
 private fun adler_blocks(check: uint32, bytes: span<view byte>): uint32 = adler_chunk(check, bytes)
 
 fun update_adler(check: uint32, bytes: span<view byte>): uint32 {

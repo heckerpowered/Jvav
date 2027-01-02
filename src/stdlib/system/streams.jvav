@@ -1,7 +1,10 @@
-// jvav:target hosted
+#if target.hosted
 namespace std.system
 
-/** Represents a borrowed system stream. Copies share the same channel, lock and buffering state. */
+import std.detail.optimization
+
+/** Refers to a stream owned by the system. Copies share the same channel, lock and buffering state. */
+[bootstrap_layout("descriptor")]
 enum stream {
     /** Identifies the process's standard input stream. */
     input,
@@ -24,10 +27,13 @@ inline fun stdin(): stream = stream.input
  * Returns the standard output stream. Copies share the same lock and buffers. The system
  * owns the stream.
  */
+[bootstrap_operation("constant 1")]
 inline fun stdout(): stream = stream.output
 
 /**
  * Returns the standard error stream. Copies share the same lock and buffers. The system owns
  * the stream.
  */
+[bootstrap_operation("constant 2")]
 inline fun stderr(): stream = stream.error
+#endif

@@ -1,0 +1,25 @@
+#if target.desktop && target.posix
+namespace std.io.filesystem.device
+
+import std.io.filesystem
+import std.memory.buffer
+import std.system.posix
+
+fun entry_time(base: uintptr, name: byte[], info: file_info, detailed: bool = false): entry_snapshot {
+    if (detailed) {
+        val extended = detailed_entry(base, name, info)
+        if (extended != null) return extended!!
+    }
+    var record: uint64[32] = {}
+    unsafe {
+        val status = __syscall6(fs_stat, base, name.bytes.data as uintptr, &record[0] as uintptr, fs_no_follow, 0, 0)
+        if (status < 0) throw file_error.read_failed
+        if (!detailed) return entry_snapshot(info.kind, info.size, record[mtime_index], record[mtime_index + 1])
+        val raw = &record[0] as uintptr
+        val mode = *((raw + stat_mode_offset) as uint16*) as uint64
+        val uid = *((raw + stat_uid_offset) as uint32*) as uint64
+        val gid = *((raw + stat_uid_offset + 4) as uint32*) as uint64
+        return entry_snapshot(info.kind, info.size, record[mtime_index], record[mtime_index + 1], "", mode, uid | (gid << 32))
+    }
+}
+#endif

@@ -1,9 +1,11 @@
-// jvav:target hosted
+#if target.hosted || target.wasm
 namespace std.io
 
+import std.detail.optimization
 import std.io.logging
 import std.system
 
+[shell_output("status")]
 forceinline fun print<log_destination, T...>(dest: log_destination, items: view T...): bool {
     if (!dest.accepts()) return true
     val buffer = dest.sink.buffer
@@ -12,6 +14,7 @@ forceinline fun print<log_destination, T...>(dest: log_destination, items: view 
     if (channel != null) return print(try! channel!!, dest.begin(), items...)
     return dest.sink.write(format(dest.begin(), items...))
 }
+[shell_output("status")]
 forceinline fun println<log_destination, T...>(dest: log_destination, items: view T...): bool {
     if (!dest.accepts()) return true
     val buffer = dest.sink.buffer
@@ -20,3 +23,4 @@ forceinline fun println<log_destination, T...>(dest: log_destination, items: vie
     if (channel != null) return println(try! channel!!, dest.begin(), items...)
     return dest.sink.write(format(dest.begin(), items..., '\n'))
 }
+#endif

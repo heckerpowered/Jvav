@@ -1,0 +1,6 @@
+#if target.wasm
+namespace std.concurrency.coroutine
+
+// Manual frames use the instance runtime even without an async scheduler.
+import std.detail.native
+#endif

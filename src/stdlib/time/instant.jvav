@@ -1,6 +1,6 @@
 namespace std.time
 
-import std.time.clock
+import std.detail.os.time.clock
 
 /** A point on a monotonic clock with an unspecified origin. Never persist its ticks. */
 struct instant {

@@ -3,7 +3,9 @@ namespace stdlib_tests.io
 import std.io
 import std.io.buffer
 import std.memory
+import std.memory.buffer
 import std.testing
+import stdlib_tests.devices
 
 [test]
 fun scatter_ranges_borrow_live_strings_across_array_writes() {
@@ -20,11 +22,11 @@ fun scatter_ranges_borrow_live_strings_across_array_writes() {
 
 [test]
 fun failed_print_keeps_the_published_buffer_prefix() {
-    val buffer = memory_buffer(4)
-    assert_true(buffer.print("12"))
-    assert_false(buffer.println("34"))
+    val buffer = memory_buffer(byte[](4))
+    assert_true(buffer.print("12") == 2)
+    try { discard buffer.println("34"); fail() } catch (buffer_error.overflow) {}
     assert_true(buffer.size == 2)
-    assert_true(buffer.print("34"))
+    assert_true(buffer.print("34") == 2)
     assert_true(buffer.size == 4)
     assert_true(buffer.bytes[0] == 0x31 && buffer.bytes[1] == 0x32)
     assert_true(buffer.bytes[2] == 0x33 && buffer.bytes[3] == 0x34)
@@ -34,7 +36,7 @@ fun failed_print_keeps_the_published_buffer_prefix() {
 fun partial_write_reports_progress_and_rewind_preserves_bytes() {
     val buffer = memory_buffer(2)
     val source: uint8[3] = { 10, 20, 30 }
-    val written = buffer.write_some(span<view uint8>(source))
+    val written = limited_output(buffer).write_some(span<view uint8>(source))
     assert_true(written.bytes == 2)
     assert_equals(-5, written.error)
     var byte: uint8[1] = {}
@@ -75,7 +77,7 @@ fun scatter_to_memory_preserves_progress_at_every_capacity() {
     val parts: io_scatter[4] = { empty, io_scatter(span<view byte>(first)), empty, io_scatter(span<view byte>(last)) }
     for (var capacity: usize = 0; capacity <= 6; capacity += 1) {
         val output = memory_buffer(capacity)
-        val status = scatter_write_all(output, span<view io_scatter>(parts))
+        val status = scatter_write_all(limited_output(output), span<view io_scatter>(parts))
         if (capacity < 2) assert_true(status.position == 1 && status.offset == capacity && status.error == -5)
         else if (capacity < 5) assert_true(status.position == 3 && status.offset == capacity - 2 && status.error == -5)
         else assert_true(status.position == 4 && status.offset == 0 && status.error == 0)
@@ -94,8 +96,12 @@ fun memory_write_all_respects_overlapping_slices_and_full_buffers() {
     for (var i: usize = 0; i < 6; i += 1) assert_true(output.bytes[i + 2] == (i + 1) as byte)
     val empty = write_all(output, span<view byte>(null, 0))
     assert_true(empty.bytes == 0 && empty.error == 0 && output.size == 8)
-    val short = write_all(output, output.bytes.subspan(0, 1))
+    val short = write_all(limited_output(output), output.bytes.subspan(0, 1))
     assert_true(short.bytes == 0 && short.error == -5 && output.size == 8)
+    val original = output.bytes
+    val grown = write_all(output, original.subspan(0, 6))
+    assert_true(grown.bytes == 6 && grown.error == 0 && output.size == 14)
+    for (var i: usize = 0; i < 6; i += 1) assert_true(output.bytes[i + 8] == original[i])
 }
 
 [test]

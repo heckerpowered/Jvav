@@ -1,4 +1,4 @@
-// jvav:target windows
+#if target.windows
 namespace std.system.windows.user32
 
 import std.system.windows
@@ -23,7 +23,7 @@ extern "system" import "user32.dll" {
     fun MessageBoxW(owner: HWND, text: view char16*, caption: view char16*, flags: DWORD): int
     /** Writes the cursor position in screen coordinates. Zero indicates failure. */
     fun GetCursorPos(point: POINT*): BOOL
-    /** Borrows the foreground window handle. The result can be zero during activation changes. */
+    /** Returns the foreground window handle without transferring ownership. The result can be zero during activation changes. */
     fun GetForegroundWindow(): HWND
     /** Writes screen coordinates for the window. Values can depend on DPI awareness. Zero indicates failure. */
     fun GetWindowRect(window: HWND, rect: RECT*): BOOL
@@ -32,3 +32,4 @@ extern "system" import "user32.dll" {
     /** Reads a system metric. Zero can be a valid value or a failure. */
     fun GetSystemMetrics(index: int): int
 }
+#endif

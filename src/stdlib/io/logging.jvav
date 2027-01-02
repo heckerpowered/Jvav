@@ -1,6 +1,7 @@
-// jvav:target hosted
+#if target.hosted || target.wasm
 namespace std.io.logging
 
+import std.detail.optimization
 import std.io
 import std.time
 import std.system
@@ -60,6 +61,7 @@ class log_record(val name: string, val level: string) {
         return result
     }
 
+    [shell_output("status")]
     inline fun print<T...>(items: view T...): bool {
         val current = buffer
         if (current != null) return current.append(false, items...)
@@ -186,3 +188,4 @@ fun logger<Output>(name: string, output: Output, level: log_level = log_level.in
     if constexpr (typeof(Output) == typeof(string_buffer)) sink.buffer = output
     return named_logger(name, sink, level, prefix)
 }
+#endif

@@ -1,0 +1,90 @@
+#if target.linux
+namespace std.concurrency.thread.device
+
+import std.system.posix.pthread
+import std.system.posix.sched
+import std.concurrency.thread
+import std.system.posix
+import std.collections
+import std.memory
+
+using storage_key = uint32
+constexpr val cpu_clock = 3
+unsafe fun rename_worker(name: view char*): int = unsafe pthread_setname_np(pthread_self(), name)
+fun current_stack_size(): usize {
+    var attrs: uint64[16] = {}
+    var size: usize = 0
+    unsafe {
+        val p = &attrs[0] as void*
+        val query = pthread_getattr_np(pthread_self(), p)
+        if (query != 0) throw __system_error(thread_error.query_failed, query as uintptr)
+        val status = pthread_attr_getstacksize(p, &size)
+        discard pthread_attr_destroy(p)
+        if (status != 0) throw __system_error(thread_error.query_failed, status as uintptr)
+    }
+    return size
+}
+fun read_affinity(): thread_affinity {
+    // The kernel mask can be larger than glibc's fixed cpu_set_t.
+    var size: usize = 128
+    while (true) {
+        val data = uint64[](size / 8)
+        val mask = span<uint64>(data)
+        unsafe {
+            if (sched_getaffinity(0, size, mask.data as void*) == 0) {
+                val words = vector<uint64>()
+                for (var i: usize = 0; i < mask.length; i += 1) words.push_back(mask[i])
+                return thread_affinity(0, words)
+            }
+            val code = *thread_errno()
+            if (code != 22 || size > 0x3fffffff) throw __system_error(thread_error.query_failed, code as uintptr)
+        }
+        size *= 2
+    }
+}
+fun write_affinity(value: thread_affinity) {
+    if (value.group != 0 || value.masks.empty() || value.masks.size() > 0x7fffffff / 8) throw thread_error.invalid_argument
+    val data = uint64[](value.masks.size())
+    val mask = span<uint64>(data)
+    for (var i: usize = 0; i < mask.length; i += 1) mask[i] = value.masks[i]
+    unsafe { if (sched_setaffinity(0, mask.length * 8, mask.data as view void*) != 0) throw __system_error(thread_error.update_failed, (*thread_errno()) as uintptr) }
+}
+fun read_qos(): uint32 { throw thread_error.unavailable }
+fun write_qos(value: uint32) { throw thread_error.unavailable }
+
+// sched_attr v1. Preserve policy, nice, RT parameters and reset-on-fork.
+private unsafe fun attributes(data: uint32*) {
+    unsafe {
+        val status = __syscall6(get_attr_number, 0, data as uintptr, 56, 0, 0, 0)
+        if (status < 0) throw __system_error(thread_error.unavailable, (-status) as uintptr)
+        if (data[0] < 56) throw thread_error.unavailable
+    }
+}
+
+fun current_qos(): thread_qos {
+    var data: uint32[14] = {}
+    unsafe { attributes(&data[0]) }
+    if (data[12] == 1024) return .performance
+    if (data[13] < 1024) return .efficiency
+    return .automatic
+}
+fun apply_qos(value: thread_qos) {
+    var data: uint32[14] = {}
+    unsafe {
+        attributes(&data[0])
+        data[2] = (data[2] & 1) | 0x78
+        data[3] = 0
+        // Request maximum capacity or bias scheduling toward efficient cores.
+        // UINT32_MAX restores the kernel default for both clamps.
+        data[12] = value == thread_qos.performance ? 1024 as uint32 : 0 as uint32
+        data[13] = value == thread_qos.efficiency ? 0 as uint32 : 1024 as uint32
+        if (value == thread_qos.automatic) {
+            data[12] = uint32.max_value
+            data[13] = uint32.max_value
+        }
+        val status = __syscall3(set_attr_number, 0, &data[0] as uintptr, 0)
+        if (status == -38 || status == -95 || status == -22) throw __system_error(thread_error.unavailable, (-status) as uintptr)
+        if (status < 0) throw __system_error(thread_error.update_failed, (-status) as uintptr)
+    }
+}
+#endif

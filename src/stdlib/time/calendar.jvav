@@ -117,18 +117,33 @@ struct calendar_date {
     }
 }
 
+private forceinline fun shift_months(date: calendar_date, months: int64): calendar_date {
+    // The largest possible positive offset plus the last month
+    // still fits uint64. A negative result wraps above the limit.
+    val index = ((date.year - 1) * 12 + date.month - 1) as uint64 + months as uint64
+    if (index >= 9999 * 12) throw time_error.overflow
+    val y = index as int / 12 + 1
+    val m = index as int % 12 + 1
+    return calendar_date(y, m, date.day.coerce_at_most(month_length(y, m)))
+}
+
 forceinline operator +(date: calendar_date, delta: calendar_period): calendar_date {
-    var shifted = date
-    if (delta.months != 0) {
-        val index = (date.year - 1) * 12 + date.month - 1 + delta.months as bitint(128)
-        if (index < 0 || index >= 9999 * 12) throw time_error.overflow
-        val y = index as int / 12 + 1
-        val m = index as int % 12 + 1
-        shifted = calendar_date(y, m, date.day.coerce_at_most(month_length(y, m)))
-        if (delta.days == 0) return shifted
+    // Pure month and year shifts follow the same path even at zero.
+    var result = date
+    if (delta.days == 0 || delta.months != 0) result = shift_months(date, delta.months)
+    if (delta.days != 0) {
+        if (delta.days < -3652058 || delta.days > 3652058) throw time_error.overflow
+        // Both operands and their sum fit in int after the range check.
+        result = calendar_date.from_unix_days(result.unix_days + delta.days as int)
     }
-    if (delta.days < -3652058 || delta.days > 3652058) throw time_error.overflow
-    return calendar_date.from_unix_days(shifted.unix_days + delta.days)
+    if (delta.months == 0) {
+        // The inverse conversion preserves the epoch day. This also holds
+        // at zero, when clamping to the original month leaves a valid date unchanged.
+        val actual = result.unix_days
+        val expected = date.unix_days + delta.days
+        unsafe { __assume(actual == expected) }
+    }
+    return result
 }
 
 struct clock_time {
