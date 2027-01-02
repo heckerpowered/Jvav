@@ -31,6 +31,7 @@
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Target/TargetMachine.h>
+#include <llvm/TargetParser/Triple.h>
 
 #include <algorithm>
 #include <bit>
@@ -736,7 +737,7 @@ namespace mamba::codegen {
         const bool arm = expression.target == instruction_set::aarch64;
         constexpr const char* sysv[] = {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
         constexpr const char* uefi[] = {"rcx", "rdx", "r8", "r9"};
-        const bool firmware = call.getModule()->getTargetTriple().isUEFI();
+        const bool firmware = llvm::Triple(call.getModule()->getTargetTriple()).isUEFI();
         auto scalar = [](llvm::Type* t) { return t->isPointerTy() || (t->isIntegerTy() && t->getIntegerBitWidth() <= 64); };
         if (call.arg_size() > (arm ? 8 : firmware ? std::size(uefi) : std::size(sysv))) return false;
         std::string constraints;

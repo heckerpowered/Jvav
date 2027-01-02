@@ -14,6 +14,7 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
+#include <llvm/TargetParser/Triple.h>
 #include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/LoopUtils.h>
 #include <llvm/Transforms/Utils/PromoteMemToReg.h>
@@ -357,6 +358,7 @@ namespace mamba::codegen {
     // LLVM's late unroller exposes the adjacent lanes after the normal SLP pass.
     // Follow the storage through inlining and revisit only functions that kept it.
     void vectorize_record_blocks(llvm::Module& module, llvm::FunctionAnalysisManager& analyses) {
+        const bool arm64 = llvm::Triple(module.getTargetTriple()).isAArch64();
         llvm::FunctionPassManager passes;
         passes.addPass(llvm::SLPVectorizerPass());
         for (auto& function : module) {
@@ -379,7 +381,7 @@ namespace mamba::codegen {
             }
             if (!blocked) continue;
             passes.run(function, analyses);
-            if (module.getTargetTriple().isAArch64()) {
+            if (arm64) {
                 bool changed = false;
                 for (auto& block : function)
                     for (auto& op : llvm::make_early_inc_range(block)) changed |= fold_record_sum(op);

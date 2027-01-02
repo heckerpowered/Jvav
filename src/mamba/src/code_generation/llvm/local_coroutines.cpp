@@ -9,6 +9,7 @@
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/ValueHandle.h>
 #include <llvm/Passes/PassBuilder.h>
+#include <llvm/TargetParser/Triple.h>
 #include <llvm/Transforms/Scalar/DCE.h>
 #include <llvm/Transforms/Scalar/EarlyCSE.h>
 #include <llvm/Transforms/Scalar/SROA.h>
@@ -187,7 +188,7 @@ namespace mamba::codegen {
             builder.registerModuleAnalyses(modules);
             builder.registerCGSCCAnalyses(graph);
             analyses.registerPass([&] {
-                llvm::TargetLibraryInfoImpl library(fn.getParent()->getTargetTriple());
+                llvm::TargetLibraryInfoImpl library(llvm::Triple(fn.getParent()->getTargetTriple()));
                 library.disableAllFunctions();
                 return llvm::TargetLibraryAnalysis(std::move(library));
             });
