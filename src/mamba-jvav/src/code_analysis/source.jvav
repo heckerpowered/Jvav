@@ -2,12 +2,16 @@ import std.collections
 
 // File offsets and lengths count UTF-8 bytes, including both bytes of CRLF.
 struct source_span(val offset: usize, val length: usize)
+class warning_suppression(val scope: source_span, val code: string)
 class diagnostic(val span: source_span, val message: string)
 
 class source_file(val path: string, val text: string) {
+    var catalog: library_catalog? = null
+    fun library_role(key: string): string = catalog.has_value ? catalog!!.role(key) : ""
     var scope = ""
     var library_module = false
     var runtime_dependency = false
+    var runtime_provider = false
     var default_hash_site: source_span? = null
     val import_sites = vector<source_span>()
     // Rooted name lookup can load a module without importing its short names.
@@ -23,14 +27,19 @@ class source_file(val path: string, val text: string) {
     val objc_headers = vector<string>()
     val header_arities = hash_map<string, usize>()
     var generated_binding = false
-    val checked_prototypes = vector<string>()
+    val checked_prototypes = vector<c_function>()
     val libraries = vector<string>()
     val line_starts = vector<usize>()
     val diagnostics = vector<diagnostic>()
     val warnings = vector<diagnostic>()
+    val information = vector<diagnostic>()
+    val suppressed_warnings = vector<warning_suppression>()
 
-    fun warn(span: source_span, message: string, repeated: bool = false) {
+    fun warn(span: source_span, message: string, repeated: bool = false, code: string = "") {
         if (library_module || runtime_dependency || span.length == 0) return
+        for (rule in suppressed_warnings) {
+            if (rule.code == code && span.offset >= rule.scope.offset && span.offset - rule.scope.offset < rule.scope.length) return
+        }
         if (!repeated) for (issue in warnings) if (issue.span.offset == span.offset && issue.message == message) return
         warnings.push_back(diagnostic(span, message))
     }

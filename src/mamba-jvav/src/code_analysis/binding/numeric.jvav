@@ -152,3 +152,79 @@ fun numeric_rank(node: expression, actual: string, expected: string): int {
     }
     return -1
 }
+
+// Only the two native encodings use a floating-point backend register.
+// Software formats retain their record identity during lowering.
+fun compilation.software_float(t: string): bool = t.ends_with(">") && this.type_role(t, "library_type") == "binary_float"
+
+fun supported_bitfloat(width: usize, exponent: usize): bool =
+    width >= 4 && width <= 2097152 && exponent >= 2 && exponent <= 60 && exponent <= width - 2
+
+fun default_exponent(width: usize): usize {
+    if (width < 4) return 0
+    if (width < 6) return width - 2
+    if (width < 16) return 4
+    if (width < 32) return 5
+    if (width < 64) return 8
+    var exponent: usize = 11
+    var n = width >> 6
+    while (n > 1 && exponent < 60) {
+        n >>= 1
+        exponent += 4
+    }
+    return exponent > 60 ? 60 : exponent
+}
+
+fun float_width(t: string): int {
+    if (t == "float") return 32
+    if (t == "double") return 64
+    return decimal_width(type_parts(t)[1], 0)
+}
+
+fun exponent_width(t: string): int {
+    if (t == "float") return 8
+    if (t == "double") return 11
+    return decimal_width(type_parts(t)[2], 0)
+}
+
+fun compilation.bitfloat_conversion(from: string, to: string): bool {
+    if (from == to) return false
+    return (this.software_float(from) && (numeric_type(to) || this.software_float(to))) || (this.software_float(to) && numeric_type(from))
+}
+
+fun compilation.lossless_bitfloat(node: expression, from: string, to: string, arithmetic: bool = false): bool {
+    if (!this.bitfloat_conversion(from, to) || integer_type(to)) return false
+    val exponent = exponent_width(to)
+    val precision = float_width(to) - exponent
+    val maximum = ((1 as int64) << (exponent - 1)) - 1
+    var magnitude = node.constant
+    var scale: int64 = 0
+    if (integer_type(from)) {
+        val width = integer_bits(from)
+        if (width - (signed_integer(from) ? 1 : 0) <= precision && width - 1 <= maximum) return true
+        if (width > 64 || !node.fold_constant()) return false
+        magnitude = node.constant
+        if (signed_integer(from) && node.signed_constant() < 0) magnitude = 0 - (node.signed_constant() as uint64)
+    } else {
+        val e = exponent_width(from)
+        val fraction = float_width(from) - e - 1
+        if (e <= exponent && fraction < precision) return true
+        if (arithmetic || !floating_type(from) || node.anchor.kind != token_kind.floating_number) return false
+        val hidden = (1 as uint64) << fraction
+        val field = (magnitude >> fraction) & (((1 as uint64) << e) - 1)
+        magnitude &= hidden - 1
+        if (field != 0) magnitude |= hidden
+        scale = (field == 0 ? 1 : field as int64) - (((1 as int64) << (e - 1)) - 1) - fraction
+    }
+    if (magnitude == 0) return true
+    while ((magnitude & 1) == 0) {
+        magnitude >>= 1
+        scale += 1
+    }
+    var bits = 0
+    while (magnitude != 0) {
+        magnitude >>= 1
+        bits += 1
+    }
+    return bits <= precision && scale + bits - 1 <= maximum && scale >= 2 - maximum - precision
+}

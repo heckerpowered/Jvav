@@ -77,7 +77,7 @@ fun vm_builder.type_test(value: usize, from: string, to: string): usize {
 fun vm_builder.checked_cast(node: expression, value: usize, from: string, t: string): usize {
     val matches = this.type_test(value, from, node.tested_type)
     if (!node.checked) {
-        this.require_value(matches, library_error_code("bad_cast")!!)
+        this.require_value(matches, builtin_error_code("bad_cast")!!)
         return this.convert(value, node.tested_type, t)
     }
     val result = this.zero(t)

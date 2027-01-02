@@ -116,7 +116,7 @@ fun binder.overloaded_assignment(node: expression, target: expression, rhs: expr
     val form = target.form
     if (form is expression_form.subscript) {
         val t = this.bind_receiver(form.receiver)
-        if (this.program.record(t).has_value && !span_type(t)) {
+        if (this.program.record(t).has_value && !this.program.span_type(t)) {
             val args = this.subscript_args(target, form.receiver, form.index)
             discard this.bind_expression(rhs)
             return this.indexed_update(node, target, args, rhs)

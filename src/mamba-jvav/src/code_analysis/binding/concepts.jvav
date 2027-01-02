@@ -9,36 +9,8 @@ fun compilation.concept_declaration(source: source_file, syntax: type_syntax): t
     return this.record_templates[index!!]
 }
 
-// The native array and vector representations share their public iterators
-// with the definitions in std.collections. Cursors are ordinary records.
-fun compilation.sequence_cursor(t: string, source: source_file, site: token, method: string = "iterator"): string {
-    val args = vector<string>()
-    var name = ""
-    if (vector_type(t)) {
-        val element = vector_element(t)
-        args.push_back(element)
-        args.push_back(this.default_allocator(element))
-        name = method == "iterator" ? "std.collections.vector_iterator" :
-            (method == "ref_iterator" ? "std.collections.vector_ref_cursor" : "std.collections.vector_move_cursor")
-    } else if (span_type(t)) {
-        args.push_back(span_element(t))
-        name = "std.collections.span_iterator"
-    } else if (array_type(t)) {
-        args.push_back(t)
-        args.push_back(array_element(t))
-        name = "std.collections.array_iterator"
-    }
-    if (name.empty() || !this.type_templates.contains(name)) return ""
-    return this.instantiate_record(source, site, name, args)
-}
-
 private fun compilation.required_result(actual: string, requirement: function_declaration, match_args: deduction): string {
     val name = requirement.spelling(requirement.name)
-    if (requirement.parameters.empty() && (vector_type(actual) || array_type(actual) || span_type(actual))) {
-        if (name == "size" && !array_type(actual)) return "uint64"
-        if (name == "iterator") return this.sequence_cursor(actual, requirement.source, requirement.name)
-        if (vector_type(actual) && (name == "ref_iterator" || name == "move_iterator")) return this.sequence_cursor(actual, requirement.source, requirement.name, name)
-    }
     var index = this.find_method(requirement.source, actual, name)
     while (index.has_value) {
         val method = this.functions[index!!]
@@ -84,8 +56,11 @@ private fun compilation.required_template(actual: string, requirement: function_
         val header = candidate.patterns!!
         if (header.names.size() != pattern.names.size()) continue
         var same = true
-        for (var i: usize = 0; i < pattern.value_types.size(); i += 1) {
-            if (i >= header.value_types.size() || pattern.value_types[i].has_value != header.value_types[i].has_value) same = false
+        for (var i: usize = 0; i < pattern.names.size(); i += 1) {
+            if (pattern.has_constraint(i) != header.has_constraint(i) || this.value_parameter(pattern, i) != this.value_parameter(header, i)) {
+                same = false
+                break
+            }
         }
         if (same) return true
     }

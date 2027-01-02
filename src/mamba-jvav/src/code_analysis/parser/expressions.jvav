@@ -131,7 +131,12 @@ fun parser.selection(action: bool): expression {
 private fun parser.primary(parenthesized: bool, condition: bool): expression {
     val item = this.current
     val op = item.kind
-    if (op == token_kind.open_bracket && this.input.source.imports_module("std.intrinsic.aarch64")) {
+    if (this.accept(token_kind.dot)) {
+        val entry = expression(this.expect(token_kind.identifier, "expected an enumerator"), expression_form.name)
+        entry.contextual_enum = true
+        return entry
+    }
+    if (op == token_kind.open_bracket && this.input.source.imports_module(this.input.source.library_role("aarch64"))) {
         discard this.take()
         val parts = vector<expression>()
         parts.push_back(this.parse_expression(1, true))
@@ -306,6 +311,11 @@ private fun parser.prefix(parenthesized: bool, condition: bool): expression {
             this.argument_list(arguments)
             left = expression(left.anchor, expression_form.call(left, arguments))
         } else if (this.kind == token_kind.open_bracket) {
+            // A separated [shutup(...)] starts the unbraced body. Keep xs[shutup(i)] as indexing.
+            if (condition && this.starts_shutup()) {
+                val previous = this.input.tokens[this.cursor - 1].span
+                if (previous.offset + previous.length < this.current.span.offset) break
+            }
             val bracket = this.take()
             if (left.form is expression_form.name && !left.array_constructor && this.accept(token_kind.close_bracket)) {
                 if (this.kind != token_kind.open_parenthesis) this.fail("expected an array length in parentheses")

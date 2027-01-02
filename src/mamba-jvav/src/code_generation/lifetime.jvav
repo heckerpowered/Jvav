@@ -79,11 +79,6 @@ fun expression.produces_owner(): bool {
     if (form is expression_form.await_value) return true
     if (form is expression_form.unwrap) return form.operand.produces_owner()
 
-    if (this.binding == reference_kind.intrinsic) {
-        if (this.text == "collection" || this.text == "pop_back" ||
-            this.text == "remove_at" || this.text == "swap_remove") return true
-    }
-
     if (form is expression_form.safe_access || form is expression_form.array_literal ||
         form is expression_form.loop_value || form is expression_form.block_value) return true
     if (form is expression_form.selection || form is expression_form.fallback ||

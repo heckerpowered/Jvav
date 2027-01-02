@@ -80,8 +80,9 @@ private fun merge_storage(a: storage_value, b: storage_value): storage_value {
 }
 
 fun function_declaration.allocator_operation(): string {
-    if (!this.source.library_module || this.source.scope != "std.memory.allocator") return ""
-    if (this.owner.starts_with("std.memory.allocator.allocator<") || this.owner.starts_with("std.memory.allocator.throwing_allocator<")) return this.spelling(this.name)
+    val operation = this.library_role("storage_operation")
+    if (operation == "allocate" || operation == "try_allocate" || operation == "deallocate" ||
+        operation == "construct_at" || operation == "destroy_at") return operation
     return ""
 }
 
@@ -231,13 +232,13 @@ class storage_frame(val program: compilation, val symbol: function_symbol, val s
             this.release(node.anchor, inputs[0], inputs[1])
             return storage_value()
         }
-        if (fn.source.library_module && fn.source.scope == "std.memory.resource") {
-            val name = fn.qualified_name()
-            val fallible = name == "std.memory.resource.try_allocate_bytes"
-            if ((fallible || name == "std.memory.resource.heap.allocate") && inputs.size() == 2 && node.arguments_in_order[0] < args.size()) {
+        val heap = fn.library_role("heap_operation")
+        if (!heap.empty()) {
+            val fallible = heap == "try_allocate"
+            if ((fallible || heap == "allocate") && inputs.size() == 2 && node.arguments_in_order[0] < args.size()) {
                 return this.byte_allocation(args[node.arguments_in_order[0]], inputs[0], inputs[1], fallible)
             }
-            if (name == "std.memory.resource.heap.deallocate" && inputs.size() == 3 && inputs[0].address) flow.regions[inputs[0].value].released = true
+            if (heap == "deallocate" && inputs.size() == 3 && inputs[0].address) flow.regions[inputs[0].value].released = true
         }
         if (fn.source.library_module || fn.external || target.state != binding_state.complete || (!pointer_type(target.result_type) && !tracked)) return this.literal(node)
         if (depth >= 12 || calls_left == 0) {

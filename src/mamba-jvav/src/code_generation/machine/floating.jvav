@@ -12,17 +12,17 @@ fun word_function.float_operation(op: string, width: usize) {
         this.words.push_back(result)
         return
     }
-    this.words.push_back(double_precision ? 0x9e670120 : 0x1e270120)
+    this.words.push_back(double_precision ? 0x9e670120 as usize : 0x1e270120 as usize)
     if (op == "ftosi" || op == "ftoui") {
         this.words.push_back(flag | (op == "ftosi" ? 0x9e380009 : 0x9e390009))
         return
     }
     if (op == "fconvert") {
-        this.words.push_back(double_precision ? 0x1e624000 : 0x1e22c000)
-        this.words.push_back(double_precision ? 0x1e260009 : 0x9e660009)
+        this.words.push_back(double_precision ? 0x1e624000 as usize : 0x1e22c000 as usize)
+        this.words.push_back(double_precision ? 0x1e260009 as usize : 0x9e660009 as usize)
         return
     }
-    this.words.push_back(double_precision ? 0x9e670141 : 0x1e270141)
+    this.words.push_back(double_precision ? 0x9e670141 as usize : 0x1e270141 as usize)
     if (op == "fadd") this.words.push_back(flag | 0x1e212800)
     else if (op == "fsub") this.words.push_back(flag | 0x1e213800)
     else if (op == "fmul") this.words.push_back(flag | 0x1e210800)

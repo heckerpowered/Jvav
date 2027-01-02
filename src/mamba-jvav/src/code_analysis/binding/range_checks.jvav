@@ -10,7 +10,7 @@ class integer_check(val target: string, val source: string) {
         if (input.high.compare(domain.low) < 0 || input.low.compare(domain.high) > 0) return false
         lower = input.low.compare(domain.low) < 0
         upper = input.high.compare(domain.high) > 0
-        if (lower || upper) discard errors.add(library_error_code("check_failure")!!)
+        if (lower || upper) discard errors.add(builtin_error_code("check_failure")!!)
         return true
     }
 }

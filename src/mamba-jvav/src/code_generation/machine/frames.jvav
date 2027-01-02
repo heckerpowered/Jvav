@@ -23,7 +23,7 @@ fun machine_function.emit_frame_start(name: string) {
     val clone = this.symbol.producer ? "@.clone." + name : "0"
     val managed = this.program.managed(this.symbol.element_type)
     val cleanup = managed ? "@.cleanup.result." + name : "0"
-    this.out.println("call handle std.detail.native.frame_start ", frame_id(this.symbol.frame), " @.resume.", name + " " + args + " " + clone + " @.drop.args." + name + " " + cleanup)
+    this.out.println("call handle ", this.program.runtime_symbol("frame_start"), " ", frame_id(this.symbol.frame), " @.resume.", name + " " + args + " " + clone + " @.drop.args." + name + " " + cleanup)
     this.out.println("return handle")
     this.out.println("end")
     if (managed) {
@@ -54,14 +54,14 @@ fun machine_function.emit_frame_start(name: string) {
 
 private fun machine_function.frame_value(task: string, t: string, copy: bool): string {
     if (t == "void") return "0"
-    val value = this.op("call", "std.detail.native.frame_value " + task + (this.program.managed(t) ? " 1" : " 0"))
+    val value = this.op("call", this.program.runtime_symbol("frame_value") + " " + task + (this.program.managed(t) ? " 1" : " 0"))
     return this.duplicate(t, value, !copy)
 }
 
 fun machine_function.emit_await(operand: expression, t: string): string {
     val task = this.emit_expression(operand)
-    this.out.println("call _ std.detail.native.frame_await ", task)
-    this.out.println("call _ std.detail.native.async_result ", task, " ", this.error_address())
+    this.out.println("call _ ", this.program.runtime_symbol("frame_await"), " ", task)
+    this.out.println("call _ ", this.program.runtime_symbol("bootstrap_async_result"), " ", task, " ", this.error_address())
     this.check_error()
     return this.frame_value(task, t, true)
 }
@@ -71,7 +71,7 @@ fun machine_function.emit_yield(item: expression?) {
     val value = item.has_value ? this.acquire(item!!, this.emit_expression(item!!)) : "0"
     this.release_temps(depth, true)
     val resume = this.label()
-    this.out.println("call closing std.detail.native.frame_yield ", value)
+    this.out.println("call closing ", this.program.runtime_symbol("frame_yield"), " ", value)
     this.out.println("zero closing ", resume)
     this.release_temps(0, false)
     this.release_locals(0)
@@ -81,34 +81,34 @@ fun machine_function.emit_yield(item: expression?) {
 
 fun machine_function.emit_frame_operation() {
     val op = this.symbol.frame_operation
-    val target = "std.detail.native." + op
-    if (op == "async_any" || op == "async_join") {
+    val target = this.program.runtime_symbol((checked_frame_operation(op) ? "bootstrap_" : "") + this.symbol.frame_entry)
+    if (op == "race" || op == "join") {
         val tasks = this.save_arguments(false)
         this.out.println("call result ", target, " ", tasks, " ", this.symbol.declaration.parameters.size())
-    } else if (op == "async_fire_signal" || op == "async_disarm_timer") {
+    } else if (op == "invoke") {
         this.out.println("call _ ", target, " s0")
         if (this.symbol.declaration.parameters[0].owns_argument()) this.drop(this.symbol.locals[0].value_type, "s0")
         this.out.println("return 0")
         return
-    } else if (op == "async_sleep") this.out.println("call result ", target, " s0")
+    } else if (op == "start" && !this.symbol.declaration.parameters.empty()) this.out.println("call result ", target, " s0")
     else if (checked_frame_operation(op)) {
         this.out.println("call result ", target, " self ", this.error_address())
         this.check_error()
         if (this.symbol.frame_result()) {
-            val transfer = op != "async_result" && this.program.managed(this.symbol.result_type)
+            val transfer = this.program.handle_kind(this.symbol.declaration.owner) != frame_kind.task && this.program.managed(this.symbol.result_type)
             if (transfer) {
-                this.out.println("call _ std.detail.native.coroutine_begin_transfer self")
+                this.out.println("call _ ", this.program.runtime_symbol("coroutine_begin_transfer"), " self")
                 this.handler = "failed"
             }
-            val value = this.frame_value("self", this.symbol.result_type, op == "async_result" || op == "coroutine_result")
+            val value = this.frame_value("self", this.symbol.result_type, op == "result")
             if (transfer) {
                 this.handler = ""
-                this.out.println("call _ std.detail.native.coroutine_end_transfer self")
+                this.out.println("call _ ", this.program.runtime_symbol("coroutine_end_transfer"), " self")
                 this.jump("success")
                 this.begin("failed")
                 val error = this.op("load", this.error_address())
                 this.out.println("store ", this.error_address(), " 0")
-                this.out.println("call _ std.detail.native.coroutine_end_transfer self")
+                this.out.println("call _ ", this.program.runtime_symbol("coroutine_end_transfer"), " self")
                 this.out.println("store ", this.error_address(), " ", error)
                 this.out.println("return 0")
                 this.begin("success")

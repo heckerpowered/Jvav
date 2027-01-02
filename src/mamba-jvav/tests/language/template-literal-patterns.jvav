@@ -1,12 +1,12 @@
-fun offset<N: int>(): int = N
+fun offset<val N: int>(): int = N
 fun offset<-1>(): int = 2
-fun size<N: double>(): int = 0
+fun size<val N: double>(): int = 0
 fun size<1.5>(): int = 4
-fun flag<V: bool>(): int = 0
+fun flag<val V: bool>(): int = 0
 fun flag<false>(): int = 8
-fun text<S: string>(): int = 0
+fun text<val S: string>(): int = 0
 fun text<"test">(): int = 16
-fun literal<C: char>(): char = C
+fun literal<val C: char>(): char = C
 
 fun main(): int {
     if (literal<'*'>() as int != 42) return 1

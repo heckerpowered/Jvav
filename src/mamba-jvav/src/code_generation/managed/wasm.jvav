@@ -111,7 +111,7 @@ class wasm_body(val program: wasm_program, val method: vm_method) {
             }
         }
         else if (op == vm_op.call) {
-            val instruction = wasm_math(program.module.methods[id])
+            val instruction = wasm_scalar_instruction(program.module.methods[id])
             if (instruction == 0) out.call(program.ids[id])
             else out.u8(instruction)
         }

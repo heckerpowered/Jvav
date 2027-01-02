@@ -6,7 +6,7 @@ class memory_requirement(val slot: usize, val writing: bool, val count: usize, v
 
 fun binder.can_infer_memory(input: expression): bool {
     if (!this.fn.dangerous || this.fn.variadic || input.binding != reference_kind.local || input.symbol >= this.fn.parameters.size() ||
-        this.fn.returns_reference || pointer_type(this.symbol.result_type) || text_view(this.symbol.result_type) || span_type(this.symbol.result_type)) return false
+        this.fn.returns_reference || pointer_type(this.symbol.result_type) || text_view(this.symbol.result_type) || this.program.span_type(this.symbol.result_type)) return false
     for (var i: usize = 0; i < this.fn.parameters.size(); i += 1) {
         val param = this.fn.parameters[i]
         val t = this.symbol.locals[i].value_type

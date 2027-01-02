@@ -60,8 +60,10 @@ fun binder.invalidate_access(input: expression) {
 
 private fun function_declaration.exclusive_argument(condition: expression): expression? {
     val form = condition.form
-    if (form is expression_form.call && form.callee.form is expression_form.name &&
-        this.spelling(form.callee.anchor) == "__exclusive" && form.arguments.size() == 1) return form.arguments[0]
+    if (form is expression_form.call && form.callee.form is expression_form.name && form.arguments.size() == 1) {
+        val name = this.spelling(form.callee.anchor)
+        if (name == "__exclusive" || (name == "dibs" && form.callee.rooted_name.empty() && form.callee.type_arguments.empty())) return form.arguments[0]
+    }
     return null
 }
 

@@ -150,7 +150,7 @@ fun machine_function.emit_statement(node: statement) {
         }
         this.release_temps(0, false)
         this.release_locals(0)
-        if (this.program.serialized_heap(this.symbol.declaration)) this.out.println("call _ std.detail.native.unlock_heap")
+        if (this.program.serialized_heap(this.symbol.declaration)) this.out.println("call _ ", this.program.runtime_symbol("unlock_heap"))
         this.out.println("return ", value.empty() ? "0" : value)
         this.current_block = ""
     } else if (form is statement_form.branch) {
@@ -182,17 +182,7 @@ private fun machine_function.emit_iteration(node: statement, collection: express
     val t = collection.result_type
     val outer = this.lifetime.locals.size()
     val base = this.emit_expression(collection)
-    this.check_vector_access(t, base)
-    var drain = ""
-    if (node.drain_slot.has_value) {
-        val guard = node.drain_slot!!
-        if (collection.move_value) discard this.acquire(collection, base)
-        drain = this.op("call", ".rt.alloc 16")
-        this.out.println("store ", drain, " ", base)
-        this.store(guard, drain)
-        this.lifetime.locals.push_back(guard)
-    }
-    val length = span_type(t) ? base + " 8" : base
+    val length = this.program.span_type(t) ? base + " 8" : base
     val limit = this.op("load", length)
     val i = this.op("move", "0")
     val test = this.label()
@@ -204,19 +194,12 @@ private fun machine_function.emit_iteration(node: statement, collection: express
     this.begin(iteration)
     val size = this.op("load", length)
     this.guard(this.op("ne", size + " " + limit))
-    val element = sequence_element(t)
-    var address = ""
-    if (array_type(t) || span_type(t) || text_type(t) || vector_type(t)) {
-        val data = this.op("load", span_type(t) ? base : base + " 8")
-        address = this.scaled_address(data, i, element)
-    } else address = this.op("call", format(".rt.at ", base, " ", i))
+    val element = this.program.sequence_element(t)
+    val data = this.op("load", this.program.span_type(t) ? base : base + " 8")
+    val address = this.scaled_address(data, i, element)
     val inline_value = this.program.inline_element(t, element) || integer_bits(element) > 64
     this.store(slot, node.alias || inline_value ? address : this.op("load", address + this.program.element_access(t)))
     val depth = this.lifetime.locals.size()
-    if (node.moving) {
-        this.out.println("store ", drain, " ", this.op("add", i + " 1"), " 8")
-        if (this.program.managed(element)) this.lifetime.locals.push_back(slot)
-    }
     this.loops.push_back(loop_targets(end, step, depth, this.lifetime.temps.size()))
     if (node.pattern.has_value) for (item in node.pattern!!.projections) this.emit_statement(item)
     this.emit_statement(body)

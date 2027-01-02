@@ -80,7 +80,7 @@ fun main(): int {
     val sdk = process.output("/usr/bin/xcrun", "--show-sdk-path")
     if (!sdk.success) return 2
     val tools = vector<string>()
-    tools.push_back(environment.get("MAMBA_REFERENCE") ?: "build/project")
+    tools.push_back(environment.get("MAMBA_REFERENCE") ?: "build/mamba")
     for (compiler in args) {
         tools.push_back(compiler)
         tools.push_back(compiler)

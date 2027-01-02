@@ -1,0 +1,6 @@
+enum kind { camera, can }
+enum mode { camera, manual }
+
+fun choose(k: kind): int = 1
+fun choose(m: mode): int = 2
+fun main(): int = choose(.camera)

@@ -85,3 +85,75 @@ fun binder.constant_assertion(node: expression, args: vector<expression>): strin
     this.report(node.anchor, message)
     return "void"
 }
+
+private fun binder.proof_answer(site: token, required: bool, message: string, established: bool, reason: string) {
+    if (!required) this.fn.source.information.push_back(diagnostic(site.span, reason))
+    else if (!established) this.report(site, message + "\n" + reason)
+}
+
+fun binder.bind_proof(site: token, condition: expression, required: bool, custom: expression?, monotonic: bool) {
+    var message = "proof obligation failed"
+    if (custom.has_value) {
+        val arg = custom!!
+        if (arg.form !is expression_form.literal || this.bind_expression(arg) != "string" || !valid_assertion_message(arg.text)) {
+            this.report(arg.anchor, "an assertion message must be a nonempty UTF-8 string literal")
+            return
+        }
+        message = arg.text
+    }
+    val probe = this.query_binder()
+    val actual = probe.bind_expression(condition)
+    if (actual == "<error>") return
+    if (monotonic) {
+        val result = this.ordering(condition)
+        this.proof_answer(site, required, message, result.has_value, result ?: "Ordering could not be established for this function.")
+        return
+    }
+    probe.require_type(condition, actual, "bool", "the proof condition")
+    if (condition.fold_constant()) {
+        val value = condition.constant != 0
+        var reason = value ? "The compile-time value is true." : "The compile-time value is false."
+        val form = condition.form
+        if (form is expression_form.query) {
+            val operand = form.operand
+            if (condition.anchor.kind == token_kind.noexcept_keyword) {
+                reason = value ? "No exception escapes the operand or its arguments." : "The operand may throw or contains an indirect call."
+            }
+            if (condition.anchor.kind == token_kind.noexcept_keyword && operand.has_value && operand!!.binding == reference_kind.function_call) {
+                val target = this.program.functions[operand!!.symbol]
+                reason += " " + target.declaration.qualified_name()
+                if (target.declaration.no_throw) reason += " declares noexcept."
+                else if (target.errors.may_throw) reason += " has a nonempty inferred exception set."
+                else reason += " has an empty inferred exception set."
+            }
+        }
+        this.proof_answer(site, required, message, value, reason)
+        return
+    }
+    val goal = proof_goal(site, message, condition, this.questions)
+    goal.informational = !required
+    this.questions = goal
+}
+
+fun binder.answer_questions() {
+    if (!this.questions.has_value) return
+    // Asking about a fact must not consume the budget for real obligations.
+    val query = proof_query(this.program, this.questions)
+    query.answering = true
+    val run = this.execute_proof(query)
+    var cursor = this.questions
+    while (cursor.has_value) {
+        val goal = cursor!!
+        val complete = goal.observed && !run.incomplete && query.remaining > 0
+        val established = complete && !goal.failed
+        var reason = established ? "The symbolic order or polynomial comparison holds on every reaching path." :
+            "The symbolic comparison could not be proved on every reaching path."
+        if (!complete) reason = "The analysis could not cover all paths to this point."
+        for (test in this.fn.preconditions) {
+            if (!test.bound || this.fn.access_condition(test).has_value) continue
+            reason += "\nrequires " + this.fn.source.text.slice(test.span.offset, test.span.offset + test.span.length)
+        }
+        this.proof_answer(goal.site, !goal.informational, goal.message, established, reason)
+        cursor = goal.previous
+    }
+}

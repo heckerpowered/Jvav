@@ -12,7 +12,7 @@ fun total(view a: int[3]): int {
 
 fun get(view a: int[3], n: int64): int = if (0 <= n && n < 3) a[n] else 0
 fun read(view a: int[3], n: Slot): int = a[n]
-fun suffix<I: int>(view a: int[3]): int {
+fun suffix<val I: int>(view a: int[3]): int {
     var sum = 0
     for (var i: usize = 0; i < 2; i += 1) sum += a[I as usize + i + 1]
     return sum

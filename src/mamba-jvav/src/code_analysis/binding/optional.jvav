@@ -25,7 +25,7 @@ fun binder.bind_receiver(receiver: expression): string {
 }
 
 fun binder.unwrap_receiver(receiver: expression): string {
-    if (!receiver.proven_present) this.raise_error(library_error_code("empty_optional")!!)
+    if (!receiver.proven_present) this.raise_error(builtin_error_code("empty_optional")!!)
     if (receiver.unwrap_from.empty()) receiver.unwrap_from = receiver.result_type
     receiver.result_type = optional_element(receiver.result_type)
     return receiver.result_type

@@ -50,7 +50,7 @@ fun binder.check_borrow_source(node: expression, source: expression) {
     // An alias of a whole variable follows assignments. A projection
     // (including an optional payload) names storage in the old value.
     if (source.binding == reference_kind.local) return
-    if (!optional_type(local.value_type) && !this.program.retains_reference(local.value_type) && !vector_type(local.value_type)) return
+    if (!optional_type(local.value_type) && !this.program.retains_reference(local.value_type)) return
     var input = source
     while (true) {
         val form = input.form
@@ -181,8 +181,7 @@ fun binder.from_view(node: expression): bool {
     return false
 }
 
-// The vector intrinsics bypass allocator.construct_at. Apply the same
-// lifetime restriction when they place a value in independent heap storage.
+// A value in independently allocated storage can outlive its source.
 fun binder.check_heap_element(site: token, element: string) {
     if (this.program.member_traits(element, "move_constructor").references) {
         this.report(site, "a reference field may outlive its source in allocated storage")
@@ -205,7 +204,7 @@ fun binder.check_borrowed_return(value: expression, t: string) {
     if (pointer_type(t) && form is expression_form.unary && value.anchor.kind == token_kind.ampersand) {
         val slot = this.root_slot(form.operand)
         if (slot.has_value && this.fn.lambda && slot!! < this.fn.parameters.size() && this.fn.parameters[slot!!].by_reference) {
-            this.report(value.anchor, "the address may outlive its call-scoped borrow")
+            this.report(value.anchor, "the address is valid only during the call and may escape it")
         }
     }
 }
@@ -260,7 +259,7 @@ fun binder.check_argument_borrows(node: expression, target: function_symbol, arg
             if (j == i || order[j] >= args.size()) continue
             val other = this.forwarded_place(args[order[j]], params[j])
             if (other.has_value && this.overlapping_places(place!!, other!!)) {
-                this.report(node.anchor, "a writable borrow overlaps another borrow in this call")
+                this.report(node.anchor, "a writable argument overlaps storage used by another argument in this call")
                 return
             }
         }

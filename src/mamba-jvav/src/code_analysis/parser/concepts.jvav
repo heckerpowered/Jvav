@@ -25,6 +25,7 @@ fun parser.predicate(hidden: bool): function_declaration {
     val name = this.expect(token_kind.identifier, "expected a concept name")
     val header = this.template_parameters(start)
     if (header.names.empty()) this.fail("expected a concept template parameter")
+    for (item in header.annotations) if (item.has_value) this.fail("a concept requires unannotated type parameters")
     val parameters = vector<parameter>()
     if (this.accept(token_kind.open_parenthesis)) {
         while (this.kind != token_kind.close_parenthesis) {

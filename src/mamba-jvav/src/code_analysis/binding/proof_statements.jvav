@@ -31,8 +31,15 @@ fun proof_state.join_locals(other: proof_state) {
 fun proof_state.execute(node: statement): bool {
     if (this.run.query.remaining <= 0) return true
     this.run.query.remaining -= 1
-    if (node.expansion.has_value) return this.execute(node.expansion!!)
     val form = node.form
+    if (form is statement_form.proof) {
+        if (this.run.depth == 0 && this.run.query.answering) {
+            val goal = this.run.query.at(node.anchor)
+            if (goal.has_value) goal!!.record(this.fork().proves(form.condition))
+        }
+        return true
+    }
+    if (node.expansion.has_value) return this.execute(node.expansion!!)
     if (form is statement_form.block) {
         for (child in form.statements) if (!this.execute(child)) return false
         return true
@@ -50,6 +57,11 @@ fun proof_state.execute(node: statement): bool {
         return true
     }
     if (form is statement_form.evaluate) {
+        val call = form.value.form
+        if (this.run.query.answering && call is expression_form.call && form.value.binding == reference_kind.intrinsic && form.value.text == "assume" && call.arguments.size() == 1) {
+            this.assume(call.arguments[0], true)
+            return true
+        }
         discard this.evaluate(form.value)
         return true
     }

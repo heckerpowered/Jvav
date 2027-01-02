@@ -5,7 +5,7 @@ fun machine_function.unwrap(value: string, t: string, boxed: bool = true): strin
     val missing = this.label()
     this.branch(this.op("ne", value + " 0"), present, missing)
     this.begin(missing)
-    this.raise_code(format(library_error_code("empty_optional")!!))
+    this.raise_code(format(builtin_error_code("empty_optional")!!))
     this.begin(present)
     if (!boxed) return value
     // .rt.box always stores one machine word. Wide integers are passed

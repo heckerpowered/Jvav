@@ -1,37 +1,11 @@
 import std.collections
 import std.text
 
-// These operations form the native host boundary. Only imports used by the
-// driver participate in lookup. An empty result lets ordinary lookup continue.
-fun library_error_type(t: string): bool {
-    return t == "file_error" || t == "process_error" || t == "argument_error" ||
-        t == "uuid_error" || t == "assertion_error" || t == "<builtin-error>"
-}
+// Zero denotes success. Keep the language exceptions at their original ABI
+// offsets. Ordinary library errors share the user enum allocation below.
+private fun first_builtin_error(): usize = 22
 
-// The native scheduler stores errors in an int. Reserve zero for success
-// and keep each enum's variants in a disjoint contiguous range.
 private fun builtin_error_name(code: usize): string {
-    if (code == 1) return "file_error.invalid_path"
-    if (code == 2) return "file_error.open_failed"
-    if (code == 3) return "file_error.read_failed"
-    if (code == 4) return "file_error.invalid_encoding"
-    if (code == 5) return "file_error.write_failed"
-    if (code == 6) return "file_error.rename_failed"
-    if (code == 7) return "file_error.not_regular"
-    if (code == 8) return "file_error.already_exists"
-    if (code == 9) return "file_error.not_found"
-    if (code == 10) return "file_error.close_failed"
-    if (code == 11) return "process_error.start_failed"
-    if (code == 12) return "process_error.wait_failed"
-    if (code == 13) return "process_error.invalid_argument"
-    if (code == 14) return "argument_error.invalid_utf8"
-    if (code == 15) return "argument_error.unavailable"
-    if (code == 16) return "uuid_error.random_failed"
-    if (code == 17) return "assertion_error.failed"
-    if (code == 18) return "assertion_error.expected_true"
-    if (code == 19) return "assertion_error.expected_false"
-    if (code == 20) return "assertion_error.expected_equal"
-    if (code == 21) return "assertion_error.expected_different"
     if (code == 22) return "empty_optional"
     if (code == 23) return "bad_cast"
     if (code == 24) return "dynamic_import_error"
@@ -39,8 +13,8 @@ private fun builtin_error_name(code: usize): string {
     return ""
 }
 
-fun library_error_code(name: string): usize? {
-    var code: usize = 1
+fun builtin_error_code(name: string): usize? {
+    var code = first_builtin_error()
     var candidate = builtin_error_name(code)
     while (!candidate.empty()) {
         if (candidate == name) return code
@@ -48,15 +22,6 @@ fun library_error_code(name: string): usize? {
         candidate = builtin_error_name(code)
     }
     return null
-}
-
-private fun qualified_error_name(name: string): string {
-    if (name.starts_with("file_error.")) return "std.io.file." + name
-    if (name.starts_with("process_error.")) return "std.system.process." + name
-    if (name.starts_with("argument_error.")) return "std.system.command_line." + name
-    if (name.starts_with("uuid_error.")) return "std.utility.uuid." + name
-    if (name.starts_with("assertion_error.")) return "std.testing." + name
-    return name
 }
 
 class exception_message(val code: usize, val name: string) {
@@ -79,11 +44,11 @@ class exception_message(val code: usize, val name: string) {
 // an enum variable can produce any variant even without a literal at the site.
 fun compilation.exception_messages(): vector<exception_message> {
     val messages = vector<exception_message>()
-    var base: usize = 1
+    var base = first_builtin_error()
     while (true) {
         val name = builtin_error_name(base)
         if (name.empty()) break
-        messages.push_back(exception_message(base, qualified_error_name(name)))
+        messages.push_back(exception_message(base, name))
         base += 1
     }
     for (record in this.records) {
@@ -123,108 +88,14 @@ fun compilation.report_escaping_error(symbol: function_symbol) {
 
 fun compilation.error_base(t: string): usize {
     if (this.type_names.contains(t)) {
-        var base = library_error_code("check_failure")!! + 1
+        var base = builtin_error_code("check_failure")!! + 1
         for (var i: usize = 0; i < this.type_names[t]; i += 1) base += this.records[i].variants.size()
         return base
     }
-    if (t == "file_error") return library_error_code("file_error.invalid_path")!!
-    if (t == "process_error") return library_error_code("process_error.start_failed")!!
-    if (t == "argument_error") return library_error_code("argument_error.invalid_utf8")!!
-    if (t == "uuid_error") return library_error_code("uuid_error.random_failed")!!
-    return library_error_code("assertion_error.failed")!!
+    return first_builtin_error()
 }
 
 fun compilation.error_last(t: string): usize {
-    if (this.type_names.contains(t)) return this.error_base(t) + this.records[this.type_names[t]].variants.size() - 1
-    if (t == "file_error") return library_error_code("file_error.close_failed")!!
-    if (t == "process_error") return library_error_code("process_error.invalid_argument")!!
-    if (t == "argument_error") return library_error_code("argument_error.unavailable")!!
-    if (t == "uuid_error") return library_error_code("uuid_error.random_failed")!!
-    return library_error_code("assertion_error.expected_different")!!
-}
-
-fun source_file.library_error(owner: string, name: string): usize? {
-    if (!library_error_type(owner)) return null
-    if (owner == "file_error" && !this.imports_module("std.io.filesystem")) return null
-    if (owner == "process_error" && !this.imports_module("std.system.process")) return null
-    if (owner == "argument_error" && !this.imports_module("std.system.command_line")) return null
-    if (owner == "uuid_error" && !this.imports_module("std.utility.uuid")) return null
-    if (owner == "assertion_error" && !this.imports_module("std.testing")) return null
-    return library_error_code(owner + "." + name)
-}
-
-fun binder.host(node: expression, key: string, result: string, args: vector<expression>,
-    can_fail: bool, first: string = "", second: string = ""): string {
-    val t = this.intrinsic(node, key, result, args, first, second)
-    node.binding = reference_kind.host_call
-    node.can_fail = can_fail
-    if (can_fail) this.unknown_error()
-    return t
-}
-
-fun binder.file_call(node: expression, name: string, args: vector<expression>): string {
-    val key = "file." + name
-    if (name == "read_text") return this.host(node, key, "string", args, true, "string_view")
-    if (name == "read_bytes") return this.host(node, key, "byte[]", args, true, "string_view")
-    if (name == "info") return this.host(node, key, "file_info", args, true, "string_view")
-    if (name == "create") return this.host(node, key, "output_file", args, true, "string_view")
-    if (name == "remove") return this.host(node, key, "void", args, true, "string_view")
-    if (name == "remove_if_exists") return this.host(node, key, "bool", args, true, "string_view")
-    if (name == "replace") return this.host(node, key, "void", args, true, "string_view", "string_view")
-    this.report(node.anchor, "unsupported file operation '" + name + "'")
-    return "<error>"
-}
-
-fun binder.host_function(node: expression, name: string, args: vector<expression>): string {
-    val source = this.fn.source
-    if (name == "arguments" && source.imports_module("std.system.command_line")) {
-        this.program.uses_arguments = true
-        return this.host(node, name, "vector<string>", args, true)
-    }
-    if ((name == "stdout" || name == "stderr") && source.imports_module("std.system")) {
-        return this.host(node, name, "stream", args, false)
-    }
-    if (name == "write_all" && source.imports_module("std.io")) {
-        return this.host(node, name, "io_result", args, false, "stream", "bytes")
-    }
-    if (name == "path" && source.imports_module("std.io.filesystem")) {
-        return this.host(node, name, "path", args, false, "string_view")
-    }
-    if (name == "command" && source.imports_module("std.system.process")) {
-        return this.host(node, name, "command", args, true, "string_view")
-    }
-    if (name == "uuid_v4" && source.imports_module("std.utility.uuid")) {
-        return this.host(node, name, "uuid", args, true)
-    }
-    return ""
-}
-
-fun binder.host_method(node: expression, owner: string, name: string, args: vector<expression>): string {
-    if ((owner == "stream" || owner == "std.system.stream") && name == "flush") return this.host(node, name, "bool", args, false)
-    if (this.program.type_names.contains(owner)) return ""
-    if (owner == "file_info" && name == "is_file") return this.host(node, name, "bool", args, false)
-    if (owner == "path" && name == "exists") return this.host(node, name, "bool", args, true)
-    if (owner == "output_file" && name == "close") return this.host(node, name, "int", args, false)
-    if (owner == "uuid" && name == "to_string") return this.host(node, name, "string", args, false)
-    if (owner == "command" && name == "arg") return this.host(node, name, "command", args, true, "string_view")
-    if (owner == "command" && name == "run") return this.host(node, name, "process_result", args, true)
-    return ""
-}
-
-fun binder.host_property(node: expression, owner: string, name: string): string {
-    if (this.program.type_names.contains(owner)) return ""
-    node.binding = reference_kind.host_call
-    node.text = name
-    if (owner == "path") {
-        if (name == "stem" || name == "text") return "string"
-        if (name == "parent") return "path"
-    }
-    if (owner == "file_info" && name == "size") return "uint64"
-    if (owner == "byte[]" && this.fn.source.imports_module("std.memory.buffer")) {
-        if (name == "writable") return "writable_bytes"
-        if (name == "bytes") return "bytes"
-    }
-    if (owner == "io_result" && name == "error") return "int"
-    if (owner == "process_result" && name == "success") return "bool"
-    return ""
+    if (!this.type_names.contains(t)) return builtin_error_code("check_failure")!!
+    return this.error_base(t) + this.records[this.type_names[t]].variants.size() - 1
 }

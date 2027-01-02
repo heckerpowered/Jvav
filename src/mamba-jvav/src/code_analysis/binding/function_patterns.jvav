@@ -10,12 +10,6 @@ private fun function_declaration.same_template(other: function_declaration): boo
     return true
 }
 
-private fun function_declaration.constrained_template(): bool {
-    if (this.constraint.has_value || !this.requirements.empty()) return true
-    for (item in this.patterns!!.value_types) if (item.has_value) return true
-    return false
-}
-
 fun compilation.register_function_patterns() {
     for (fn in this.function_templates) {
         if (!fn.free_pattern()) continue
@@ -58,15 +52,14 @@ fun compilation.register_function_patterns() {
 
 private fun compilation.equivalent_function_pattern(a: function_declaration, b: function_declaration): bool {
     if (a.constraint.has_value || b.constraint.has_value || !a.requirements.empty() || !b.requirements.empty()) return false
-    if (a.constrained_template() || b.constrained_template()) {
-        if (a.patterns!!.names.size() != b.patterns!!.names.size()) return false
-        for (var i: usize = 0; i < a.patterns!!.names.size(); i += 1) {
-            if (a.patterns!!.value_types[i].has_value && this.value_parameter(a.patterns!!, i).empty()) return false
-            if (b.patterns!!.value_types[i].has_value && this.value_parameter(b.patterns!!, i).empty()) return false
-        }
+    val first = a.patterns!!
+    val second = b.patterns!!
+    for (var i: usize = 0; i < first.annotations.size() || i < second.annotations.size(); i += 1) {
+        if (first.has_constraint(i) || second.has_constraint(i)) return false
+        if (this.value_parameter(first, i) != this.value_parameter(second, i)) return false
     }
-    val left = a.patterns!!.shape
-    val right = b.patterns!!.shape
+    val left = first.shape
+    val right = second.shape
     for (var i: usize = 0; i < a.parameters.size(); i += 1) {
         val p = a.parameters[i]
         val q = b.parameters[i]

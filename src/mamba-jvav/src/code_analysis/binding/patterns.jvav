@@ -1,6 +1,6 @@
 import std.collections
 
-// Destructuring borrows the source until all projections have been read.
+// Destructuring requires access to the source until all projections have been read.
 // Only the selected fields become locals. The enclosing statement releases
 // the original temporary, including any ignored fields.
 fun binder.bind_pattern(pattern: binding_pattern, slot: usize, t: string, writable: bool) {

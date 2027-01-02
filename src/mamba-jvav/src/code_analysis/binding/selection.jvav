@@ -170,7 +170,7 @@ fun binder.selection(node: expression, subject: expression, arms: vector<match_a
             if (node.statement_match) {
                 val fallback = value.form
                 if (fallback is expression_form.block_value) discard this.warn_unreachable(fallback.body)
-            } else this.fn.source.warn(value.span, "unreachable code")
+            } else this.fn.source.warn(value.span, "unreachable code", code: "unreachable")
         }
         this.inactive = inactive || selected
         value.expected_type = node.expected_type

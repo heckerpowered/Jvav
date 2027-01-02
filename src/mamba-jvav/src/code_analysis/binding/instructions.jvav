@@ -35,8 +35,8 @@ fun binder.bind_registers(node: statement, value: expression): bool {
     val form = value.form
     if (form !is expression_form.call || form.callee.form !is expression_form.name) return false
     val source = this.fn.source
-    val arm = source.imports_module("std.intrinsic.aarch64")
-    val intel = source.imports_module("std.intrinsic.x86_64")
+    val arm = source.imports_module(source.library_role("aarch64"))
+    val intel = source.imports_module(source.library_role("x86_64"))
     if (!arm && !intel) return false
     val args = form.arguments
     var marked = false
@@ -117,12 +117,12 @@ private fun native_scalar(t: string): bool = (integer_type(t) && integer_bits(t)
 
 fun binder.bind_native_sequence(items: vector<statement>, start: usize) {
     if (start >= items.size() || items[start].native_words.has_value || !this.program.arm_target.has_value) return
-    if (!this.fn.source.imports_module("std.intrinsic.aarch64")) return
+    if (!this.fn.source.imports_module(this.fn.source.library_role("aarch64"))) return
     val target = this.program.arm_target!!
     val first = this.native_call(items[start], target)
     if (!first.has_value) return
     val site = first!!.anchor
-    if (host_x86_64() || this.fn.source.imports_module("std.intrinsic.x86_64")) {
+    if (host_x86_64() || this.fn.source.imports_module(this.fn.source.library_role("x86_64"))) {
         this.report(site, "expected one instruction set matching the host target")
         return
     }

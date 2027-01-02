@@ -59,27 +59,25 @@ private fun compilation.manage_child(record: record_symbol, t: string): bool {
 
 fun compilation.copy_can_fail(t: string): bool {
     if (optional_type(t)) return this.copy_can_fail(optional_element(t))
-    if (array_type(t)) return this.copy_can_fail(sequence_element(t))
+    if (array_type(t)) return this.copy_can_fail(this.sequence_element(t))
     val record = this.record(t)
     return record.has_value && record!!.fallible_copy
 }
 
 fun compilation.needs_move(t: string): bool {
     if (optional_type(t)) return this.needs_move(optional_element(t))
-    if (array_type(t)) return this.needs_move(sequence_element(t))
+    if (array_type(t)) return this.needs_move(this.sequence_element(t))
     val record = this.record(t)
     return record.has_value && record!!.custom_move
 }
 
-private fun native_region(t: string): bool = t == "std.io.file.device.file_owner" || t == "std.io.file.device.file_mapping" || t == "std.cryptography.storage.crypto_storage"
-
-fun compilation.native_owner(t: string): bool = native_region(t) || this.handle_kind(t) != frame_kind.ordinary
+fun compilation.native_owner(t: string): bool = this.type_role(t, "managed_storage") == "owner" || this.handle_kind(t) != frame_kind.ordinary
 
 fun compilation.managed(t: string): bool {
     if (callable(t)) return !this.signature(t).native
     if (t == "object") return true
     if (optional_type(t)) return this.managed(optional_element(t))
-    if (array_type(t) || vector_type(t)) return this.managed(sequence_element(t))
+    if (array_type(t)) return this.managed(this.sequence_element(t))
     val record = this.record(t)
-    return record.has_value && (record!!.managed || native_region(t) || completion_handle(record!!.template_name) != frame_kind.ordinary)
+    return record.has_value && (record!!.managed || this.native_owner(t))
 }

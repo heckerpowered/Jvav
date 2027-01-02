@@ -100,35 +100,3 @@ fun compilation.bit_castable(source: string, target: string, unchecked: bool): b
     val snapshot = unchecked || source == target
     return this.byte_value(source, false, 0, snapshot) && this.byte_value(target, !snapshot, 0, snapshot) && this.layout(source).bytes == this.layout(target).bytes
 }
-
-fun binder.representation_call(node: expression, name: string, types: vector<type_syntax>, args: vector<expression>): string {
-    val write = name == "write_unaligned"
-    val access = write || name == "read_unaligned"
-    if (name != "bit_cast" && this.unsafe_depth == 0 && !this.fn.dangerous) this.report(node.anchor, "call requires an unsafe context")
-    if (args.size() != (write ? 2 : 1) || (!write && types.empty()) || types.size() > (access ? 1 : 2)) {
-        this.report(node.anchor, "invalid arguments to " + name)
-        return "<error>"
-    }
-    node.binding = reference_kind.intrinsic
-    node.text = name
-    var target = types.empty() ? "" : this.program.resolve_type(this.fn.source, types[0])
-    if (access) {
-        val ptr = this.bind_expression(args[0])
-        if (!pointer_type(ptr) || (pointed_type(ptr) != "byte" && pointed_type(ptr) != "uint8") || (write && readonly_pointer(ptr))) {
-            this.report(node.anchor, "expected a byte pointer")
-        }
-        if (write) {
-            args[1].expected_type = target
-            val value = this.bind_expression(args[1])
-            if (target.empty()) target = value
-            else this.require_type(args[1], value, target, "the stored value")
-        }
-        if (!this.program.byte_value(target, false, 0, true)) this.report(node.anchor, "unaligned access requires a complete byte representation")
-        return write ? "void" : target
-    }
-    if (types.size() == 2) args[0].expected_type = this.program.resolve_type(this.fn.source, types[1])
-    val t = this.bind_expression(args[0])
-    if (types.size() == 2) this.require_type(args[0], t, args[0].expected_type, "bit_cast input")
-    if (!this.program.bit_castable(args[0].result_type, target, name == "bit_cast_unchecked")) this.report(node.anchor, "bit_cast requires equal sizeof and compatible representations")
-    return target
-}

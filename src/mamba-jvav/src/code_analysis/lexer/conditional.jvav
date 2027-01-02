@@ -50,6 +50,8 @@ class source_target(val machine: string) {
         if (name == "target.linux") return linux
         if (name == "target.windows") return windows
         if (name == "target.posix") return hosted && !windows
+        if (name == "target.desktop") return hosted && !ios && !android
+        if (name == "target.mobile") return ios || android
         if (name == "target.x86_64") return x86
         if (name == "target.aarch64") return arm
         if (name == "target.ios") return ios

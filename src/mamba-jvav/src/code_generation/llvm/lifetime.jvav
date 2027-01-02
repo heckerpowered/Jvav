@@ -13,15 +13,14 @@ fun llvm_function.retain_count(address: string) {
     this.write_value(address, "uint64", next)
 }
 
-// Vector headers count additional owners, so their last owner observes zero.
-fun llvm_function.last_owner(address: string, last: string = "1"): string {
+fun llvm_function.last_owner(address: string): string {
     if (this.program.threaded) {
         val old = this.instruction("atomicrmw sub ptr " + address + ", i64 1 acq_rel")
-        return this.instruction("icmp eq i64 " + old + ", " + last)
+        return this.instruction("icmp eq i64 " + old + ", 1")
     }
     val old = this.read_value(address, "uint64")
     this.write_value(address, "uint64", this.instruction("sub i64 " + old + ", 1"))
-    return this.instruction("icmp eq i64 " + old + ", " + last)
+    return this.instruction("icmp eq i64 " + old + ", 1")
 }
 
 fun llvm_function.allocate_record(record: record_symbol, dest: string) {
@@ -244,7 +243,7 @@ fun llvm_function.copy_value(t: string, value: string): string = this.duplicate(
 fun llvm_function.duplicate(t: string, value: string, moving: bool): string {
     if (moving && !this.program.needs_move(t)) return value
     if (this.program.native_owner(t)) {
-        this.out.println("  call void @std.detail.native.retain(ptr ", value, ")")
+        this.out.println("  call void @", this.program.runtime_symbol("retain"), "(ptr ", value, ")")
         return value
     }
     if (callable(t) && this.program.managed(t)) return this.instruction("call ptr @.closure.retain(ptr " + value + ")")
@@ -252,11 +251,6 @@ fun llvm_function.duplicate(t: string, value: string, moving: bool): string {
         val copy = this.instruction("call ptr @.copy.object(ptr " + value + ")")
         if (this.program.fallible_copies) this.check_error()
         return copy
-    }
-    if (vector_type(t) && this.program.managed(t)) {
-        val count = this.field_address(value, 4)
-        this.retain_count(count)
-        return value
     }
     if (array_type(t) && this.program.managed(t)) return this.duplicate_array(t, value, moving)
     if (!this.program.managed(t)) return value
@@ -285,7 +279,7 @@ fun llvm_function.duplicate(t: string, value: string, moving: bool): string {
 fun llvm_function.drop(t: string, value: string) {
     if (!this.program.managed(t)) return
     if (this.program.native_owner(t)) {
-        this.out.println("  call void @std.detail.native.release(ptr ", value, ")")
+        this.out.println("  call void @", this.program.runtime_symbol("release"), "(ptr ", value, ")")
         return
     }
     if (callable(t)) {
@@ -305,19 +299,6 @@ fun llvm_function.drop(t: string, value: string) {
         this.drop(optional_element(t), this.read_value(value, optional_element(t)))
         this.jump(end)
         this.begin(end)
-        return
-    }
-    if (vector_type(t)) {
-        val check = this.label()
-        val destroy = this.label()
-        val done = this.label()
-        this.branch(this.instruction("icmp ne ptr " + value + ", null"), check, done)
-        this.begin(check)
-        this.branch(this.last_owner(this.field_address(value, 4), "0"), destroy, done)
-        this.begin(destroy)
-        this.drop_array(t, value)
-        this.jump(done)
-        this.begin(done)
         return
     }
     if (array_type(t)) {
@@ -376,8 +357,7 @@ fun llvm_function.release_locals(depth: usize) {
         val slot = this.lifetime.locals[i]
         val local = this.symbol.locals[slot]
         val value = this.load(slot)
-        if (local.drain.has_value) this.finish_consuming(value, local.drain!!)
-        else this.drop(local.value_type, value)
+        this.drop(local.value_type, value)
     }
 }
 

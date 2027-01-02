@@ -9,6 +9,7 @@ class cpp_environment(val driver: string, val files: temporary_files) {
     var standard = "-std=gnu++20"
     val headers = vector<string>()
     val catalog = cpp_catalog()
+    val profiles = cpp_profiles()
     val adapter = code_writer(string_buffer())
     val calls = hash_map<string, usize>()
     val operations = vector<cpp_call>()
@@ -23,7 +24,7 @@ class cpp_environment(val driver: string, val files: temporary_files) {
         return cmd
     }
 
-    fun prepare() {
+    fun prepare(library: string) {
         val input = code_writer(string_buffer())
         for (header in headers) input.println("#include ", header)
         val source = input.take()
@@ -31,16 +32,23 @@ class cpp_environment(val driver: string, val files: temporary_files) {
         val name = files.temporary(source)
         val index = this.arguments(redirected_compiler(listing).arg(driver))
         if (!index.arg("-x").arg("c++").arg("-Xclang").arg("-ast-list").arg("-fsyntax-only").arg(name).run().success) throw clang_error.query_failed
-        catalog.index(file.read_text(listing))
+        catalog.index(file.read_text(listing), this.profiles)
         // Resolve only expressions that reach the binder. Keep the exact
         // same declarations and compiler options across all queries.
-        prefix = source + cpp_prefix()
+        val root = library + "/detail/cpp/"
+        catalog.preamble = (file.read_text(root + "support.jvav.in") + file.read_text(root + "text.jvav.in")).replace("@local@", "")
+        prefix = source + cpp_prefix() + file.read_text(root + "guard.cpp.in")
+        adapter.println(file.read_text(root + "text.cpp.in"))
+        for (ext in this.profiles.extensions) {
+            if (!ext.available(catalog)) continue
+            catalog.extra_declarations += file.read_text(root + ext.header + ".jvav.in")
+            adapter.println(file.read_text(root + ext.header + ".cpp.in"))
+        }
         val header = files.temporary(prefix)
         precompiled = files.temporary()
         val compile = this.arguments(command(driver))
         if (!compile.arg("-x").arg("c++-header").arg(header).arg("-o").arg(precompiled).run().success) throw clang_error.query_failed
         adapter.println("extern \"C\" void jvav_cpp_delete(void* p) noexcept { delete static_cast<jvav_cpp_owner*>(p); }")
-        adapter.println("extern \"C\" void jvav_cpp_free_text(void* p) noexcept { delete[] static_cast<char*>(p); }")
     }
 
     fun resolve(expression: string): string {
@@ -85,11 +93,5 @@ private fun cpp_prefix(): string {
     out.println("    template<class F> jvav_cpp_box(jvav_cpp_factory, F&& make) : value(make()) {}")
     out.println("    template<class... Args> explicit jvav_cpp_box(Args&&... args) : value(std::forward<Args>(args)...) {}")
     out.println("};")
-    out.println("struct jvav_cpp_text { std::size_t size; const char* data; };")
-    out.println("static void jvav_cpp_copy(void** out, std::size_t* count, const std::string& text) {")
-    out.println("    auto* data = new char[text.size()];")
-    out.println("    std::memcpy(data, text.data(), text.size());")
-    out.println("    *out = data; *count = text.size();")
-    out.println("}")
     return out.take()
 }

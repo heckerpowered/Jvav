@@ -4,8 +4,8 @@ import std.text
 
 fun compatible_bytes(a: string, b: string): bool = (a == "uint8" || a == "byte") && (b == "uint8" || b == "byte")
 
-fun span_type(t: string): bool = t.starts_with("std.memory.span<") && t.ends_with(">")
-fun span_element(t: string): string = string(t.slice(16, t.size() - 1))
+fun compilation.span_type(t: string): bool = t.ends_with(">") && this.type_role(t, "library_type") == "contiguous_view"
+fun span_element(t: string): string = type_parts(t)[1]
 fun array_type(t: string): bool = t.ends_with("]")
 fun pointer_type(t: string): bool = t.ends_with("*")
 // Qualifiers apply to one level of indirection. A view int** can
@@ -56,13 +56,12 @@ fun array_extent(t: string): usize {
     return n
 }
 
-fun sequence_element(t: string): string {
-    if (span_type(t)) return span_element(t)
+fun compilation.sequence_element(t: string): string {
+    if (this.span_type(t)) return span_element(t)
     if (narrow_text(t)) return "char8"
     if (t == "string16" || t == "string16_view") return "char16"
     if (t == "string32" || t == "string32_view") return "char32"
-    if (array_type(t)) return array_element(t)
-    return vector_element(t)
+    return array_element(t)
 }
 
 fun storage_bytes(t: string): usize {

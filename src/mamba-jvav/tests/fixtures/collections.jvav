@@ -21,6 +21,9 @@ fun main(): int {
     if ((map.get("zero") ?: calls.next()) != 7 || calls.value != 0) return 2
     if ((map.get("missing") ?: calls.next()) != 1 || calls.value != 1) return 3
     if (map.contains("missing") || map.size() != 1) return 4
+    if (original != 0 || 7 != map.get("zero") || map.get("missing") == 0) return 8
+    if (map.get("missing") != null || map.get("missing") == original) return 9
+    if (map.get("missing") != map.get("absent")) return 10
     val matrix = vector<vector<usize>>()
     for (i in 0..<32) {
         val row = vector<usize>()

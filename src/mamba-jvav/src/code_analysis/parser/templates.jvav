@@ -31,8 +31,12 @@ class template_header(val stream: token_stream, val start: usize, val outer: tem
     val alternatives = vector<usize>()
     mut var specialized = false
     val defaults = vector<type_syntax?>()
-    val value_types = vector<type_syntax?>()
+    val annotations = vector<type_syntax?>()
+    val value_parameters = vector<bool>()
     val template_arities = vector<usize>()
+
+    fun is_value_parameter(index: usize): bool = index < value_parameters.size() && value_parameters[index]
+    fun has_constraint(index: usize): bool = index < annotations.size() && annotations[index].has_value && !is_value_parameter(index)
 
     fun replay(args: vector<string>): parser {
         val p = parser(stream)
@@ -52,13 +56,16 @@ fun parser.template_parameters(start: usize, function_pattern: bool = false): te
         else if (this.next_kind() == token_kind.identifier && this.accept_word("in")) direction = -1
         header.variance.push_back(direction)
         if (header.has_pack) this.fail("a parameter pack must be last")
-        val negative = this.accept(token_kind.minus)
+        val is_value = this.accept(token_kind.val_keyword)
+        header.value_parameters.push_back(is_value)
+        if (is_value && this.kind != token_kind.identifier) this.fail("expected a value parameter name")
+        val negative = !is_value && this.accept(token_kind.minus)
         if (negative && this.kind != token_kind.number && this.kind != token_kind.floating_number) this.fail("expected a numeric template argument")
         val literal = this.kind == token_kind.true_keyword || this.kind == token_kind.false_keyword || this.kind == token_kind.number ||
             this.kind == token_kind.floating_number || this.kind == token_kind.string_literal || this.kind == token_kind.character_literal
-        val signature = function_pattern && this.kind == token_kind.identifier && this.next_kind() == token_kind.less &&
+        val signature = !is_value && function_pattern && this.kind == token_kind.identifier && this.next_kind() == token_kind.less &&
             this.input.tokens[this.cursor + 2].text(this.input.source.text) == "class"
-        val position = literal || signature ? type_syntax(this.take()) : this.parse_type("expected a template parameter")
+        val position = is_value || literal || signature ? type_syntax(this.take()) : this.parse_type("expected a template parameter")
         val name = position.name
         var key = string(name.text(this.input.source.text))
         if (negative) { position.prefix = "-"; key = "-" + key }
@@ -90,11 +97,14 @@ fun parser.template_parameters(start: usize, function_pattern: bool = false): te
             } while (this.accept(token_kind.comma))
             this.close_angle("expected '>' after template parameter kind")
         }
-        if (!this.closing_angle && this.accept(token_kind.colon)) t = this.parse_type("expected a template value type")
+        if (is_value) {
+            discard this.expect(token_kind.colon, "expected ':' after the value parameter name")
+            t = this.parse_type("expected a template value type")
+        } else if (!this.closing_angle && this.accept(token_kind.colon)) t = this.parse_type("expected a type constraint")
         header.has_pack = !this.closing_angle && this.accept(token_kind.ellipsis)
-        header.value_types.push_back(t)
+        header.annotations.push_back(t)
         var fallback: type_syntax? = null
-        if (!this.closing_angle && this.accept(token_kind.equals)) fallback = this.parse_type("expected a default template argument")
+        if (!is_value && !this.closing_angle && this.accept(token_kind.equals)) fallback = this.parse_type("expected a default template argument")
         header.defaults.push_back(fallback)
     } while (!this.closing_angle && this.accept(token_kind.comma))
     this.close_angle("expected '>' after template parameters")

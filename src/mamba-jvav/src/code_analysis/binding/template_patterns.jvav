@@ -22,11 +22,16 @@ fun compilation.enum_argument(source: source_file, syntax: type_syntax): string 
 }
 
 fun compilation.value_parameter(header: template_header, index: usize): string {
-    if (index >= header.value_types.size()) return ""
-    val syntax = header.value_types[index]
+    if (!header.is_value_parameter(index)) return ""
+    return this.value_annotation(header, index)
+}
+
+private fun compilation.value_annotation(header: template_header, index: usize): string {
+    val syntax = header.annotations[index]
     if (!syntax.has_value || syntax!!.function_result.has_value) return ""
     val source = header.stream.source
     val spelled = syntax!!.substitution.empty() ? string(syntax!!.name.text(source.text)) : syntax!!.substitution
+    if (spelled == "auto") return spelled
     var name = canonical_type(this.type_name(source, spelled))
     if (this.alias_names.contains(name) && !this.aliases[this.alias_names[name]].patterns.has_value) {
         name = this.expand_alias(source, syntax!!.name, name, vector<type_syntax>())
@@ -36,6 +41,20 @@ fun compilation.value_parameter(header: template_header, index: usize): string {
     val info = this.record(name)
     if (info.has_value && info!!.declaration.kind == record_kind.enumeration) return name
     return ""
+}
+
+fun compilation.check_template_parameters(header: template_header) {
+    val source = header.stream.source
+    for (var i: usize = 0; i < header.annotations.size(); i += 1) {
+        val annotation = header.annotations[i]
+        if (!annotation.has_value) continue
+        val value = this.value_annotation(header, i)
+        if (header.is_value_parameter(i)) {
+            if (value.empty()) source.report(annotation!!.name.span, "invalid compile-time value parameter type")
+        } else if (!value.empty()) {
+            source.report(header.positions[i].name.span, "declare a compile-time value parameter with 'val " + header.names[i] + ": " + string(annotation!!.name.text(source.text)) + "'")
+        }
+    }
 }
 
 private fun integer_argument_fits(key: string, t: string): bool {
@@ -59,9 +78,10 @@ private fun integer_argument_fits(key: string, t: string): bool {
 }
 
 fun compilation.accepts_argument(header: template_header, index: usize, argument: string): bool {
-    val t = this.value_parameter(header, index)
-    if (t.empty()) return !template_value(argument)
-    if (!template_value(argument)) return false
+    if (!header.is_value_parameter(index)) return !template_value(argument)
+    val t = this.value_annotation(header, index)
+    if (t.empty() || !template_value(argument)) return false
+    if (t == "auto") return true
     if (argument.starts_with("$value<")) return type_parts(argument)[1] == t
     if (argument == "false" || argument == "true") return t == "bool"
     if (argument.starts_with("#s")) return t == "string"

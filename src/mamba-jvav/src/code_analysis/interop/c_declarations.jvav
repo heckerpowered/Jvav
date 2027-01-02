@@ -56,9 +56,10 @@ class c_record(val tag: string, var node: clang_node) {
 }
 
 class c_constant(val name: string, var number: int?, var alias: string)
-class c_function(val name: string, val declaration: string, var checked: bool)
+class c_function(val name: string, val declaration: string, var checks: string)
 
 class c_declarations {
+    val checks = hash_map<string, string>()
     val used = hash_map<string, usize>()
     val system_headers = hash_map<string, usize>()
     var apple_target = false
@@ -222,7 +223,7 @@ class c_declarations {
             output.println("}")
         }
         val source = source_file("<C headers>", output.take())
-        for (fn in functions) if (fn.checked) source.checked_prototypes.push_back(fn.name)
+        for (fn in functions) if (!fn.checks.empty()) source.checked_prototypes.push_back(fn)
         return source
     }
 }

@@ -23,7 +23,7 @@ private fun binder.mapping_index(node: expression, base: expression, first: expr
     if (!start.has_value) return "<error>"
     if (array_type(t) && !t.ends_with("[]") && !last.has_value) {
         if (start!! >= array_extent(t)) return ""
-        return sequence_element(t)
+        return this.program.sequence_element(t)
     }
     if (!integer_type(t)) return ""
     val bits = integer_bits(t) as usize

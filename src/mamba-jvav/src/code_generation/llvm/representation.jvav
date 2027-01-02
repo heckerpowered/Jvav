@@ -45,23 +45,3 @@ fun llvm_function.read_bytes(address: string, t: string): string {
     }
     return data
 }
-
-fun llvm_function.representation(key: string, args: vector<expression>, target: string): string {
-    val value = this.emit_expression(args[0])
-    if (key == "read_unaligned") return this.read_bytes(value, target)
-    if (key == "write_unaligned") {
-        this.write_bytes(value, args[1].result_type, this.emit_expression(args[1]))
-        return ""
-    }
-    val source = args[0].result_type
-    val from = this.program.llvm_type(source)
-    val to = this.program.llvm_type(target)
-    if (from != "ptr" && to != "ptr") {
-        if (from == to) return value
-        val op = from == "i1" ? "zext" : (to == "i1" ? "trunc" : "bitcast")
-        return this.instruction(format(op, " ", from, " ", value, " to ", to))
-    }
-    val bytes = this.allocate((this.program.layout(source).bytes + 7) / 8)
-    this.write_bytes(bytes, source, value)
-    return this.read_bytes(bytes, target)
-}

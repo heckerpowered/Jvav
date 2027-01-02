@@ -19,6 +19,7 @@ class binder(val program: compilation, val symbol: function_symbol, val fn: func
     var assuming = false
     var binding_contract = false
     var obligations: proof_goal? = null
+    var questions: proof_goal? = null
     var checking_body = false
     var access: access_fact? = null
     var loop_depth = 0
@@ -114,7 +115,7 @@ class binder(val program: compilation, val symbol: function_symbol, val fn: func
     fun bind_body() {
         this.bind_parameters()
         if (fn.dynamic_link.has_value && !fn.dynamic_link!!.fallback) {
-            if (!fn.dynamic_link!!.optional) discard this.effects.add(library_error_code("dynamic_import_error")!!)
+            if (!fn.dynamic_link!!.optional) discard this.effects.add(builtin_error_code("dynamic_import_error")!!)
             return
         }
         if (fn.super_call.has_value) {
@@ -148,8 +149,10 @@ class binder(val program: compilation, val symbol: function_symbol, val fn: func
         }
         if (!fn.postconditions.empty()) this.bind_postconditions()
         this.prove_contracts()
+        this.answer_questions()
         this.select_return_slot()
         if (exits.falls_through) {
+            if (fn.never_returns && !fn.native_body) this.report(fn.name, "noreturn function can reach its end")
             this.check_access_result(fn.name)
             this.finish_views()
         }

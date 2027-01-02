@@ -26,6 +26,10 @@ private fun link_libraries(tool: command, config: options) {
     for (name in config.frameworks) discard tool.arg("-framework").arg(name)
     if (!config.objc_source.empty()) discard tool.arg("-lobjc")
     for (library in config.libraries) {
+        if (config.conditions.target.darwin && library.ends_with(".framework") && library.size() > 10) {
+            discard tool.arg("-framework").arg(string(library.slice(0, library.size() - 10)))
+            continue
+        }
         var name = library
         if (library.starts_with("lib") && library.ends_with(".dylib") && library.size() > 9) name = string(library.slice(3, library.size() - 6))
         else if (library.starts_with("lib") && library.ends_with(".so") && library.size() > 6) name = string(library.slice(3, library.size() - 3))

@@ -21,8 +21,8 @@ fun binder.loop_value(node: expression, loop: statement): string {
             if (result.empty()) {
                 result = value.result_type
                 first = value
-            } else if (first.has_value && conversion_rank(value, value.result_type, result) < 0 &&
-                conversion_rank(first!!, result, value.result_type) >= 0) {
+            } else if (first.has_value && this.program.conversion_rank(value, value.result_type, result) < 0 &&
+                this.program.conversion_rank(first!!, result, value.result_type) >= 0) {
                 result = value.result_type
                 first = null
             }
@@ -46,7 +46,7 @@ fun binder.loop_value(node: expression, loop: statement): string {
                 if (!value.has_value) bounded = false
                 else bounds = bounds.has_value ? joined_bounds(bounds!!, value!!) : value
             }
-            if (borrowed_view(result)) {
+            if (this.program.borrowed_view(result)) {
                 val local = this.symbol.locals[node.symbol]
                 local.view_owner = merge_sources(local.view_owner, this.view_sources(jump.break_value!!))
             }
@@ -85,7 +85,7 @@ fun binder.block_value(node: expression, body: statement, result: expression?): 
     var t = reachable ? "void" : "<never>"
     if (result.has_value) {
         val value = result!!
-        if (ended && !reported && !this.probing && this.constant_depth == 0 && this.expanding == 0) this.fn.source.warn(value.span, "unreachable code")
+        if (ended && !reported && !this.probing && this.constant_depth == 0 && this.expanding == 0) this.fn.source.warn(value.span, "unreachable code", code: "unreachable")
         if (!reachable) this.inactive = true
         value.expected_type = node.expected_type
         t = this.bind_expression(value)

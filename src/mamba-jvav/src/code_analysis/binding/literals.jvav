@@ -71,10 +71,10 @@ fun binder.literal(node: expression): string {
                     val units = decode_units(decoded!!, t).units
                     if (units.size() == 1) {
                         node.constant = units[0]
-                        return sequence_element(t)
+                        return this.program.sequence_element(t)
                     }
                 }
-                this.report(site, "expected exactly one " + sequence_element(t) + " code unit")
+                this.report(site, "expected exactly one " + this.program.sequence_element(t) + " code unit")
                 return "<error>"
             }
             val value = code_unit(text.slice(start, text.size() - 1))

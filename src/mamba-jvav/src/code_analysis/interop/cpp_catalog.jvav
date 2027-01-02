@@ -31,7 +31,8 @@ class cpp_catalog {
     val owners = hash_map<string, usize>()
     val classes = hash_map<string, usize>()
     val arities = hash_map<string, usize>()
-    var streams = false
+    mut var preamble = ""
+    mut var extra_declarations = ""
 
     fun collect(source: source_file) {
         if (source.cpp_headers.empty()) return
@@ -77,7 +78,8 @@ class cpp_catalog {
         }
     }
 
-    fun index(text: string) {
+    fun index(text: string, profiles: cpp_profiles) {
+        for (extension in profiles.extensions) extension.collect(this)
         var start: usize = 0
         while (start < text.size()) {
             val end = c_find(text, '\n', start)
@@ -87,12 +89,11 @@ class cpp_catalog {
         for (var i: usize = 0; i < entries.size(); i += 1) {
             val item = entries[i]
             if (!owners.contains(item.path)) continue
-            if (item.path == "std" || item.path == "std.ostream") continue
+            if (item.path == "std" || profiles.records.contains(item.path)) continue
             item.record = true
             item.local = names[item.name] == i ? item.name : format("_cpp_class_", i)
             classes["cpp." + item.local] = i
         }
-        streams = paths.contains("std.cout") || paths.contains("std.cerr") || paths.contains("std.clog")
     }
 
     fun lookup(name: string): cpp_name? {
@@ -154,28 +155,10 @@ class cpp_catalog {
 
     fun support(): string {
         val out = code_writer(string_buffer())
-        out.println("namespace cpp")
-        out.println("import std.memory")
-        out.println("import std.text.utf8")
-        out.println("enum cpp_error { out_of_range, allocation_failed, length_error, other }")
-        out.println("fun _cpp_check(status: int) {")
-        out.println("    if (status == 0) return")
-        out.println("    if (status == 1) throw cpp_error.out_of_range")
-        out.println("    if (status == 2) throw cpp_error.allocation_failed")
-        out.println("    if (status == 3) throw cpp_error.length_error")
-        out.println("    throw cpp_error.other")
-        out.println("}")
+        out.print(this.preamble)
         out.println("extern \"C\" unsafe fun jvav_cpp_delete(address: void*)")
-        out.println("extern \"C\" unsafe fun jvav_cpp_free_text(address: void*)")
         for (item in entries) if (item.record) item.write_record(out)
-        if (streams) {
-            out.println("struct ostream(val channel: int)")
-            out.println("struct stream_endl(val marker: int)")
-            out.println("constexpr val cout = ostream(1)")
-            out.println("constexpr val cerr = ostream(2)")
-            out.println("constexpr val clog = ostream(3)")
-            out.println("constexpr val endl = stream_endl(0)")
-        }
+        out.print(this.extra_declarations)
         return out.take()
     }
 }

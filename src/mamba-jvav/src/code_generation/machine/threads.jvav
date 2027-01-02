@@ -5,11 +5,11 @@ fun machine_module.emit_thread_setup() {
         // Foreign worker entry points do not load the thread library.
         // Keep the allocator lock distinct from the module arena lock.
         this.globals.println("global .heap.lock")
-        this.functions.println("local std.detail.native.lock_heap")
+        this.functions.println("local ", this.program.runtime_symbol("lock_heap"))
         this.functions.println(this.object_entry.empty() ? "call _ os_unfair_lock_lock @.heap.lock" : "call _ .rt.lock @.heap.lock")
         this.functions.println("return 0")
         this.functions.println("end")
-        this.functions.println("local std.detail.native.unlock_heap")
+        this.functions.println("local ", this.program.runtime_symbol("unlock_heap"))
         this.functions.println(this.object_entry.empty() ? "call _ os_unfair_lock_unlock @.heap.lock" : "call _ .rt.unlock @.heap.lock")
         this.functions.println("return 0")
         this.functions.println("end")

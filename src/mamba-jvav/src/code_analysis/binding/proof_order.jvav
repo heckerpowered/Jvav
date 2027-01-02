@@ -1,3 +1,6 @@
+import std.collections
+import std.text
+
 // Each query has a separate work limit. Comparisons can branch both at
 // user conditionals and at the two bounds of a selector.
 class proof_order(val facts: proof_fact?) {
@@ -53,8 +56,12 @@ class proof_order(val facts: proof_fact?) {
         var cursor = facts
         while (cursor.has_value) {
             val fact = cursor!!.test
-            if (fact.left.same(a) && fact.right.same(b) && accepts_order(fact.op, strict)) return true
-            if (fact.right.same(a) && fact.left.same(b) && accepts_order(proof_reverse(fact.op), strict)) return true
+            val direct = fact.left.same(a) && fact.right.same(b)
+            val reverse = fact.right.same(a) && fact.left.same(b)
+            if (direct && accepts_order(fact.op, strict)) return true
+            if (reverse && accepts_order(proof_reverse(fact.op), strict)) return true
+            // A branch may exclude equality before an older contract narrows the interval.
+            if (strict && fact.op == token_kind.bang_equals && (direct || reverse) && this.before(a, b, false)) return true
             cursor = cursor!!.previous
         }
         val left = a.shape
@@ -88,4 +95,34 @@ fun proof_width_domain(width: int): proof_value {
     val limit = proof_unsigned(integer_mask(bits))
     if (width < 0) return proof_value(proof_signed(0), limit)
     return proof_value(limit.next().negated(), limit)
+}
+
+// Compare two independent symbolic inputs. The call only selects the body.
+fun binder.ordering(operand: expression): string? {
+    if (operand.binding != reference_kind.function_call && operand.binding != reference_kind.function_value) return null
+    val target = this.program.functions[operand.symbol]
+    val fn = target.declaration
+    if (fn.parameters.size() != 1 || fn.external || fn.virtual_method || fn.returns_reference || fn.asynchronous || fn.yielding) return null
+    this.program.bind_body(target)
+    if (target.state != binding_state.complete || target.behavior.impure || target.errors.may_throw || target.errors.indirect_call ||
+        !integer_type(target.result_type) || target.locals.empty() || target.locals[0].indirect || !integer_type(target.locals[0].value_type)) return null
+    val t = target.locals[0].value_type
+    val x = proof_domain(t, proof_shape.parameter(0))
+    val y = proof_domain(t, proof_shape.parameter(1))
+    val query = proof_query(this.program, null)
+    val first = proof_execution(query, target, 1)
+    val second = proof_execution(query, target, 1)
+    val a = proof_state(first)
+    val b = proof_state(second)
+    a.write(0, x)
+    b.write(0, y)
+    first.inputs = a.locals
+    second.inputs = b.locals
+    if (a.execute(fn.body) || b.execute(fn.body) || first.incomplete || second.incomplete || query.remaining <= 0) return null
+    val order = proof_order(proof_fact(proof_test(x, token_kind.less, y), null))
+    val left = first.result()
+    val right = second.result()
+    if (order.proves(proof_test(left, token_kind.less_equals, right))) return fn.qualified_name() + " is nondecreasing. Symbolic inputs x < y imply f(x) <= f(y)."
+    if (order.proves(proof_test(left, token_kind.greater_equals, right))) return fn.qualified_name() + " is nonincreasing. Symbolic inputs x < y imply f(x) >= f(y)."
+    return null
 }

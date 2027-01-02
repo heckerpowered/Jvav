@@ -1,28 +1,12 @@
 import std.io
 
 fun llvm_module.emit_support(out: code_writer) {
-    if (this.needs_map) {
-        this.needs_text = true
-        this.needs_vectors = true
-    }
-    if (this.needs_format || this.needs_paths || this.needs_files || this.needs_process ||
-        this.needs_uuid || this.program.uses_arguments) this.needs_text = true
     if (this.needs_text || this.needs_vectors) this.needs_heap = true
     if (!this.needs_heap) return
     this.emit_heap(out)
     if (this.needs_text || this.needs_vectors) this.emit_sequence(out)
     if (this.needs_text) this.emit_strings(out)
-    if (this.needs_map) emit_map(out)
-    if (this.needs_format) this.emit_format(out)
-    if (this.needs_format || this.needs_write) this.emit_write(out)
-    if (this.program.uses_arguments || this.needs_files) emit_utf8(out)
-    if (this.program.uses_arguments) this.emit_arguments(out)
-    if (this.needs_files || this.needs_process) this.emit_c_string(out)
-    if (this.needs_paths) emit_paths(out)
-    if (this.needs_process || this.needs_files) this.emit_errno(out)
-    if (this.needs_files) this.emit_files(out)
-    if (this.needs_process) this.emit_process(out)
-    if (this.needs_uuid) this.emit_uuid(out)
+    if (this.needs_write) this.emit_write(out)
 }
 
 // Bootstrap programs are single-threaded. All generated aggregates and immutable

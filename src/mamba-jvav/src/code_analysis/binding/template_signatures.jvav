@@ -47,8 +47,9 @@ private fun compilation.same_pattern(left: function_declaration, right: function
     if (!specialize) {
         for (var i: usize = 0; i < expected.size(); i += 1) {
             if (expected[i] != actual[i]) return false
-            val a = i < left.patterns!!.value_types.size() ? left.patterns!!.value_types[i] : null
-            val b = i < right.patterns!!.value_types.size() ? right.patterns!!.value_types[i] : null
+            if (left.patterns!!.is_value_parameter(i) != right.patterns!!.is_value_parameter(i)) return false
+            val a = i < left.patterns!!.annotations.size() ? left.patterns!!.annotations[i] : null
+            val b = i < right.patterns!!.annotations.size() ? right.patterns!!.annotations[i] : null
             if (a.has_value != b.has_value) return false
             if (a.has_value && this.pattern_type(left, a!!, expected) != this.pattern_type(right, b!!, actual)) return false
         }
@@ -60,6 +61,14 @@ private fun compilation.same_pattern(left: function_declaration, right: function
         if (this.pattern_type(left, a.type_name, expected) != this.pattern_type(right, b.type_name, actual)) return false
     }
     return true
+}
+
+fun compilation.hidden_method_template(receiver: string, method: function_declaration): bool {
+    for (other in this.function_templates) {
+        if (other.owner.empty() || other.owner == method.owner || other.extension || !same_family(other, method)) continue
+        if (!other.patterns!!.specialized && this.subtype(receiver, other.owner) && this.subtype(other.owner, method.owner) && this.same_pattern(other, method, false)) return true
+    }
+    return false
 }
 
 fun compilation.check_template_signatures(methods: vector<function_declaration>) {

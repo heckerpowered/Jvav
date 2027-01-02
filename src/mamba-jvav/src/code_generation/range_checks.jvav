@@ -15,6 +15,6 @@ fun emit_integer_check<F>(f: F, check: integer_check, t: string, value: string) 
     val fail = f.label()
     f.branch(valid, ok, fail)
     f.begin(fail)
-    f.raise_code(format(library_error_code("check_failure")!!))
+    f.raise_code(format(builtin_error_code("check_failure")!!))
     f.begin(ok)
 }

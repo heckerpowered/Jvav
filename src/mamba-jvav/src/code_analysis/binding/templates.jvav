@@ -89,7 +89,7 @@ fun compilation.template_argument(source: source_file, arg: type_syntax): string
     if (arg.suffix.empty() && !arg.optional && template_value(arg.substitution)) return arg.substitution
     if (arg.arguments.empty() && arg.suffix.empty() && !arg.optional && arg.substitution.empty()) {
         val name = this.type_name(source, string(arg.name.text(source.text)))
-        if (name == "vector" || name == "allocator" || this.type_templates.contains(name)) return name
+        if (this.type_templates.contains(name)) return name
     }
     return this.resolve_type(source, arg)
 }
@@ -105,14 +105,13 @@ fun compilation.default_argument(params: template_header, index: usize, known: v
 // A template parameter such as C<class> takes the template itself. A
 // specialization such as vector<int> cannot be applied to a second type.
 fun compilation.matches_template(name: string, arity: usize): bool {
-    if (!this.type_templates.contains(name)) return (name == "vector" || name == "allocator") && arity == 1
+    if (!this.type_templates.contains(name)) return false
     val params = this.record_templates[this.type_templates[name]].patterns!!
     if (arity > params.names.size() && !params.has_pack) return false
     for (var i: usize = 0; i < params.names.size(); i += 1) {
         if (i >= arity && !params.defaults[i].has_value && !(params.has_pack && i + 1 == params.names.size())) return false
         if (i < params.template_arities.size() && params.template_arities[i] != 0) return false
-        val value = params.value_types[i]
-        if (value.has_value && primitive(canonical_type(string(value!!.name.text(params.stream.source.text))))) return false
+        if (params.is_value_parameter(i)) return false
     }
     return true
 }
@@ -154,7 +153,7 @@ private fun specialized_alias(header: template_header): bool {
     return false
 }
 
-private fun alias_score(header: template_header, args: vector<string>): int {
+private fun compilation.alias_score(header: template_header, args: vector<string>): int {
     if (header.names.size() != args.size()) return -1
     var score = 0
     for (var i: usize = 0; i < header.names.size(); i += 1) {
@@ -162,7 +161,7 @@ private fun alias_score(header: template_header, args: vector<string>): int {
         if (alias_literal(name)) {
             if (canonical_type(name) != args[i]) return -1
             score += 2
-        }
+        } else if (!this.accepts_argument(header, i, args[i])) return -1
         for (var k: usize = 0; k < i; k += 1) {
             if (name != header.names[k]) continue
             if (args[k] != args[i]) return -1
@@ -204,7 +203,7 @@ fun compilation.resolve_alias(source: source_file, site: token, name: string, ar
         var best = -1
         for (item in this.aliases) {
             if (item.qualified_name() != name || !item.patterns.has_value) continue
-            val score = alias_score(item.patterns!!, args)
+            val score = this.alias_score(item.patterns!!, args)
             if (score > best) { best = score; decl = item }
         }
         if (best < 0) { source.report(site.span, "no matching type alias specialization"); return "<error>" }
@@ -248,6 +247,15 @@ fun compilation.instantiate_type(source: source_file, site: token, name: string,
 fun compilation.instantiate_record(source: source_file, site: token, name: string, args: vector<string>): string {
     val primary = this.record_templates[this.type_templates[name]]
     if (args.size() != primary.patterns!!.names.size()) return "<error>"
+    if (primary.library_role("library_type") == "binary_float") {
+        if (args.size() != 2) return "<error>"
+        val width = decimal_width(args[0], 0)
+        val exponent = decimal_width(args[1], 0)
+        if (!supported_bitfloat(width as usize, exponent as usize) || (width == 32 && exponent == 8) || (width == 64 && exponent == 11)) {
+            source.report(site.span, "use bitfloat(N, E) with supported dimensions")
+            return "<error>"
+        }
+    }
     // A recursive pattern may double a type argument at each step. Check
     // growth before replaying a declaration or allocating nested signatures.
     var bytes = name.size()
@@ -269,7 +277,7 @@ fun compilation.instantiate_record(source: source_file, site: token, name: strin
     val input = declarations()
     val p = decl.patterns!!.replay(values)
     p.instance = key
-    if (decl.kind == record_kind.enumeration) p.enumeration(input, decl.hidden)
+    if (decl.kind == record_kind.enumeration) p.enumeration(input, decl.hidden, decl.attributes)
     else p.record(input, decl.hidden, decl.attributes)
     val record = record_symbol(input.types[0], key)
     // Publish the shell before resolving a field that refers to the enclosing type.

@@ -2,6 +2,26 @@ import std.text
 import std.collections
 import std.io
 
+private fun llvm_function.compare_optional(op: token_kind, t: string, a_type: string, b_type: string, left: string, right: string): string {
+    if (!optional_type(t)) return this.operation(op, t, left, right)
+    val a = a_type == t ? this.instruction("icmp ne ptr " + left + ", null") : "true"
+    val b = b_type == t ? this.instruction("icmp ne ptr " + right + ", null") : "true"
+    val tags = this.operation(op, "bool", a, b)
+    val start = this.current_block
+    val present = this.label()
+    val done = this.label()
+    this.branch(this.instruction("and i1 " + a + ", " + b), present, done)
+    this.begin(present)
+    val payload = optional_element(t)
+    val x = a_type == t ? this.read_value(left, payload) : left
+    val y = b_type == t ? this.read_value(right, payload) : right
+    val items = this.compare_optional(op, payload, payload, payload, x, y)
+    val from = this.current_block
+    this.jump(done)
+    this.begin(done)
+    return this.instruction(format("phi i1 [ ", tags, ", %", start, " ], [ ", items, ", %", from, " ]"))
+}
+
 private fun opcode(op: token_kind): string = match (op) {
     token_kind.plus -> "add"
     token_kind.minus -> "sub"
@@ -42,10 +62,6 @@ private fun unsigned_opcode(op: token_kind): string = match (op) {
 fun llvm_function.operation(op: token_kind, t: string, left: string, right: string, right_type: string = ""): string {
     if (nominal(t)) return this.operation(op, underlying(t), left, right)
     if (floating_type(t)) return this.float_operation(op, t, left, right)
-    if (t == "path" && op == token_kind.slash) {
-        this.module.needs_paths = true
-        return this.instruction("call ptr @jv.join(ptr " + left + ", ptr " + right + ")")
-    }
     if (op == token_kind.slash || op == token_kind.percent) return this.divide(op, t, left, right)
     if (text_type(t)) {
         this.module.needs_text = true
@@ -194,7 +210,7 @@ fun llvm_function.address(node: expression): string {
     }
     var receiver = this.current_receiver()
     if (form is expression_form.member) receiver = this.emit_expression(form.receiver)
-    if (form is expression_form.member && borrowed_view(node.result_type) && this.program.hold_receiver(form.receiver, this.symbol)) {
+    if (form is expression_form.member && this.program.borrowed_view(node.result_type) && this.program.hold_receiver(form.receiver, this.symbol)) {
         val owner = form.receiver.result_type
         this.lifetime.temps.push_back(temporary_owner(this.copy_value(owner, receiver), owner))
     }
@@ -283,7 +299,6 @@ private fun llvm_function.value(node: expression, t: string): string {
             return this.exception_text(this.emit_expression(form.receiver), node.text)
         if (node.binding == reference_kind.variant) return this.variant(node, t, vector<expression>())
         if (node.binding == reference_kind.function_call) return this.emit_call(node, form.receiver, vector<expression>(), t)
-        if (node.binding == reference_kind.host_call) return this.emit_host(node, form.receiver, vector<expression>(), t)
         if (node.binding == reference_kind.intrinsic) {
             if (node.text == "size") return this.read_value(this.emit_expression(form.receiver), t)
             if (node.text == "limit" && integer_bits(t) > 64) {
@@ -335,6 +350,11 @@ private fun llvm_function.value(node: expression, t: string): string {
         if (op == token_kind.double_pipe) return this.choice(form.left, null, form.right, "bool")
         val left = this.emit_expression(form.left)
         val right = this.emit_expression(form.right)
+        if (!node.test_null && (optional_type(form.left.result_type) || optional_type(form.right.result_type))) {
+            val lhs = form.left.result_type
+            val rhs = form.right.result_type
+            return this.compare_optional(op, comparison_optional(lhs, rhs), lhs, rhs, left, right)
+        }
         val a = form.left.result_type
         if (a == "exception" || form.right.result_type == "exception") {
             return this.operation(op, "int", this.exception_code(left, a), this.exception_code(right, form.right.result_type))
@@ -391,7 +411,7 @@ private fun llvm_function.value(node: expression, t: string): string {
             this.write_bytes(address, t, value, device || form.value.volatile_access())
             return value
         }
-        if (location.has_value) address = this.element_address(location!!, op == token_kind.equals)
+        if (location.has_value) address = this.element_address(location!!)
         if (location.has_value && this.program.inline_element(location!!.collection, t)) {
             this.write_bytes(address, t, value, device || form.value.volatile_access())
             return value

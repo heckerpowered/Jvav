@@ -7,20 +7,13 @@ fun llvm_function.indexed(receiver: expression, index: expression): indexed_targ
     return indexed_target(base, receiver.result_type, key, index.result_type)
 }
 
-fun llvm_function.element_address(target: indexed_target, insert: bool = false, extent: pointer_extent? = null): string {
+fun llvm_function.element_address(target: indexed_target, extent: pointer_extent? = null): string {
     val t = target.collection
     val base = target.base
     val key = target.key
-    if (t == "hash_map<string,uint64>") {
-        this.module.needs_map = true
-        val slot = this.instruction(format("call ptr @jv.lookup(ptr ", base, ", ptr ", key, ", i1 ", insert, ")"))
-        if (!insert) this.guard(this.instruction("icmp eq ptr " + slot + ", null"))
-        return slot
-    }
     val i = this.convert(key, target.key_type, "uint64")
-    this.check_vector_access(t, base)
     if (pointer_type(t)) return this.packed_slot(base, i, pointed_type(t))
-    if (span_type(t)) {
+    if (this.program.span_type(t)) {
         val limit = this.read_value(this.field_address(base, 1), "uint64")
         this.guard(this.instruction("icmp uge i64 " + i + ", " + limit))
         if (extent.has_value && extent!!.remaining.has_value) this.store(extent!!.remaining!!, this.instruction("sub i64 " + limit + ", " + i))
@@ -29,9 +22,9 @@ fun llvm_function.element_address(target: indexed_target, insert: bool = false, 
     val count = this.read_value(base, "uint64")
     this.guard(this.instruction("icmp uge i64 " + i + ", " + count))
     if (extent.has_value && extent!!.remaining.has_value) this.store(extent!!.remaining!!, this.instruction("sub i64 " + count + ", " + i))
-    if (array_type(t) || text_type(t) || vector_type(t)) {
+    if (array_type(t) || text_type(t)) {
         val data = this.read_value(this.field_address(base, 1), "uint64*")
-        return this.packed_slot(data, i, sequence_element(t))
+        return this.packed_slot(data, i, this.program.sequence_element(t))
     }
     return this.sequence_slot(base, i, t == "writable_bytes" || t == "bytes")
 }
@@ -48,17 +41,7 @@ fun llvm_function.emit_iteration(node: statement, collection: expression, body: 
     val t = collection.result_type
     val outer = this.lifetime.locals.size()
     val base = this.emit_expression(collection)
-    this.check_vector_access(t, base)
-    var drain = ""
-    if (node.drain_slot.has_value) {
-        val guard = node.drain_slot!!
-        if (collection.move_value) discard this.acquire(collection, base)
-        drain = this.allocate(2)
-        this.write_value(drain, "void*", base)
-        this.store(guard, drain)
-        this.lifetime.locals.push_back(guard)
-    }
-    val length = span_type(t) ? this.field_address(base, 1) : base
+    val length = this.program.span_type(t) ? this.field_address(base, 1) : base
     val limit = this.read_value(length, "uint64")
     val from = this.current_block
     val test = this.label()
@@ -74,17 +57,11 @@ fun llvm_function.emit_iteration(node: statement, collection: expression, body: 
     this.begin(iteration)
     val size = this.read_value(length, "uint64")
     this.guard(this.instruction("icmp ne i64 " + size + ", " + limit))
-    val element = sequence_element(t)
-    var address = ""
-    if (span_type(t)) address = this.packed_slot(this.read_value(base, "void*"), i, element)
-    else if (array_type(t) || text_type(t) || vector_type(t)) address = this.packed_slot(this.read_value(this.field_address(base, 1), "void*"), i, element)
-    else address = this.sequence_slot(base, i, false)
+    val element = this.program.sequence_element(t)
+    val data = this.program.span_type(t) ? base : this.field_address(base, 1)
+    val address = this.packed_slot(this.read_value(data, "void*"), i, element)
     this.store(slot, node.alias || this.program.inline_element(t, element) ? address : this.read_value(address, element))
     val depth = this.lifetime.locals.size()
-    if (node.moving) {
-        this.write_value(this.field_address(drain, 1), "uint64", this.instruction("add i64 " + i + ", 1"))
-        if (this.program.managed(element)) this.lifetime.locals.push_back(slot)
-    }
     this.loops.push_back(loop_targets(end, step, depth, this.lifetime.temps.size()))
     if (node.pattern.has_value) for (item in node.pattern!!.projections) this.emit_statement(item)
     this.emit_statement(body)
@@ -105,7 +82,7 @@ fun llvm_function.packed_slot(data: string, key: string, t: string): string {
 }
 
 fun llvm_function.array_literal(t: string, elements: vector<expression>): string {
-    val element = sequence_element(t)
+    val element = this.program.sequence_element(t)
     val count = elements.empty() ? array_extent(t) : elements.size()
     val array = this.allocate(3)
     val data = this.allocate((count * this.program.memory_stride(element) + 7) / 8)
@@ -139,7 +116,7 @@ fun llvm_function.array_literal(t: string, elements: vector<expression>): string
 }
 
 fun llvm_function.duplicate_array(t: string, value: string, moving: bool): string {
-    val element = sequence_element(t)
+    val element = this.program.sequence_element(t)
     val test = this.label()
     val body = this.label()
     val done = this.label()
@@ -167,7 +144,7 @@ fun llvm_function.duplicate_array(t: string, value: string, moving: bool): strin
 }
 
 fun llvm_function.drop_array(t: string, value: string) {
-    val element = sequence_element(t)
+    val element = this.program.sequence_element(t)
     if (this.program.native_record(element)) return
     val test = this.label()
     val body = this.label()

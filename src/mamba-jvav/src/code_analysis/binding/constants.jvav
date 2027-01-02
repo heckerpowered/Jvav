@@ -27,6 +27,8 @@ fun expression.fold_constant(): bool {
     }
     val op = this.anchor.kind
     val form = this.form
+    // The evaluator compares optional tags before folding their payloads.
+    if (form is expression_form.binary && (optional_type(form.left.result_type) || optional_type(form.right.result_type))) return false
     if (integer_bits(this.constant_type()) > 64) return this.fold_wide_integer()
     if (form is expression_form.binary && (integer_bits(form.left.result_type) > 64 || integer_bits(form.right.result_type) > 64)) return this.fold_wide_integer()
     if (form is expression_form.conversion && integer_bits(form.input.result_type) > 64) return this.fold_wide_integer()

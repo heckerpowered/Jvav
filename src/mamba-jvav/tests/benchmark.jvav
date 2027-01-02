@@ -43,7 +43,7 @@ class workload(val label: string, val compiler: string, val mode: task, val grou
 
 class suite(val sdk: string, val files: vector<string>, val root: path) {
     val tasks = vector<workload>()
-    val seed = "build/mamba-compare/no-llvm/project"
+    val seed = "build/mamba-compare/no-llvm/mamba"
     val assembly = (root / "input.masm").text
     val output = (root / "mamba-jvav").text
 

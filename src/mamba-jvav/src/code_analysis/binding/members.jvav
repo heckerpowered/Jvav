@@ -29,7 +29,7 @@ fun binder.assume(condition: expression, truth: bool) {
         this.guards.push_back(variant_guard(local, local.active_variant))
         local.truth = truth ? 1 : 0
     }
-    if (!truth && form is expression_form.call && condition.text == "empty") {
+    if (!truth && condition.binding == reference_kind.intrinsic && form is expression_form.call && condition.text == "empty") {
         val method = form.callee.form
         if (method is expression_form.member && text_type(method.receiver.result_type)) this.assume_nonempty(method.receiver)
     }
@@ -43,6 +43,12 @@ fun binder.assume(condition: expression, truth: bool) {
             this.assume_bounds(form.left, form.right, op, truth)
             this.assume_length(form.left, form.right, op, truth)
             this.assume_order(form.left, form.right, op, truth)
+        }
+        if (!condition.test_null && op == (truth ? token_kind.double_equals : token_kind.bang_equals)) {
+            val a = form.left.result_type
+            val b = form.right.result_type
+            if (optional_type(a) && optional_element(a) == b) this.present(form.left)
+            if (optional_type(b) && optional_element(b) == a) this.present(form.right)
         }
         if (condition.test_null && truth == (op == token_kind.bang_equals)) {
             this.present(form.left.result_type == "null" ? form.right : form.left)
@@ -203,14 +209,22 @@ fun binder.bind_field(node: expression, record: record_symbol, slot: usize, writ
     node.binding = reference_kind.field
     node.field_owner = record.name
     node.symbol = record.payload_owner.empty() ? slot : slot + 1
-    if (span_type(field.value_type) && field.declaration.annotation.has_value) node.readonly_span = field.declaration.annotation!!.readonly_elements()
-    if (span_type(record.name) && field.name == "data" && access is expression_form.member && access.receiver.readonly_span) {
+    if (this.program.span_type(field.value_type) && field.declaration.annotation.has_value) node.readonly_span = field.declaration.annotation!!.readonly_elements()
+    if (this.program.span_type(record.name) && field.name == "data" && access is expression_form.member && access.receiver.readonly_span) {
         return pointer_to(span_element(record.name), true)
     }
     return field.value_type
 }
 
 fun binder.bind_name(node: expression, writing: bool): string {
+    if (node.contextual_enum) {
+        val record = this.program.record(optional_payload(node.expected_type))
+        if (!writing && record.has_value && record!!.declaration.kind == record_kind.enumeration && !record!!.has_payload) {
+            return this.bind_variant(node, record!!, vector<expression>())
+        }
+        this.report(node.anchor, "cannot determine the enum type, qualify the member with its enum name")
+        return "<error>"
+    }
     if (!node.rooted_name.empty()) {
         if (!writing) {
             val signature = this.named_function(node, node.rooted_name)
@@ -261,7 +275,7 @@ fun binder.bind_name(node: expression, writing: bool): string {
             this.report(node.anchor, "cannot use a match binding after its source has been replaced")
         }
         if (local.moved.has_value) this.check_move(local, node.anchor, "use of a moved value")
-        if (!writing && (borrowed_view(local.value_type) || (local.view_owner.has_value || this.views.has_value) && this.program.stores_view(local.value_type))) {
+        if (!writing && (this.program.borrowed_view(local.value_type) || (local.view_owner.has_value || this.views.has_value) && this.program.stores_view(local.value_type))) {
             this.read_view(node.symbol, node.anchor)
         }
         if (!writing && local.borrowed_from.has_value) {
@@ -269,7 +283,7 @@ fun binder.bind_name(node: expression, writing: bool): string {
             this.check_borrow_source(node, local.borrowed_from!!)
         }
         if (writing && node.symbol < this.fn.parameters.size() && local.writable && !local.indirect && this.program.retains_reference(local.value_type) && !this.fn.parameters[node.symbol].by_reference) {
-            this.report(node.anchor, "cannot reassign a borrowed parameter")
+            this.report(node.anchor, "cannot reassign a parameter bound to the caller's storage")
         }
         node.local_revision = local.revision
         node.pointer_origin = local.pointer_origin
@@ -338,9 +352,10 @@ fun binder.bind_name(node: expression, writing: bool): string {
         return item.value_type
     }
     if (!writing) {
-        if (name == "check_failure" || name == "dynamic_import_error" || name == "bad_cast" || name == "empty_optional") {
+        val failure = builtin_error_code(name)
+        if (failure.has_value) {
             node.binding = reference_kind.variant
-            node.symbol = library_error_code(name)!!
+            node.symbol = failure!!
             return "<builtin-error>"
         }
         val function_type = this.named_function(node, name)
@@ -433,15 +448,7 @@ fun binder.bind_member(node: expression, receiver: expression, writing: bool): s
     if (!writing && receiver.form is expression_form.name) {
         val owner = this.fn.spelling(receiver.anchor)
         if (name == "length" && !this.fn.pack_name.empty() && owner == this.fn.pack_name) return node.count(this.fn.parameters.size() - this.fn.pack_start)
-        if (!this.value_receiver(owner)) {
-            if (owner == "current_package" && name == "functions") return this.package_members(node)
-            val tag = this.fn.source.library_error(owner, name)
-            if (tag.has_value && !this.program.known_type(this.program.type_name(this.fn.source, owner))) {
-                node.binding = reference_kind.variant
-                node.symbol = tag!!
-                return owner
-            }
-        }
+        if (owner == "current_package" && name == "functions" && !this.value_receiver(owner)) return this.package_members(node)
     }
     if (!writing && receiver.form is expression_form.name) {
         val variant = this.generic_variant(node, receiver, name, vector<expression>())
@@ -467,10 +474,10 @@ fun binder.bind_member(node: expression, receiver: expression, writing: bool): s
     }
     val t = name == "has_value" ? this.bind_expression(receiver) : this.member_receiver(receiver, name, writing)
     if (t == "<error>") return t
-    if (!writing && t == "exception" && (name == "name" || name == "type_name" || name == "member_name")) {
+    if (!writing && t == "exception" && (name == "name" || name == "type_name" || name == "member_name" || name == "domain" || name == "message" || name == "code")) {
         node.binding = reference_kind.intrinsic
-        node.text = name
-        return "string"
+        node.text = name == "domain" ? "type_name" : name == "message" ? "name" : name
+        return name == "code" ? "uint64" : "string"
     }
     if (receiver.metadata.has_value && (t == "<type>" || receiver.metadata!!.kind == "annotation")) return this.inspect(node, receiver.metadata!!, name)
     if (array_type(t) && name == "length" && !writing) {
@@ -522,8 +529,6 @@ fun binder.bind_member(node: expression, receiver: expression, writing: bool): s
         if (getter.has_value) return this.bind_function(node, getter!!, vector<expression>())
         val generic = this.template_call(node, ".get." + name, vector<type_syntax>(), vector<expression>(), t)
         if (!generic.empty()) return generic
-        val field = this.host_property(node, t, name)
-        if (!field.empty()) return field
     }
     this.report(node.anchor, "type '" + t + "' has no accessible field '" + name + "'")
     return "<error>"

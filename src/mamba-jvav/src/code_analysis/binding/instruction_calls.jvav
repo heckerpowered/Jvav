@@ -78,7 +78,7 @@ private fun target_architecture.candidate(definition: instruction_definition, ar
 
 fun binder.instruction_call(node: expression, name: string, args: vector<expression>): string {
     val target = this.program.arm_target
-    if (!target.has_value || !this.fn.source.imports_module("std.intrinsic.aarch64")) return ""
+    if (!target.has_value || !this.fn.source.imports_module(this.fn.source.library_role("aarch64"))) return ""
     var seen = false
     var tied = false
     var best: instruction_call? = null

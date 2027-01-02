@@ -29,7 +29,7 @@ private fun parser.annotation_use_site(): annotation_use {
 fun parser.annotations(): annotation_group? {
     if (this.kind != token_kind.open_bracket) return null
     val group = annotation_group(this.input.source)
-    val testing = this.input.source.imports_module("std.testing")
+    val testing = this.input.source.imports_module(this.input.source.library_role("tests"))
     var test = false
     var timeout_ms: usize = 0
     var reason: string? = null
@@ -70,4 +70,36 @@ fun parser.annotations(): annotation_group? {
     if (!test && (timeout_ms != 0 || reason.has_value)) this.fail("expected a test annotation")
     if (test) group.test_data = test_attributes(timeout_ms, reason)
     return group
+}
+
+fun parser.starts_shutup(): bool =
+    this.kind == token_kind.open_bracket && this.next_kind() == token_kind.identifier && this.input.tokens[this.cursor + 1].text(this.input.source.text) == "shutup"
+
+private fun known_warning(name: string): bool =
+    name == "base_exact_match" || name == "constant_condition" || name == "unreachable" || name == "ignored_result" ||
+    name == "qualified_name" || name == "reserved_identifier" || name == "unreleased_access" || name == "socket_closed" ||
+    name == "socket_write_closed" || name == "deprecated" || name == "unused_private_function" || name == "unused_parameter" ||
+    name == "unused_variable" || name == "write_only_variable" || name == "unused_assignment" || name == "no_effect"
+
+fun parser.record_suppressions(group: annotation_group?, start: usize, statement_scope: bool = false) {
+    if (!group.has_value) return
+    val source = this.input.source
+    val scope = this.consumed_span(start)
+    for (use in group!!.items) {
+        if (use.name != "shutup") {
+            if (statement_scope) source.report(use.site.span, "only [shutup] can annotate a statement")
+            continue
+        }
+        use.native_attribute = true
+        if (use.arguments.empty()) source.report(use.site.span, "expected one or more warning names, for example [shutup(.base_exact_match)]")
+        for (arg in use.arguments) {
+            if (arg.form !is expression_form.name || !arg.argument_name.empty()) {
+                source.report(arg.span, "expected a warning name")
+                continue
+            }
+            val name = string(arg.anchor.text(source.text))
+            if (!known_warning(name)) source.report(arg.span, "unknown warning '" + name + "'")
+            else source.suppressed_warnings.push_back(warning_suppression(scope, name))
+        }
+    }
 }

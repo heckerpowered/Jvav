@@ -86,17 +86,3 @@ fun machine_function.read_bytes(address: string, offset: usize, t: string): stri
     }
     return data
 }
-
-fun machine_function.representation(key: string, args: vector<expression>, target: string): string {
-    val value = this.emit_expression(args[0])
-    if (key == "read_unaligned") return this.read_bytes(value, 0, target)
-    if (key == "write_unaligned") {
-        this.write_bytes(value, 0, args[1].result_type, this.emit_expression(args[1]))
-        return ""
-    }
-    val source = args[0].result_type
-    if (!this.program.record(source).has_value && !this.program.record(target).has_value && integer_bits(source) <= 64 && integer_bits(target) <= 64) return value
-    val bytes = this.op("call", format(".rt.alloc ", this.program.layout(source).bytes))
-    this.write_bytes(bytes, 0, source, value)
-    return this.read_bytes(bytes, 0, target)
-}

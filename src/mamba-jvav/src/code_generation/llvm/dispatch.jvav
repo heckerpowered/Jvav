@@ -125,7 +125,7 @@ fun llvm_function.checked_cast(node: expression, value: string, from: string, to
     this.branch(matches, good, bad)
     this.begin(bad)
     if (!node.checked) {
-        this.raise_code(format(library_error_code("bad_cast")!!))
+        this.raise_code(format(builtin_error_code("bad_cast")!!))
         this.begin(good)
         return value
     }

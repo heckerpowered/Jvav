@@ -4,18 +4,15 @@ import std.text
 
 // An imported name alone is insufficient evidence for a safe pointer call.
 // Require the SDK declaration, its ABI and agreement of every redeclaration.
-private fun checked_prototype(name: string, signature: string): bool {
-    if (name == "printf") return signature == "int (const char *, ...)" || signature == "int (const char *restrict, ...)"
-    if (name == "puts") return signature == "int (const char *)"
-    if (name == "strlen") return signature == "unsigned long (const char *)" || signature == "unsigned int (const char *)" || signature == "size_t (const char *)"
-    if (name == "strcmp") return signature == "int (const char *, const char *)"
-    if (name == "mach_timebase_info") return signature == "kern_return_t (mach_timebase_info_t)"
-    if (name == "clock_gettime" || name == "clock_getres") return signature == "int (clockid_t, struct timespec *)"
-    if (name == "time") return signature == "time_t (time_t *)"
-    if (name == "gettimeofday") return signature == "int (struct timeval *restrict, void *restrict)" || signature == "int (struct timeval *, void *)"
-    if (name == "read") return signature == "ssize_t (int, void *, size_t)"
-    if (name == "write") return signature == "ssize_t (int, const void *, size_t)"
-    return false
+fun c_declarations.load_checks(text: string) {
+    for (line in opcode_fields(text, '\n')) {
+        if (line.empty() || line[0] == '#') continue
+        val fields = opcode_fields(line.trim(), '\t')
+        if (fields.size() != 3) throw clang_error.bad_output
+        val key = fields[0] + "\t" + fields[1]
+        if (this.checks.contains(key)) throw clang_error.bad_output
+        this.checks[key] = fields[2]
+    }
 }
 
 fun c_declarations.prototype(node: clang_node) {
@@ -38,14 +35,15 @@ fun c_declarations.prototype(node: clang_node) {
         args += ", ..."
     }
     val declaration = "    fun " + node.name + "(" + args + "): " + result
-    val checked = this.system_headers.contains(node.file_name) && checked_prototype(node.name, node.spelling)
+    var checks = ""
+    if (this.system_headers.contains(node.file_name)) checks = this.checks.get(node.name + "\t" + node.spelling) ?: ""
     val existing = this.function_index.get(node.name)
     if (existing.has_value) {
         val fn = this.functions[existing!!]
         if (fn.declaration != declaration) throw clang_error.bad_output
-        if (!checked) fn.checked = false
+        if (fn.checks != checks) fn.checks = ""
         return
     }
     this.function_index[node.name] = this.functions.size()
-    this.functions.push_back(c_function(node.name, declaration, checked))
+    this.functions.push_back(c_function(node.name, declaration, checks))
 }

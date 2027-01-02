@@ -16,19 +16,6 @@ private fun vm_builder.array_span(node: expression, input: usize): usize {
     return this.span_value(this.offset(input, 8), count)
 }
 
-private fun vm_builder.subspan(node: expression, base: usize, args: vector<expression>, t: string): usize {
-    val a = this.evaluate(args[0])
-    val b = this.evaluate(args[1])
-    val start = node.arguments_in_order[0] == 0 ? a : b
-    val count = node.arguments_in_order[0] == 0 ? b : a
-    val size = this.read_memory(this.offset(base, 8), "uint64")
-    this.guard(this.binary(token_kind.less_equals, "uint64", start, size))
-    this.guard(this.binary(token_kind.less_equals, "uint64", count, this.binary(token_kind.minus, "uint64", size, start)))
-    val data = this.read_memory(base, "@address")
-    val pointer = this.scaled(data, this.index_word(start), wasm_bytes_of(this.program, span_element(t)))
-    return this.span_value(pointer, count)
-}
-
 fun vm_builder.wasm_intrinsic(node: expression, receiver: expression?, args: vector<expression>, t: string): usize {
     val key = node.text
     if (key == "__fence" || key.starts_with("__atomic_")) return this.wasm_atomic(key, args)
@@ -57,32 +44,15 @@ fun vm_builder.wasm_intrinsic(node: expression, receiver: expression?, args: vec
     }
     if (key == "array_span") return this.array_span(args[0], this.evaluate(args[0]))
     if (key == "text_bytes") return this.array_span(receiver!!, base)
-    if (key == "subspan") return this.subspan(node, base, args, t)
-    if (key == "allocator") return this.storage(1)
-    if (key == "allocate") {
-        val length = this.index_word(this.evaluate(args[0]))
-        val stride = wasm_bytes_of(this.program, pointed_type(t))
-        this.code.load(length)
-        this.code.emit(vm_op.new_array, "byte", stride)
-        return this.offset(this.code.save("@address"), 8)
-    }
-    if (key == "construct_at" || key == "write_unaligned") {
+    if (key == "construct_at") {
         val place = this.evaluate(args[0])
         val value = this.evaluate(args[1])
         this.write_memory(place, value, args[1].result_type)
         return usize.max_value
     }
-    if (key == "deallocate" || key == "destroy_at") {
+    if (key == "destroy_at") {
         for (arg in args) discard this.evaluate(arg)
         return usize.max_value
-    }
-    if (key == "read_unaligned") return this.read_memory(this.evaluate(args[0]), t)
-    if (key == "bit_cast" || key == "bit_cast_unchecked") {
-        val value = this.evaluate(args[0])
-        val type_name = args[0].result_type
-        val bytes = this.storage(wasm_bytes_of(this.program, type_name))
-        this.write_memory(bytes, value, type_name)
-        return this.read_memory(bytes, t)
     }
     if (key == "code_units") return base
     if (key == "is_boundary" || key == "slice") {

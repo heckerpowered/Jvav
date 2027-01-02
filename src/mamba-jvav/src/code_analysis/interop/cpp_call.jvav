@@ -37,7 +37,7 @@ fun cpp_type(native: string, types: vector<string>): string {
     return result + ">"
 }
 
-enum cpp_operation { create, function, method, index, assign, insert }
+enum cpp_operation { create, function, method, index, assign }
 
 class cpp_call(val kind: cpp_operation, val native: string, val owner: string, val name: string) {
     val parameters = vector<string>()
@@ -45,8 +45,8 @@ class cpp_call(val kind: cpp_operation, val native: string, val owner: string, v
     var function_index: usize = 0
     var result = ""
     var checked = false
-    var check_empty = false
-    var sequence = false
+    var receiver_guard = ""
+    var index_member = ""
     var ignored = false
     var object_type = ""
 
@@ -66,7 +66,6 @@ class cpp_call(val kind: cpp_operation, val native: string, val owner: string, v
     }
 
     val member: bool get() = kind == cpp_operation.method || kind == cpp_operation.index || kind == cpp_operation.assign
-    val stream: bool get() = kind == cpp_operation.insert
     val constructor: bool get() = kind == cpp_operation.create
 
     private fun argument(index: usize, query: bool): string {
@@ -78,19 +77,17 @@ class cpp_call(val kind: cpp_operation, val native: string, val owner: string, v
             return "static_cast<jvav_cpp_box<::" + object_type + ">*>(static_cast<jvav_cpp_owner*>(" + arg + "))->value"
         }
         val type = cpp_scalar(t)
-        if (t == "cpp.stream_endl") return "std::endl"
         if (query) return "std::declval<" + type + ">()"
-        if (narrow_text(t)) return "std::string(" + arg + "->data, " + arg + "->size)"
+        if (narrow_text(t)) return "jvav_cpp_string(" + arg + ", " + arg + "_size)"
         return "static_cast<" + type + ">(" + arg + ")"
     }
 
     fun invocation(query: bool): string {
-        if (this.stream) return "(channel == 1 ? std::cout : (channel == 2 ? std::cerr : std::clog)) << " + this.argument(0, false)
         if (this.member) {
             val base = query ? "std::declval<" + native + "&>()" : "object"
             if (kind == cpp_operation.index || kind == cpp_operation.assign) {
                 val key = this.argument(0, query)
-                val access = base + ((sequence || kind == cpp_operation.index) ? ".at(" + key + ")" : "[" + key + "]")
+                val access = base + (index_member.empty() ? "[" + key + "]" : "." + index_member + "(" + key + ")")
                 if (kind == cpp_operation.index) return access
                 return "static_cast<void>(" + access + " = " + this.argument(1, query) + ")"
             }

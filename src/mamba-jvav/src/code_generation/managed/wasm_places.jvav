@@ -37,7 +37,7 @@ fun vm_builder.scaled(base: usize, index: usize, stride: usize): usize {
 
 fun vm_builder.index_place(input: usize, index: usize, collection: string, element: string): usize {
     val pos = this.index_word(index)
-    if (span_type(collection)) {
+    if (this.program.span_type(collection)) {
         val length = this.read_memory(this.offset(input, 8), "uint64")
         this.guard(this.binary(token_kind.less, "uint64", this.convert(pos, "uint32", "uint64"), length))
         return this.scaled(this.read_memory(input, "@address"), pos, wasm_bytes_of(this.program, element))
@@ -95,7 +95,7 @@ fun vm_builder.address(node: expression): usize {
     }
     if (form is expression_form.unwrap) {
         val input = this.evaluate(form.operand)
-        this.require_value(this.length(input), library_error_code("empty_optional")!!)
+        this.require_value(this.length(input), builtin_error_code("empty_optional")!!)
         return this.offset(input, 8)
     }
     if (node.binding == reference_kind.receiver) return this.code.receiver

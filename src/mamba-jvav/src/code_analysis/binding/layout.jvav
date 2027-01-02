@@ -61,7 +61,7 @@ fun compilation.memory_stride(t: string): usize {
 }
 
 fun compilation.inline_element(collection: string, t: string): bool {
-    return (pointer_type(collection) || span_type(collection) || array_type(collection) || vector_type(collection)) && this.native_record(t)
+    return (pointer_type(collection) || this.span_type(collection) || array_type(collection)) && this.native_record(t)
 }
 
 fun record_symbol.field_offset(index: usize): usize {
@@ -78,7 +78,7 @@ fun compilation.layout(t: string, depth: int = 0): storage_layout {
     if (nominal(t)) return this.layout(underlying(t), depth + 1)
     if (depth > 64 || t == "void" || t == "<error>") return storage_layout(0, 1)
     if (t == "object" || t == "string_view") return storage_layout(16, 8)
-    if (pointer_type(t) || callable(t) || t == "string" || t.ends_with("[]") || vector_type(t)) return storage_layout(8, 8)
+    if (pointer_type(t) || callable(t) || t == "string" || t.ends_with("[]")) return storage_layout(8, 8)
     if (array_type(t)) {
         val item = this.layout(array_element(t), depth + 1)
         val n = array_extent(t)
@@ -148,7 +148,7 @@ fun binder.queried_type(syntax: type_syntax?, operand: expression?): string {
         val local = this.lookup(this.fn.spelling(type_name.name))
         if (local.has_value && type_name.suffix.starts_with("[")) {
             val t = this.symbol.locals[local!!].value_type
-            if (array_type(t) || text_type(t) || span_type(t) || vector_type(t)) return sequence_element(t)
+            if (array_type(t) || text_type(t) || this.program.span_type(t)) return this.program.sequence_element(t)
             if (pointer_type(t)) return pointed_type(t)
         }
         return this.program.resolve_type(this.fn.source, type_name)
@@ -175,9 +175,9 @@ fun binder.queried_type(syntax: type_syntax?, operand: expression?): string {
     return t
 }
 
-private fun binder.query_errors(node: expression, operand: expression): string {
-    // Resolve the operand in its own effect context. No evaluation or
-    // exceptional edge from this query reaches the caller.
+// Resolve the operand in its own effect context. No evaluation or
+// exceptional edge from this query reaches the caller.
+fun binder.query_binder(): binder {
     val probe = binder(this.program, this.symbol, this.fn)
     probe.enclosing = this.enclosing
     for (slot in this.visible) probe.visible.push_back(slot)
@@ -185,6 +185,11 @@ private fun binder.query_errors(node: expression, operand: expression): string {
     probe.querying_errors = true
     probe.unsafe_depth = this.unsafe_depth
     probe.effects = error_effect()
+    return probe
+}
+
+private fun binder.query_errors(node: expression, operand: expression): string {
+    val probe = this.query_binder()
     discard probe.bind_expression(operand)
     this.program.propagate_errors()
     return node.truth(!probe.effects.may_throw && !probe.effects.indirect_call)

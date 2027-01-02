@@ -2,10 +2,9 @@ import std.collections
 import std.text
 
 enum reference_kind {
-    none, local, dynamic_address, function_value, invocation, erased_value, slice_value, global_binding, receiver, field, payload, variant, function_call, constructor, intrinsic, host_call
+    none, local, dynamic_address, function_value, invocation, erased_value, slice_value, global_binding, receiver, field, payload, variant, function_call, constructor, intrinsic
 }
 
-class consumed_sequence(val collection: string, val owned: bool)
 
 class local_symbol(val name: string, val value_type: string, val writable: bool) {
     mut var iteration_it = false
@@ -52,7 +51,6 @@ class local_symbol(val name: string, val value_type: string, val writable: bool)
     var array_source: expression? = null
     mut var length_source: length_observation? = null
     mut var mixed_lengths = false
-    var drain: consumed_sequence? = null
     var narrowed_to = ""
     var active_variant: variant_symbol? = null
     var inferred_variant: variant_symbol? = null
@@ -110,6 +108,7 @@ class function_symbol(val declaration: function_declaration) {
     val required_terms = constraint_set()
     mut var frame = frame_kind.ordinary
     mut var frame_operation = ""
+    mut var frame_entry = ""
     mut var element_type = ""
     val producer: bool get() = frame == frame_kind.generator || frame == frame_kind.async_generator
     val body_type: string get() = frame == frame_kind.ordinary ? result_type : (this.producer ? "void" : element_type)
@@ -180,7 +179,7 @@ class function_symbol(val declaration: function_declaration) {
             local.read_only_view = param.borrowed && param.origin == argument_origin.ordinary && !param.writable && !param.by_reference && !fn.moving &&
                 !(param.type_name.read_only && pointer_type(t))
             local.read_only_path = !param.writable && param.origin != argument_origin.writable && !fn.moving
-            if (span_type(t)) local.readonly_span = param.type_name.readonly_elements()
+            if (program.span_type(t)) local.readonly_span = param.type_name.readonly_elements()
             val record = program.record(t)
             val structure = record.has_value && record!!.declaration.kind == record_kind.structure
             local.indirect = param.by_reference || (fn.returns_reference && param.borrowed) ||
@@ -203,6 +202,8 @@ class function_symbol(val declaration: function_declaration) {
 }
 
 class compilation {
+    val catalog = library_catalog()
+    val library_types = hash_map<string, string>()
     var cpp: cpp_environment? = null
     var progress = compile_progress()
     val dynamic_libraries = vector<string>()
@@ -210,12 +211,12 @@ class compilation {
     val architectures = vector<target_architecture>()
     var arm_target: target_architecture? = null
     val instructions = vector<instruction_definition>()
-    val scoped_vectors = hash_map<string, usize>()
     mut var has_frames = false
     mut var uses_native_callbacks = false
     mut var concurrent_entry = false
-    val threaded: bool get() = concurrent_entry || names.contains("std.concurrency.thread.device.current_id")
-    val needs_heap_lock: bool get() = threaded && type_names.contains("std.memory.resource.heap") && !names.contains("std.detail.native.lock_heap")
+    var heap_provider = false
+    val threaded: bool get() = concurrent_entry
+    val needs_heap_lock: bool get() = threaded && heap_provider && !names.contains(this.runtime_symbol("lock_heap"))
     val signatures = vector<callable_signature>()
     val signature_keys = hash_map<string, usize>()
     val globals = vector<local_symbol>()
@@ -286,17 +287,26 @@ class compilation {
         }
         for (definition in input.instructions) this.instructions.push_back(definition)
         this.check_imports(input.sources)
-        for (source in input.sources) if (source.imports_module("std.concurrency.shared")) concurrent_entry = true
+        this.index_library_types(input.types)
         this.declare_predicates(input.predicates)
         this.declare_aliases(input.aliases)
         this.declare_types(input.types)
+        for (decl in input.types) {
+            if (decl.patterns.has_value) this.check_template_parameters(decl.patterns!!)
+            for (method in decl.template_members) if (method.patterns.has_value) this.check_template_parameters(method.patterns!!)
+            for (method in decl.concept_methods) if (method.patterns.has_value) this.check_template_parameters(method.patterns!!)
+        }
+        for (alias in input.aliases) if (alias.patterns.has_value) this.check_template_parameters(alias.patterns!!)
         this.resolve_architectures(input)
         for (decl in input.types) if (decl.contract && decl.patterns.has_value) this.check_variance(decl)
         for (alias in input.aliases) {
             if (!alias.patterns.has_value && alias.target.function_result.has_value) discard this.resolve_signature(alias.source, alias.target)
         }
         for (fn in input.functions) {
+            if (fn.patterns.has_value) this.check_template_parameters(fn.patterns!!)
             if (fn.external && !fn.dynamic_link.has_value && fn.native_library_name.empty()) native_links[fn.linkage] = 1
+            if (fn.library_role("native_policy") == "launch_worker") concurrent_entry = true
+            if (!fn.library_role("heap_operation").empty()) heap_provider = true
         }
         // Publish overloads before resolving parameter types that query a call.
         for (fn in input.functions) if (!this.delayed_parameters(fn)) discard this.declare_function(fn)
@@ -370,7 +380,7 @@ class compilation {
         this.propagate_errors()
         for (record in records) this.check_initializers(record)
         for (item in functions) if (item.declaration.constructor && item.state == binding_state.complete) this.check_constructor(item)
-        progress.phase(54, "ANALYZING", "Checking borrows and allocations")
+        progress.phase(54, "ANALYZING", "Checking storage access and allocations")
         this.check_borrowed_calls()
         for (item in functions) this.check_allocations(item)
         if (polymorphism) {
@@ -433,7 +443,7 @@ class compilation {
             for (field in record.fields) {
                 if (field.declaration.parameter_only) continue
                 if (field.declaration.by_reference || this.member_traits(field.value_type, "move_constructor").references) {
-                    context.report(field.declaration.name, "a class must store values without borrowed fields")
+                    context.report(field.declaration.name, "a value stored in a class cannot contain non-owning reference fields")
                 }
             }
         }
@@ -460,10 +470,11 @@ class compilation {
                 if (!fn.parameters[i].inline_argument && syntax.function_result.has_value && callable(t)) this.check_signature(fn.source, syntax, this.signature(t))
             }
         }
-        symbol.frame_operation = this.frame_operation(fn)
-        if (!symbol.frame_operation.empty()) {
+        symbol.frame_entry = fn.library_role("frame_entry")
+        if (!symbol.frame_entry.empty()) {
+            symbol.frame_operation = fn.library_role("frame_operation")
             symbol.errors.unknown_error = checked_frame_operation(symbol.frame_operation)
-            if (symbol.frame_operation == "async_join" && !fn.parameters.empty()) {
+            if (symbol.frame_operation == "join" && !fn.parameters.empty()) {
                 for (var i: usize = 1; i < fn.parameters.size(); i += 1) {
                     if (symbol.locals[i].value_type != symbol.locals[0].value_type) {
                         fn.source.report(fn.name.span, "when_all requires tasks of the same awaitable type")

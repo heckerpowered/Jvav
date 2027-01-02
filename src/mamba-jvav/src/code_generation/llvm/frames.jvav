@@ -51,7 +51,7 @@ fun llvm_function.emit_frame_start() {
     val clone = this.symbol.producer ? "@.clone." + name : "null"
     val managed = this.program.managed(this.symbol.element_type)
     val cleanup = managed ? "@.cleanup.result." + name : "null"
-    this.out.println("  %handle = call ptr @std.detail.native.frame_start(i32 ", frame_id(this.symbol.frame), ", ptr @.resume.", name + ", ptr " + args + ", ptr " + clone + ", ptr @.drop.args." + name + ", ptr " + cleanup + ")")
+    this.out.println("  %handle = call ptr @", this.program.runtime_symbol("frame_start"), "(i32 ", frame_id(this.symbol.frame), ", ptr @.resume.", name + ", ptr " + args + ", ptr " + clone + ", ptr @.drop.args." + name + ", ptr " + cleanup + ")")
     this.out.println("  ret ptr %handle")
     this.out.println("}")
     if (managed) {
@@ -89,15 +89,15 @@ fun llvm_function.emit_frame_start() {
 private fun llvm_function.frame_value(task: string, t: string, copy: bool): string {
     if (t == "void") return ""
     val managed = this.program.managed(t) ? "true" : "false"
-    val bits = this.instruction("call i64 @std.detail.native.frame_value(ptr " + task + ", i1 " + managed + ")")
+    val bits = this.instruction("call i64 @" + this.program.runtime_symbol("frame_value") + "(ptr " + task + ", i1 " + managed + ")")
     val value = this.unpack_word(bits, t)
     return this.duplicate(t, value, !copy)
 }
 
 fun llvm_function.emit_await(operand: expression, t: string): string {
     val task = this.emit_expression(operand)
-    this.out.println("  call void @std.detail.native.frame_await(ptr ", task, ")")
-    this.out.println("  call void @std.detail.native.async_result(ptr ", task, ", ptr " + this.error_address() + ")")
+    this.out.println("  call void @", this.program.runtime_symbol("frame_await"), "(ptr ", task, ")")
+    this.out.println("  call void @", this.program.runtime_symbol("bootstrap_async_result"), "(ptr ", task, ", ptr " + this.error_address() + ")")
     this.check_error()
     return this.frame_value(task, t, true)
 }
@@ -110,7 +110,7 @@ fun llvm_function.emit_yield(item: expression?) {
         word = this.frame_word(value, this.symbol.element_type)
     }
     this.release_temps(depth, true)
-    val closing = this.instruction("call i32 @std.detail.native.frame_yield(i64 " + word + ")")
+    val closing = this.instruction("call i32 @" + this.program.runtime_symbol("frame_yield") + "(i64 " + word + ")")
     val cleanup = this.label()
     val resume = this.label()
     this.branch(this.instruction("icmp ne i32 " + closing + ", 0"), cleanup, resume)
@@ -123,40 +123,40 @@ fun llvm_function.emit_yield(item: expression?) {
 
 fun llvm_function.emit_frame_operation() {
     val op = this.symbol.frame_operation
-    val target = "@std.detail.native." + op
+    val target = "@" + this.program.runtime_symbol((checked_frame_operation(op) ? "bootstrap_" : "") + this.symbol.frame_entry)
     var value = ""
-    if (op == "async_any" || op == "async_join") {
+    if (op == "race" || op == "join") {
         val tasks = this.save_arguments(false, true)
         value = this.instruction(format("call ptr " + target + "(ptr " + tasks + ", i64 ", this.fn.parameters.size(), ")"))
-    } else if (op == "async_fire_signal" || op == "async_disarm_timer") {
+    } else if (op == "invoke") {
         this.out.println("  call void ", target, "(ptr %arg.0)")
         if (this.fn.parameters[0].owns_argument()) this.drop(this.symbol.locals[0].value_type, "%arg.0")
-    } else if (op == "async_sleep") value = this.instruction("call ptr " + target + "(i64 %arg.0)")
+    } else if (op == "start" && !this.fn.parameters.empty()) value = this.instruction("call ptr " + target + "(i64 %arg.0)")
     else if (checked_frame_operation(op)) {
-        if (op == "coroutine_has_next") value = this.instruction("call i32 " + target + "(ptr %self, ptr " + this.error_address() + ")")
+        if (op == "has_next") value = this.instruction("call i32 " + target + "(ptr %self, ptr " + this.error_address() + ")")
         else this.out.println("  call void ", target, "(ptr %self, ptr " + this.error_address() + ")")
         this.check_error()
         if (this.symbol.frame_result()) {
-            val transfer = op != "async_result" && this.program.managed(this.symbol.result_type)
+            val transfer = this.program.handle_kind(this.fn.owner) != frame_kind.task && this.program.managed(this.symbol.result_type)
             if (transfer) {
-                this.out.println("  call void @std.detail.native.coroutine_begin_transfer(ptr %self)")
+                this.out.println("  call void @", this.program.runtime_symbol("coroutine_begin_transfer"), "(ptr %self)")
                 this.handler = "failed"
             }
-            value = this.frame_value("%self", this.symbol.result_type, op == "async_result" || op == "coroutine_result")
+            value = this.frame_value("%self", this.symbol.result_type, op == "result")
             if (transfer) {
                 this.handler = ""
-                this.out.println("  call void @std.detail.native.coroutine_end_transfer(ptr %self)")
+                this.out.println("  call void @", this.program.runtime_symbol("coroutine_end_transfer"), "(ptr %self)")
                 this.jump("success")
                 this.begin("failed")
                 val error = this.instruction("load i64, ptr " + this.error_address())
                 this.out.println("  store i64 0, ptr " + this.error_address())
-                this.out.println("  call void @std.detail.native.coroutine_end_transfer(ptr %self)")
+                this.out.println("  call void @", this.program.runtime_symbol("coroutine_end_transfer"), "(ptr %self)")
                 this.out.println("  store i64 ", error, ", ptr " + this.error_address())
                 this.out.println("  ret ptr null")
                 this.begin("success")
             }
-        } else if (op == "coroutine_has_next") value = this.instruction("icmp ne i32 " + value + ", 0")
-    } else if (op == "coroutine_close") this.out.println("  call void ", target, "(ptr %self)")
+        } else if (op == "has_next") value = this.instruction("icmp ne i32 " + value + ", 0")
+    } else if (op == "close") this.out.println("  call void ", target, "(ptr %self)")
     else if (this.symbol.result_type == "bool") {
         val status = this.instruction("call i32 " + target + "(ptr %self)")
         value = this.instruction("icmp ne i32 " + status + ", 0")

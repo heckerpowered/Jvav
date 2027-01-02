@@ -54,7 +54,7 @@ fun compilation.type_category(t: string): string {
     if (nominal(t)) return "distinct"
     if (t.starts_with("char")) return "character"
     if (integer_type(t)) return "integer"
-    if (floating_type(t)) return "float"
+    if (floating_type(t) || this.software_float(t)) return "float"
     if (pointer_type(t)) return "pointer"
     if (callable(t)) return "function"
     if (optional_type(t)) return "optional"
@@ -171,9 +171,19 @@ private fun binder.inspect_type(node: expression, t: string, name: string): stri
     val record = this.program.record(t)
     if (range_type(t)) return this.inspect_type(node, range_base(t), name)
     val category = this.program.type_category(t)
+    if (category == "float") {
+        if (name == "bit_width") return node.count(float_width(t) as usize)
+        if (name == "exponent_width") return node.count(exponent_width(t) as usize)
+        if (name == "name" && this.program.software_float(t)) return node.string_value(format("bitfloat(", float_width(t), ", ", exponent_width(t), ")"))
+    }
     if (name == "name" && nominal(t)) return node.string_value(type_parts(t)[2])
     if (name == "name") return node.string_value(integer_spelling(t))
     if (name == "kind") return node.string_value(category)
+    if (name == "variant_name") {
+        if (!record.has_value || record!!.payload_owner.empty()) return node.string_value("")
+        val owner = this.program.record(record!!.payload_owner)!!
+        return node.string_value(owner.variants[record!!.payload_tag].name)
+    }
     if (name == "is_struct") return node.truth(category == "struct")
     if (name == "copy_constructor" || name == "move_constructor" || name == "destructor") {
         if (t == "void") { this.report(node.anchor, "invalid reflection property or operation"); return "<error>" }
@@ -182,7 +192,7 @@ private fun binder.inspect_type(node: expression, t: string, name: string): stri
     if (name == "is_trivially_destructible") return node.truth(this.program.member_traits(t, "destructor").trivial)
     if (name == "contains_reference") return node.truth(this.program.member_traits(t, "copy_constructor").references)
     if (name == "is_unsigned") return node.truth(integer_type(t) && !signed_integer(t))
-    if (name == "is_scalar") return node.truth(nominal(t) || numeric_type(t) || t == "bool" || category == "enum" || pointer_type(t) || callable(t))
+    if (name == "is_scalar") return node.truth(nominal(t) || category == "float" || numeric_type(t) || t == "bool" || category == "enum" || pointer_type(t) || callable(t))
     if (name == "is_distinct") return node.truth(nominal(t))
     if (name == "underlying_type" && nominal(t)) return node.describe(descriptor("type", underlying(t), 0))
     if (name == "is_complete") return node.truth(t != "void")

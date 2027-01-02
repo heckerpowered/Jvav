@@ -8,7 +8,7 @@ fun compilation.check_imports(sources: vector<source_file>) {
     for (file in sources) {
         for (var i: usize = 0; i < file.imports.size(); i += 1) {
             val path = file.imports[i]
-            if (modules.contains(path) || supported_import(path)) continue
+            if (modules.contains(path)) continue
             file.report(file.import_sites[i], "unsupported import '" + path + "'")
         }
     }
@@ -29,6 +29,41 @@ fun compilation.type_name(source: source_file, name: string): string {
     }
     if (!source.scope.empty() && this.names.contains(local + "@" + source.path)) return local
     return name
+}
+
+fun binder.rooted_free_function(name: string, site: token): usize? {
+    val source = this.fn.source
+    if (!name.contains(".")) return this.program.find_function(source, name, site)
+    // An exact namespace path wins even if a visible type has the same name.
+    val hidden = this.program.names.get(name + "@" + source.path)
+    if (hidden.has_value) return hidden
+    val exact = this.program.names.get(name)
+    if (exact.has_value && this.program.functions[exact!!].declaration.owner.empty()) return exact
+    return null
+}
+
+fun binder.rooted_owner(name: string, site: token): string {
+    val source = this.fn.source
+    val qualifier = mixed_scope(name)
+    var owner = qualifier
+    if (!qualifier.contains(".")) {
+        owner = source.qualify(qualifier)
+        if (!this.program.known_type(owner)) {
+            owner = ""
+            for (module in source.imports) {
+                val imported = module + "." + qualifier
+                if (!this.program.known_type(imported)) continue
+                if (!owner.empty() && owner != imported) {
+                    this.report(site, "ambiguous name '" + qualifier + "'")
+                    return "<error>"
+                }
+                owner = imported
+            }
+        }
+    }
+    if (!this.program.known_type(owner)) return ""
+    if (this.program.alias_names.contains(owner)) return this.program.expand_alias(source, site, owner, vector<type_syntax>())
+    return owner
 }
 
 fun compilation.find_function(source: source_file, name: string, site: token? = null): usize? {
@@ -88,11 +123,12 @@ fun compilation.check_native_imports() {
     }
 }
 
-private fun same_signature(left: function_symbol, right: function_symbol): bool {
+fun same_signature(left: function_symbol, right: function_symbol): bool {
     if (left.declaration.operation == "cast" && left.result_type != right.result_type) return false
     if (left.declaration.moving != right.declaration.moving || left.declaration.copying != right.declaration.copying) return false
-    if (left.locals.size() != right.declaration.parameters.size()) return false
-    for (var i: usize = 0; i < left.locals.size(); i += 1) {
+    val count = left.declaration.parameters.size()
+    if (count != right.declaration.parameters.size()) return false
+    for (var i: usize = 0; i < count; i += 1) {
         if (left.locals[i].value_type != right.locals[i].value_type) return false
         val a = left.declaration.parameters[i]
         val b = right.declaration.parameters[i]
@@ -103,6 +139,8 @@ private fun same_signature(left: function_symbol, right: function_symbol): bool 
 }
 
 fun compilation.declare_function(fn: function_declaration): usize {
+    if (fn.extension_contract.has_value && !this.concept_declaration(fn.source, fn.extension_contract!!).has_value)
+        fn.source.report(fn.extension_contract!!.name.span, "expected a concept interface")
     if (fn.extension && fn.extension_type.has_value && !fn.patterns.has_value) fn.owner = this.resolve_type(fn.source, fn.extension_type!!)
     if (fn.extension && !fn.extension_type.has_value) fn.owner = this.type_name(fn.source, fn.owner)
     if (fn.extension && this.alias_names.contains(fn.owner) && !fn.extension_type.has_value) {
@@ -116,7 +154,7 @@ fun compilation.declare_function(fn: function_declaration): usize {
         val owner = this.record(fn.owner)
         if (fn.virtual_method && owner.has_value && !owner!!.declaration.contract) fn.source.report(fn.name.span, "virtual methods cannot declare template parameters")
         if (!fn.operation.empty()) this.operator_templates = true
-        this.template_names[name] = 1
+        this.template_names[fn.lookup_key()] = 1
         this.function_templates.push_back(fn)
         return usize.max_value
     }
@@ -139,14 +177,17 @@ fun compilation.declare_function(fn: function_declaration): usize {
     symbol.declare_signature(this)
     // Keep imported declarations visible to overload resolution without
     // emitting every standard library function into each program.
-    if (fn.source.library_module && !fn.external && !fn.virtual_method && !fn.destructor && !fn.copying && !fn.moving && !fn.test.has_value) {
+    // A lowering can call a runtime definition without a source-level use.
+    // Only ordinary imported functions can wait for overload selection.
+    if (fn.source.library_module && !fn.source.runtime_provider && !fn.external && !fn.virtual_method && !fn.destructor && !fn.copying && !fn.moving && !fn.test.has_value) {
         symbol.lazy_body = true
     }
     // The process wrapper supplies argc and argv before the first user call.
-    if (fn.source.library_module && fn.qualified_name() == "std.system.command_line.capture_arguments") {
+    val hook = fn.library_role("entry_hook")
+    if (hook == "arguments") {
         this.argument_capture = symbol
         symbol.addressed = true
-    } else if (fn.source.library_module && fn.qualified_name() == "std.io.finish_standard_output") {
+    } else if (hook == "cleanup") {
         this.output_finish = symbol
         symbol.addressed = true
     }
@@ -176,7 +217,7 @@ fun compilation.declare_function(fn: function_declaration): usize {
             if (!has_record && !fn.lambda) fn.source.report(fn.name.span, "operator function requires at least one struct or class operand")
             val comparison = fn.operation == "==" || fn.operation == "!=" || fn.operation == "<" || fn.operation == "<=" || fn.operation == ">" || fn.operation == ">=" || fn.operation == "!"
             if (comparison && !symbol.result_type.empty() && symbol.result_type != "bool") fn.source.report(fn.name.span, "a comparison must return bool")
-            if (fn.operation == "<=>" && !symbol.result_type.empty() && symbol.result_type != "std.utility.ordering") fn.source.report(fn.name.span, "operator <=> must return ordering")
+            if (fn.operation == "<=>" && !symbol.result_type.empty() && symbol.result_type != this.library_type("ordering")) fn.source.report(fn.name.span, "operator <=> must return ordering")
             val update = fn.operation == "++" || fn.operation == "--"
             if (symbol.result_type == "void" && !update && fn.operation != "[]=" && !assignment_operator_name(fn.operation))
                 fn.source.report(fn.name.span, "operator requires a non-void result")

@@ -152,7 +152,7 @@ fun binder.check_call_bounds(node: expression, target: function_symbol, args: ve
             this.report(node.anchor, message)
             return
         }
-        var code = library_error_code("check_failure")!!
+        var code = builtin_error_code("check_failure")!!
         if (condition.contract_failure.has_value) {
             val failure = condition.contract_failure!!
             if (failure.binding != reference_kind.variant) continue

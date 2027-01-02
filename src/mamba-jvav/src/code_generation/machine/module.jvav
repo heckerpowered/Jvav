@@ -74,7 +74,7 @@ class machine_module(val program: compilation, val wrap_main: bool, val object_e
             if (entry.frame == frame_kind.task) {
                 functions.println("stack failure 8")
                 functions.println("call task .jvav.main")
-                functions.println("call status std.detail.native.frame_run task failure")
+                functions.println("call status ", program.runtime_symbol("frame_run"), " task failure")
                 this.finish_output()
                 functions.println("load code failure 0 32")
                 this.check_entry_error()
@@ -218,7 +218,7 @@ class machine_function(val module: machine_module, val program: compilation, val
             return
         }
         if (symbol.frame != frame_kind.ordinary) this.emit_frame_start(name)
-        if (program.serialized_heap(fn)) out.println("call _ std.detail.native.lock_heap")
+        if (program.serialized_heap(fn)) out.println("call _ ", program.runtime_symbol("lock_heap"))
         for (var i: usize = 0; i < symbol.captures.size(); i += 1) {
             val item = symbol.captures[i]
             this.store(item.local_slot, this.op("load", format("env ", (i + 4) * 8)))
@@ -235,7 +235,7 @@ class machine_function(val module: machine_module, val program: compilation, val
         }
         this.emit_statement(fn.body)
         this.release_locals(0)
-        if (!current_block.empty() && program.serialized_heap(fn)) out.println("call _ std.detail.native.unlock_heap")
+        if (!current_block.empty() && program.serialized_heap(fn)) out.println("call _ ", program.runtime_symbol("unlock_heap"))
         if (!current_block.empty() && fn.constructor) out.println("return self")
         else if (!current_block.empty()) out.println(symbol.body_type == "void" || symbol.implicit_zero_return() ? "return 0" : "trap")
         out.println("end")

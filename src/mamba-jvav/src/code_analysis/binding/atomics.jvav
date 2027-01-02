@@ -21,16 +21,15 @@ fun binder.check_order(key: string, order: expression, failure: expression?) {
     }
 }
 
-fun binder.atomic_method_order(node: expression, fn: function_declaration, args: vector<expression>) {
-    val name = fn.spelling(fn.name)
+fun binder.atomic_method_order(node: expression, operation: string, args: vector<expression>) {
+    if (operation.empty()) return
     val order = node.arguments_in_order
     if (order.empty()) return
     val last = order[order.size() - 1]
     if (last >= args.size()) return
-    if (name == "load" || name == "test") this.check_order("__atomic_load", args[last], null)
-    if (name == "store" || name == "clear") this.check_order("__atomic_store", args[last], null)
-    if (name == "compare_exchange" && order.size() == 4 && order[2] < args.size()) {
-        this.check_order("__atomic_compare_exchange", args[order[2]], args[last])
+    if (operation == "atomic_load" || operation == "atomic_store") this.check_order("__" + operation, args[last], null)
+    if (operation == "atomic_compare_exchange" && order.size() == 4 && order[2] < args.size()) {
+        this.check_order("__" + operation, args[order[2]], args[last])
     }
 }
 

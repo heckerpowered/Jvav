@@ -1,0 +1,106 @@
+import std.collections
+import std.io.filesystem
+import std.text
+
+// Module files retain manifest order. Extensions wait for the import closure,
+// so their own imports cannot introduce new dependencies.
+class module_sources {
+    val parts = vector<string>()
+    val dependencies = vector<string>()
+    val runtime = vector<string>()
+    val exports = vector<string>()
+    val headers = vector<string>()
+}
+
+class header_search(val prefix: string, val directory: string)
+
+class library_catalog {
+    private val names = hash_map<string, usize>()
+    private val entries = vector<module_sources>()
+    private val roles = hash_map<string, string>()
+    private val headers = vector<header_search>()
+    private val direct = hash_map<string, string>()
+    val imported = hash_set<string>()
+
+    fun role(key: string): string = this.roles.get(key) ?: ""
+
+    fun find(name: string): module_sources? {
+        val i = this.names.get(name)
+        if (!i.has_value) return null
+        return this.entries[i!!]
+    }
+
+    private fun entry(name: string): module_sources {
+        val previous = this.find(name)
+        if (previous.has_value) return previous!!
+        val result = module_sources()
+        this.names[name] = this.entries.size()
+        this.entries.push_back(result)
+        return result
+    }
+
+    private fun read(text: string, target: source_target, profile: bool) {
+        for (row in opcode_fields(text, '\n')) {
+            if (row.empty() || row[0] == '#' || row[0] == '@') continue
+            val fields = opcode_fields(row.trim(), '\t')
+            if (fields.size() != (profile ? 4 : 2)) throw parse_error.invalid
+            if (profile && fields[0] != "*") {
+                val exclude = fields[0].starts_with("!")
+                val flag = exclude ? string(fields[0].slice(1, fields[0].size())) : fields[0]
+                val enabled = target.condition("target." + flag, false)
+                if (!enabled.has_value) throw parse_error.invalid
+                if (enabled!! == exclude) continue
+            }
+            val kind = profile ? fields[1] : "module"
+            val key = profile ? fields[2] : fields[0]
+            val value = profile ? fields[3] : fields[1]
+            if (kind == "role") this.roles[key] = value
+            else if (kind == "direct") this.direct[key] = value
+            else if (kind == "exports") this.entry(key).exports.push_back(value)
+            else for (part in opcode_fields(value, ' ')) {
+                if (part.empty()) throw parse_error.invalid
+                if (kind == "module") this.entry(key).parts.push_back(part)
+                else if (kind == "runtime") this.entry(key).runtime.push_back(part)
+                else if (kind == "requires") this.entry(key).dependencies.push_back(part)
+                else if (kind == "headers") this.headers.push_back(header_search(key, part))
+                else if (kind == "header") this.entry(key).headers.push_back(part)
+                else throw parse_error.invalid
+            }
+        }
+    }
+
+    fun load(config: options, target: source_target): bool {
+        val detail = config.library_path + "/detail/"
+        try {
+            if (path(detail + "modules.tsv").exists()) this.read(file.read_text(detail + "modules.tsv"), target, false)
+            if (path(detail + "bootstrap.tsv").exists()) this.read(file.read_text(detail + "bootstrap.tsv"), target, true)
+            return true
+        } catch {
+            return config.progress.fail("invalid standard library manifest in " + detail)
+        }
+    }
+
+    fun enabled(part: string, supplied: bool): bool {
+        val triggers = this.direct.get(part)
+        if (!triggers.has_value) return true
+        if (supplied) return false
+        for (name in opcode_fields(triggers!!, ' ')) if (this.imported.contains(name)) return true
+        return false
+    }
+
+    fun add_headers(root: string, name: string, files: mut vector<string>) {
+        for (search in this.headers) {
+            if (!name.starts_with(search.prefix)) continue
+            val extra = this.find(name)
+            val suffix = string(name.slice(search.prefix.size(), name.size()))
+            val file_name = module_file(root + "/" + search.directory, suffix)
+            if (!file_name.empty()) files.push_back(file_name)
+            if (extra.has_value) {
+                for (part in extra!!.headers) {
+                    val companion = module_file(root + "/" + search.directory, part)
+                    if (!companion.empty()) files.push_back(companion)
+                }
+            }
+        }
+    }
+}

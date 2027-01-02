@@ -61,7 +61,6 @@ fun expression.input_value(): expression {
     input.writable_result = this.writable_result
     input.arguments_in_order = this.arguments_in_order
     input.direct_call = this.direct_call
-    input.can_fail = this.can_fail
     input.folded = this.folded
     input.checked = this.checked
     input.checked_call = this.checked_call
@@ -91,11 +90,11 @@ fun compilation.conversion_index(input: expression, target: string, explicit_cas
         val from = candidate.locals[0].value_type
         val to = candidate.result_type
         if (from != input.result_type && to != target) continue
-        val rank = conversion_rank(input, input.result_type, from)
+        val rank = this.conversion_rank(input, input.result_type, from)
         if (rank < 0 || (rank != 0 && fn.parameters[0].by_reference)) continue
         if (target.empty()) {
             if (!numeric_type(to) && to != "bool" && !text_type(to)) continue
-        } else if (target != to && conversion_rank(input, to, target) < 0) continue
+        } else if (target != to && this.conversion_rank(input, to, target) < 0) continue
         val score = rank + (target.empty() || to == target ? 0 : 2)
         if (score < minimum) {
             selected = id
@@ -149,4 +148,22 @@ fun binder.cast_call(node: expression, input: expression, id: usize, target: str
     wrapped.result_type = target + "?"
     this.symbol.locals.push_back(local_symbol("", wrapped.result_type, false))
     return node.replace_with(wrapped)
+}
+
+fun binder.convert_bitfloat(node: expression, input: expression, target: string, checked: bool): string {
+    val args = vector<expression>()
+    args.push_back(input)
+    val hints = vector<string>()
+    hints.push_back(target)
+    val name = checked ? "exact" : "convert"
+    val result = checked ? target + "?" : target
+    for (var i: usize = 0; i < this.program.function_templates.size(); i += 1) {
+        val candidate = this.program.function_templates[i]
+        if (!candidate.source.library_module || candidate.source.scope != this.program.catalog.role("binary_float") || candidate.spelling(candidate.name) != name) continue
+        val id = this.program.specialize(i, candidate, args, hints, result)
+        if (!id.has_value) break
+        return node.replace_with(this.selected_call(node.anchor, id!!, null, args))
+    }
+    this.report(node.anchor, "cannot resolve std.math.bitfloat." + name)
+    return "<error>"
 }

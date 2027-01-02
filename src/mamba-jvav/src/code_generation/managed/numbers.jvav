@@ -73,7 +73,7 @@ fun vm_builder.check_range(value: usize, guard: integer_check) {
     val domain = integer_domain(guard.target)
     if (!domain.has_value) throw vm_error.unsupported
     val bounds = domain!!
-    val error = library_error_code("check_failure")!!
+    val error = builtin_error_code("check_failure")!!
     val t = guard.source
     if (guard.lower) this.require_value(this.binary(token_kind.greater_equals, t, value, this.number(t, bounds.low as usize)), error)
     if (guard.upper) this.require_value(this.binary(token_kind.less_equals, t, value, this.number(t, bounds.high as usize)), error)

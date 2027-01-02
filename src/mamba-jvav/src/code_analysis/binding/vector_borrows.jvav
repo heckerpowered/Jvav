@@ -1,7 +1,7 @@
 import std.collections
 import std.text
 
-fun vector_storage_type(t: string): bool = vector_type(t) || t.starts_with("std.collections.vector<")
+fun compilation.vector_storage_type(t: string): bool = t.ends_with(">") && this.type_role(t, "storage_model") == "contiguous"
 
 // A handle assignment can change which vector a variable names. Element
 // references keep the old storage identity even when a handle is rebound.
@@ -36,7 +36,7 @@ fun binder.assign_vector(slot: usize, input: expression, conditional: bool) {
     if (this.inactive || this.probing) return
     val local = this.symbol.locals[this.access_slot(slot)]
     val previous = conditional ? this.vector_owners(slot) : null
-    if (input.binding == reference_kind.local && vector_storage_type(input.result_type)) {
+    if (input.binding == reference_kind.local && this.program.vector_storage_type(input.result_type)) {
         local.vector_storage = snapshot_elements(this.vector_owners(input.symbol), previous)
     } else local.vector_storage = element_loan(vector_storage(null), 0, previous)
 }
@@ -71,6 +71,15 @@ fun expression.stale_element(): bool {
 fun binder.apply_vector_effects(node: expression, target: function_symbol, args: vector<expression>) {
     if (this.inactive || this.probing) return
     val fn = target.declaration
+    val call = node.form
+    if (fn.has_receiver && call is expression_form.call && this.program.vector_storage_type(fn.owner)) {
+        val callee = call.callee.form
+        val operation = fn.library_role("storage_operation")
+        if (callee is expression_form.member && (operation == "reserve" || operation == "clear" || operation == "pop_back" ||
+            operation == "append" || operation == "insert" || operation == "remove_at" || operation == "swap_remove")) {
+            this.mutate_vector(callee.receiver)
+        }
+    }
     for (var i: usize = 0; i < node.arguments_in_order.size() && i < fn.parameters.size(); i += 1) {
         val pos = node.arguments_in_order[i]
         if (pos >= args.size()) continue
@@ -78,7 +87,7 @@ fun binder.apply_vector_effects(node: expression, target: function_symbol, args:
         if ((actual.pass_address || actual.reference_arg) && actual.stale_element()) {
             this.report(actual.anchor, "the element reference may be invalidated before the call")
         }
-        if (!vector_storage_type(actual.result_type) || actual.binding != reference_kind.local) continue
+        if (!this.program.vector_storage_type(actual.result_type) || actual.binding != reference_kind.local) continue
         if (target.state == binding_state.declared && fn.parameters[i].writable && !fn.external) this.program.bind_body(target)
         if (target.locals[i].resizes_vector) this.mutate_vector(actual)
         if (fn.returns_reference && fn.parameters[i].by_reference) this.borrow_element(node, actual)

@@ -2,7 +2,7 @@ import std.collections
 import std.text
 
 private fun binder.overloaded_argument(node: expression): usize? {
-    if (node.bound || node.form !is expression_form.name) return null
+    if (node.bound || node.contextual_enum || node.form !is expression_form.name) return null
     val name = this.fn.spelling(node.anchor)
     val first = this.program.find_function(this.fn.source, name)
     if (!first.has_value || !this.program.functions[first!!].overload.has_value || this.value_receiver(name)) return null
@@ -15,12 +15,12 @@ fun binder.contextual(node: expression): bool {
     val form = node.form
     if (form is expression_form.output) return !form.annotation.has_value
     if (form is expression_form.closure || form is expression_form.array_literal) return true
-    if (form is expression_form.name) return this.overloaded_argument(node).has_value
+    if (form is expression_form.name) return node.contextual_enum || this.overloaded_argument(node).has_value
     if (form !is expression_form.call) return false
     val callee = form.callee
     if (!callee.type_arguments.empty()) return false
     val name = this.fn.spelling(callee.anchor)
-    if (this.program.type_templates.contains(name) || name == "vector") return true
+    if (this.program.type_templates.contains(this.program.type_name(this.fn.source, name))) return true
     for (fn in this.program.function_templates) {
         if (fn.spelling(fn.name) != name) continue
         for (arg in form.arguments) if (!this.contextual(arg)) return false
@@ -31,7 +31,7 @@ fun binder.contextual(node: expression): bool {
 
 fun binder.bind_arguments(first: usize, args: vector<expression>) {
     val origin = this.program.functions[first]
-    if (!origin.overload.has_value) {
+    if (!this.next_overload(first, origin).has_value) {
         val order = origin.order(args)
         for (var i: usize = 0; i < order.indices.size(); i += 1) {
             val pos = order.indices[i]
@@ -62,6 +62,10 @@ fun binder.bind_arguments(first: usize, args: vector<expression>) {
                 for (var j: usize = 0; j < order.indices.size(); j += 1) {
                     if (order.indices[j] != i) continue
                     val t = candidate.locals[j].value_type
+                    if (arg.contextual_enum) {
+                        val record = this.program.record(optional_payload(t))
+                        if (!record.has_value || record!!.has_payload || !record!!.variant(this.fn.spelling(arg.anchor)).has_value) continue
+                    }
                     if (overloaded.has_value) {
                         val expected = optional_payload(t)
                         if (!callable(expected)) continue
@@ -75,7 +79,8 @@ fun binder.bind_arguments(first: usize, args: vector<expression>) {
                     best = cost
                 }
             }
-            index = candidate.overload
+            index = this.next_overload(first, candidate)
+            if (best != 2147483647 && index.has_value && this.program.functions[index!!].declaration.owner != candidate.declaration.owner) break
         }
         arg.expected_type = hint
         discard this.bind_expression(arg)
@@ -128,8 +133,8 @@ fun deduction.hint(program: mut compilation, pattern: type_syntax): string {
         for (var i: usize = 0; i < this.header.names.size(); i += 1) {
             if (this.header.names[i] != name) continue
             t = this.values[i]
-            if (t.empty() && i < this.header.value_types.size() && this.header.value_types[i].has_value) {
-                val constraint = this.header.value_types[i]!!
+            if (t.empty() && this.header.has_constraint(i)) {
+                val constraint = this.header.annotations[i]!!
                 if (constraint.function_result.has_value) t = this.hint(program, constraint)
             }
             if (t.empty()) return ""
@@ -167,7 +172,7 @@ private fun deduction.deduces_callable(pattern: type_syntax): bool {
 fun binder.template_context(fn: function_declaration, args: vector<expression>, supplied: vector<string>, expected: string, receiver: string = "") {
     val inference = deduction(fn.patterns!!)
     inference.initialize(supplied)
-    val critical = fn.source.scope == "std.concurrency.sync" && fn.has_receiver && fn.spelling(fn.name) == "with_lock"
+    val critical = fn.has_receiver && fn.library_role("handle_policy") == "critical_section"
     if (critical && args.size() == 1 && args[0].form !is expression_form.closure) {
         this.report(args[0].anchor, "a closure requires an ordinary runtime expression")
     }
@@ -207,7 +212,10 @@ fun binder.static_template_owner(receiver: expression, name: string, types: vect
     if (receiver.form !is expression_form.name || !receiver.type_arguments.empty() || !receiver.substitution.empty()) return ""
     val label = this.fn.spelling(receiver.anchor)
     if (this.value_receiver(label)) return ""
-    val owner = this.program.type_name(this.fn.source, label)
+    return this.infer_static_owner(receiver.anchor, this.program.type_name(this.fn.source, label), name, types, args, method_types)
+}
+
+fun binder.infer_static_owner(site: token, owner: string, name: string, types: vector<type_syntax>, args: vector<expression>, method_types: mut vector<type_syntax>): string {
     val index = this.program.type_templates.get(owner)
     if (!index.has_value) return ""
     val decl = this.program.record_templates[index!!]
@@ -234,9 +242,9 @@ fun binder.static_template_owner(receiver: expression, name: string, types: vect
             } else if (!this.contextual(args[p]) && !inference.match_type(this.program, param.type_name, this.bind_expression(args[p]))) viable = false
         }
         if (!viable || !inference.complete(this.program)) continue
-        val result = this.program.instantiate_record(this.fn.source, receiver.anchor, owner, inference.values)
+        val result = this.program.instantiate_record(this.fn.source, site, owner, inference.values)
         if (!selected.empty() && selected != result) {
-            this.report(receiver.anchor, "ambiguous template arguments for '" + owner + "'")
+            this.report(site, "ambiguous template arguments for '" + owner + "'")
             return "<error>"
         }
         selected = result
@@ -253,15 +261,14 @@ fun binder.has_constructor_shape(first: usize, args: vector<expression>): bool {
     return false
 }
 
-// An overload in a derived type does not hide a viable base overload.
-// Look at labels and arity before giving contextual arguments a type.
+// Interface requirements can also be inherited through non-class parents.
 fun binder.instance_method(t: string, name: string, args: vector<expression>, depth: int): usize? {
     if (depth >= 64) return null
     val first = this.program.find_function(this.fn.source, t + "." + name)
     var index = first
     while (index.has_value) {
         val fn = this.program.functions[index!!]
-        if (!fn.declaration.is_static && fn.rank(this.program, args) >= 0) return index
+        if (!fn.declaration.is_static && fn.rank(this.program, args) >= 0) return first
         index = fn.overload
     }
     if (!this.program.polymorphism) return null

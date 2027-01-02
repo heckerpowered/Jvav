@@ -1,4 +1,4 @@
-struct Packed<N: int> {
+struct Packed<val N: int> {
     var raw: ubitint(N * 2) = 0
     var low: ubitint(N) at raw[0]
     var high: ubitint(N) at raw[N]

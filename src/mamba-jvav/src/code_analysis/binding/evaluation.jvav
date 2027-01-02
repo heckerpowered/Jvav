@@ -116,6 +116,24 @@ class constant_frame(val program: compilation, val budget: constant_budget, val 
         return null
     }
 
+    private fun compare_optional(site: token, t: string, left: expression, right: expression): expression? {
+        if (!optional_type(t)) return this.fold(site, expression_form.binary(left, right), "bool")
+        var a: expression? = left
+        var b: expression? = right
+        val lhs = left.form
+        val rhs = right.form
+        if (left.result_type == t) {
+            if (lhs !is expression_form.constant_optional) return null
+            a = lhs.payload
+        }
+        if (right.result_type == t) {
+            if (rhs !is expression_form.constant_optional) return null
+            b = rhs.payload
+        }
+        if (!a.has_value || !b.has_value) return boolean_value(site, (a.has_value == b.has_value) == (site.kind == token_kind.double_equals))
+        return this.compare_optional(site, optional_element(t), a!!, b!!)
+    }
+
     private fun fold(site: token, form: expression_form, t: string): expression? {
         val value = expression(site, form)
         value.result_type = t
@@ -160,10 +178,7 @@ class constant_frame(val program: compilation, val budget: constant_budget, val 
             val last = ordered ? second!!.constant : arg!!.constant
             if (first > last || !data.boundary(first) || !data.boundary(last)) return null
             value.text = string(text.slice(data.offsets[first], data.offsets[last]))
-        } else if (key == "starts_with") value.constant = text.starts_with(arg!!.text) ? 1 : 0
-        else if (key == "ends_with") value.constant = text.ends_with(arg!!.text) ? 1 : 0
-        else if (key == "contains") value.constant = text.contains(arg!!.text) ? 1 : 0
-        else return null
+        } else return null
         return value
     }
 
@@ -437,6 +452,8 @@ class constant_frame(val program: compilation, val budget: constant_budget, val 
             if ((op == token_kind.double_ampersand && left!!.constant == 0) || (op == token_kind.double_pipe && left!!.constant != 0)) return left
             val right = this.evaluate(form.right)
             if (!right.has_value) return null
+            if (optional_type(form.left.result_type) || optional_type(form.right.result_type))
+                return this.compare_optional(node.anchor, comparison_optional(form.left.result_type, form.right.result_type), left!!, right!!)
             return this.fold(node.anchor, expression_form.binary(left!!, right!!), node.constant_type())
         }
         if (form is expression_form.conditional) {
@@ -516,7 +533,7 @@ class constant_frame(val program: compilation, val budget: constant_budget, val 
         }
         if (form is statement_form.variable) {
             if (node.alias) return constant_flow.unknown
-            // Destructuring a place borrows it for the projections. A local
+            // Destructuring a place keeps it accessible to the projections. A local
             // is already in the frame, but a field needs an address to alias.
             val source = form.initializer
             if (node.pattern.has_value && source.is_location() && !source.transfers_value() && source.binding != reference_kind.local) return constant_flow.unknown

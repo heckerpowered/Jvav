@@ -99,17 +99,26 @@ private fun binder.c_bytes(value: expression, count: expression, writing: bool):
 
 fun binder.checked_header_call(fn: function_declaration, args: vector<expression>): bool {
     if (fn.source.scope != "C" || this.fn.source.c_headers.empty()) return false
-    val name = fn.linkage
-    var trusted = false
-    for (prototype in fn.source.checked_prototypes) if (prototype == name) trusted = true
-    if (!trusted) return false
-    if (name == "printf") return this.check_printf(args)
-    if (name == "puts" || name == "strlen") return args.size() == 1 && c_literal(args[0])
-    if (name == "strcmp") return args.size() == 2 && c_literal(args[0]) && c_literal(args[1])
-    if (name == "mach_timebase_info") return args.size() == 1 && this.c_output(args[0])
-    if (name == "clock_gettime" || name == "clock_getres") return args.size() == 2 && this.c_output(args[1])
-    if (name == "time") return args.size() == 1 && (this.c_pointer(args[0]).converted_from == "null" || this.c_output(args[0]))
-    if (name == "gettimeofday") return args.size() == 2 && this.c_output(args[0]) && this.c_pointer(args[1]).converted_from == "null"
-    if (name == "read" || name == "write") return args.size() == 3 && this.c_bytes(args[1], args[2], name == "read")
+    for (prototype in fn.source.checked_prototypes) {
+        if (prototype.name != fn.linkage) continue
+        val checks = opcode_fields(prototype.checks, ' ')
+        if (checks.size() != fn.parameters.size() || args.size() < checks.size()) return false
+        for (var i: usize = 0; i < checks.size(); i += 1) {
+            val check = checks[i]
+            val arg = args[i]
+            if (check == "value") continue
+            if (check == "literal" && c_literal(arg)) continue
+            if (check == "format" && i == 0 && checks.size() == 1) return this.check_printf(args)
+            if ((check == "output" || check == "optional_output") && this.c_output(arg)) continue
+            if ((check == "null_pointer" || check == "optional_output") && this.c_pointer(arg).converted_from == "null") continue
+            if ((check == "writable_bytes" || check == "readable_bytes") && i + 1 < checks.size() && checks[i + 1] == "count") {
+                if (!this.c_bytes(arg, args[i + 1], check == "writable_bytes")) return false
+                i += 1
+                continue
+            }
+            return false
+        }
+        return checks.size() == args.size()
+    }
     return false
 }

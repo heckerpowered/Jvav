@@ -3,6 +3,7 @@
 class proof_goal(val site: token, val message: string, val condition: expression?, val previous: proof_goal?, val range_target: string = "", val guard: integer_check? = null) {
     mut var input: proof_value? = null
     mut var observed = false
+    mut var informational = false
     mut var failed = false
 
     fun record_range(value: proof_value) {
@@ -24,6 +25,7 @@ class proof_exit(val value: proof_value, val facts: proof_fact?, val earlier: pr
 class proof_query(val program: compilation, val goals: proof_goal?) {
     mut var remaining = 8192
     mut var checks_ranges = false
+    mut var answering = false
 
     fun at(site: token): proof_goal? {
         var cursor = goals
@@ -183,7 +185,7 @@ class proof_state(val run: proof_execution) {
     fun finish(site: token, value: proof_value) {
         val result = proof_convert(value, run.symbol.body_type)
         run.exits = proof_exit(result, facts, run.exits)
-        if (run.depth != 0 || run.rejected || run.fn.postconditions.empty()) return
+        if (run.depth != 0 || run.query.answering || run.rejected || run.fn.postconditions.empty()) return
         val scope = this.fork()
         scope.locals = run.inputs
         scope.write(run.fn.parameters.size(), result)
@@ -205,6 +207,11 @@ fun binder.prove_contracts() {
         if (!pending!!.range_target.empty()) { query.checks_ranges = true; break }
         pending = pending!!.previous
     }
+    val run = this.execute_proof(query)
+    this.check_goals(query, run)
+}
+
+fun binder.execute_proof(query: proof_query): proof_execution {
     val run = proof_execution(query, this.symbol, 0)
     val state = proof_state(run)
     for (var i: usize = 0; i < this.fn.parameters.size(); i += 1) {
@@ -216,6 +223,10 @@ fun binder.prove_contracts() {
         if (test.bound && !this.fn.access_condition(test).has_value) state.assume(test, true)
     }
     if (state.execute(this.fn.body)) state.finish(this.fn.name, proof_domain(this.symbol.body_type))
+    return run
+}
+
+private fun binder.check_goals(query: proof_query, run: proof_execution) {
     if ((run.incomplete || query.remaining <= 0) && !run.rejected) {
         for (post in this.fn.postconditions) {
             if (!post.bound || this.fn.access_condition(post).has_value) continue

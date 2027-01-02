@@ -198,9 +198,9 @@ fun compilation.check_type_predicates(record: record_symbol) {
     val header = pattern.patterns!!
     val mapping = deduction(header)
     mapping.initialize(record.type_arguments)
-    for (var i: usize = 0; i < header.value_types.size() && i < mapping.values.size(); i += 1) {
-        val syntax = header.value_types[i]
-        if (!syntax.has_value) continue
+    for (var i: usize = 0; i < header.annotations.size() && i < mapping.values.size(); i += 1) {
+        if (!header.has_constraint(i)) continue
+        val syntax = header.annotations[i]
         val name = pattern.spelling(syntax!!.name)
         val predicate = this.predicate(pattern.source, name)
         if (!predicate.has_value) continue

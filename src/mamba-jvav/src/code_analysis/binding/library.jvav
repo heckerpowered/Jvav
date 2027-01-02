@@ -1,0 +1,38 @@
+import std.collections
+
+// The module loader authenticates the provider, independent of its namespace.
+// Consult the declaring source even when binding a template in another file.
+fun library_attribute(group: annotation_group?, key: string): string {
+    if (!group.has_value || !group!!.source.library_module) return ""
+    for (use in group!!.items) if (use.name == key) return use.attribute_value(group!!.source, "")
+    return ""
+}
+
+fun function_declaration.library_role(key: string): string = library_attribute(this.attributes, key)
+fun type_declaration.library_role(key: string): string = library_attribute(this.attributes, key)
+
+fun compilation.index_library_types(types: vector<type_declaration>) {
+    for (decl in types) {
+        if (!decl.source.library_module || !decl.attributes.has_value) continue
+        if (decl.library_role("native_policy") == "concurrent_entry") this.concurrent_entry = true
+        for (use in decl.attributes!!.items) {
+            if (use.name != "library_type" && use.name != "frame_type" && use.name != "storage_model") continue
+            val role = use.attribute_value(decl.source, "")
+            if (role.empty()) continue
+            val name = decl.qualified_name()
+            val prior = this.library_types.get(role)
+            // Several records may implement one layout. A synthesized type
+            // requires a unique declaration, never the first matching one.
+            this.library_types[role] = prior.has_value && prior!! != name ? "" : name
+        }
+    }
+}
+
+fun compilation.runtime_symbol(entry: string): string = this.catalog.role("runtime") + "." + entry
+
+fun compilation.library_type(role: string): string = this.library_types.get(role) ?: ""
+
+fun compilation.type_role(t: string, key: string): string {
+    val record = this.record(t)
+    return record.has_value ? record!!.declaration.library_role(key) : ""
+}

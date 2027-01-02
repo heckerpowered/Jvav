@@ -16,7 +16,7 @@ fun function_declaration.symbol_attributes(): symbol_attributes? {
 
 fun annotation_use.native_name(): bool = this.name == "keep" || this.name == "section" || this.name == "export"
 
-private fun annotation_use.attribute_value(source: source_file, subject: string): string {
+fun annotation_use.attribute_value(source: source_file, subject: string): string {
     if (this.name == "export" && this.arguments.empty()) return subject
     if (this.arguments.size() != 1) return ""
     val arg = this.arguments[0]

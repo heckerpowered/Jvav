@@ -1,0 +1,18 @@
+enum kind { camera, can }
+enum mode { camera, manual }
+
+fun default_kind(): kind = .camera
+fun pass(k: kind?): kind? = k
+fun choose(k: kind): int = k == .camera ? 1 : 2
+fun choose(m: mode): int = m == .manual ? 3 : 4
+
+fun main(): int {
+    var k: kind = .camera
+    if (k != default_kind()) return 1
+    k = .can
+    if (pass(.can) != k) return 2
+    if (choose(.manual) != 3) return 3
+    if (choose(k: .camera) != 1) return 4
+    if (choose(mode.camera) != 4) return 5
+    return 0
+}

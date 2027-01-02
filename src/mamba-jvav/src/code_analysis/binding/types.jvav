@@ -4,15 +4,8 @@ import std.text
 
 // Type keys are canonical spellings. Only the resolver builds compound keys.
 // The empty key denotes a pending inference and <error> suppresses cascades.
-fun supported_import(name: string): bool {
-    if (name == "std.intrinsic.jvm" || name == "std.intrinsic.msil") return true
-    if (name == "std.intrinsic.aarch64" || name == "std.intrinsic.x86_64") return true
-    return name == "std.runtime" || name == "std.memory.allocator" || name == "std.memory.buffer" || name == "std.memory" || name == "std.collections" || name == "std.io" || name == "std.text" || name == "std.text.ascii" ||
-        name == "std.testing" || name == "std.io.filesystem" || name == "std.system" || name == "std.system.command_line" ||
-        name == "std.system.process" || name == "std.utility.uuid"
-}
-
 fun source_file.imports_module(name: string): bool {
+    if (name.empty()) return false
     if (this.scope == name) return true
     for (item in this.imports) if (item == name) return true
     return false
@@ -24,14 +17,19 @@ fun optional_type(t: string): bool = t.ends_with("?")
 fun nullable_value(t: string): bool = pointer_type(t) || callable(t)
 fun optional_payload(t: string): string = optional_type(t) ? optional_element(t) : t
 fun optional_element(t: string): string = string(t.slice(0, t.size() - 1))
-fun vector_type(t: string): bool = t.starts_with("vector<") && t.ends_with(">")
-fun vector_element(t: string): string = string(t.slice(7, t.size() - 1))
+
+// When T is itself optional, the shallower operand supplies a present T.
+fun comparison_optional(a: string, b: string): string {
+    if (!optional_type(a) || (optional_type(b) && optional_element(b) == a)) return b
+    return a
+}
 
 fun canonical_type(name: string): string {
     if (name == "usize" || name == "uintptr") return "uint64"
     if (name == "isize" || name == "intptr") return "int64"
     if (name == "int32") return "int"
     if (name == "char") return "char8"
+    if (name == "never") return "void"
     return name
 }
 
@@ -117,11 +115,6 @@ fun compilation.record(name: string): record_symbol? {
     return this.records[index!!]
 }
 
-fun compilation.default_allocator(t: string): string {
-    if (this.type_templates.contains("std.memory.allocator.allocator")) return "std.memory.allocator.allocator<" + t + ">"
-    return "allocator<" + t + ">"
-}
-
 fun compilation.type_key(source: source_file, site: token, arguments: vector<type_syntax>, substitution: string = "", usage: type_syntax? = null): string {
     val spelling = substitution.empty() ? string(site.text(source.text)) : substitution
     var name = this.type_name(source, canonical_type(spelling))
@@ -132,11 +125,6 @@ fun compilation.type_key(source: source_file, site: token, arguments: vector<typ
         if (!instance.template_name.empty()) name = instance.template_name
     }
     if (this.alias_names.contains(name)) return this.expand_alias(source, site, name, arguments, usage)
-    if (name == "std.collections.hash_map" && arguments.size() == 2) {
-        val key = this.resolve_type(source, arguments[0])
-        val value = this.resolve_type(source, arguments[1])
-        if (key == "string" && value == "uint64") return "hash_map<string,uint64>"
-    }
     if (this.type_templates.contains(name)) return this.instantiate_type(source, site, name, arguments)
     if (arguments.empty()) {
         if (name == "object") { this.uses_object = true; return name }
@@ -145,32 +133,6 @@ fun compilation.type_key(source: source_file, site: token, arguments: vector<typ
             val type_decl = this.records[this.type_names[name]].declaration
             if (type_decl.hidden && type_decl.source.path != source.path) source.report(site.span, "private type '" + name + "'")
             return name
-        }
-        if ((name == "path" || name == "file_info" || name == "output_file") && source.imports_module("std.io.filesystem")) return name
-        if (name == "string_buffer" && source.imports_module("std.io")) return name
-        if ((name == "command" || name == "process_result") && source.imports_module("std.system.process")) return name
-    }
-    if (name == "allocator" && arguments.size() == 1 &&
-        (source.imports_module("std.memory.allocator") || source.imports_module("std.memory"))) {
-        if (this.type_templates.contains("std.memory.allocator.allocator")) return this.instantiate_type(source, site, "std.memory.allocator.allocator", arguments)
-        val element = this.resolve_type(source, arguments[0])
-        if (element != "void" && element != "<error>") return "allocator<" + element + ">"
-    }
-    if (source.imports_module("std.collections")) {
-        if (name == "vector" && (arguments.size() == 1 || arguments.size() == 2)) {
-            val t = this.resolve_type(source, arguments[0])
-            if (arguments.size() == 2) {
-                val allocator = this.resolve_type(source, arguments[1])
-                if (allocator != this.default_allocator(t) && this.type_templates.contains("std.collections.vector")) {
-                    return this.instantiate_type(source, site, "std.collections.vector", arguments)
-                }
-            }
-            if (t != "void" && t != "<error>") return "vector<" + t + ">"
-        }
-        if (name == "hash_map" && arguments.size() == 2) {
-            val key = this.resolve_type(source, arguments[0])
-            val value = this.resolve_type(source, arguments[1])
-            if (key == "string" && value == "uint64") return "hash_map<string,uint64>"
         }
     }
     if (arguments.empty() && spelling.contains(".")) {

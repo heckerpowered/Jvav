@@ -1,0 +1,2 @@
+class file { fun read(): int = 42 }
+fun main(): int = ::file.read()

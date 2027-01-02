@@ -94,8 +94,8 @@ fun parser.function(owner: string, hidden: bool, external: bool = false, constru
     }
     val patterns = this.template_parameters(start, true)
     if (owner.empty() && !receiver.empty() && !extension_type.has_value) {
-        for (label in patterns.names) {
-            if (label == receiver_site.text(this.input.source.text)) extension_type = type_syntax(receiver_site)
+        for (var i: usize = 0; i < patterns.names.size(); i += 1) {
+            if (!patterns.is_value_parameter(i) && patterns.names[i] == receiver_site.text(this.input.source.text)) extension_type = type_syntax(receiver_site)
         }
     }
     discard this.expect(token_kind.open_parenthesis, "expected '(' after the function name")
@@ -116,7 +116,8 @@ fun parser.function(owner: string, hidden: bool, external: bool = false, constru
         val required = this.accept(token_kind.constexpr_keyword)
         if (required && external) this.fail("an external parameter cannot be constexpr")
         val mut_ref = this.accept(token_kind.mut_keyword)
-        val by_ref = this.accept_word("ref")
+        // A parameter named ref (for example CFRelease(ref: void*)) has no modifier.
+        val by_ref = this.next_kind() == token_kind.identifier && this.accept_word("ref")
         if (mut_ref && !by_ref) this.fail("expected 'ref' after 'mut'")
         val move_argument = this.word("move") && this.next_kind() == token_kind.identifier
         if (required && move_argument) this.fail("a constexpr parameter cannot be moved")
@@ -128,6 +129,10 @@ fun parser.function(owner: string, hidden: bool, external: bool = false, constru
             discard this.take()
             if (constructing) moving = true
         }
+        // An eager argument still binds to a deferred parameter. Explicit
+        // deferred calls require a separate producer at the call site.
+        val deferred = this.word("defer") && this.next_kind() == token_kind.identifier
+        if (deferred) discard this.take()
         val param = this.expect(token_kind.identifier, "expected a parameter name")
         for (label in patterns.names) if (label == param.text(this.input.source.text)) this.input.source.report(param.span, "the name '" + label + "' already belongs to a template parameter")
         val typed = this.accept(token_kind.colon)
@@ -149,22 +154,31 @@ fun parser.function(owner: string, hidden: bool, external: bool = false, constru
         item.by_reference = by_ref
         item.inline_argument = inline_argument
         item.moving = move_argument
+        item.deferred = deferred
         item.borrowed = borrowed || moving || t.read_only
         if (!constructing && !by_ref && !writable && !explicit_value && !item.borrowed && !move_argument && !inline_argument &&
             t.suffix.empty() && !t.optional && t.arguments.empty() && !t.function_result.has_value && !t.query.has_value && !t.width.has_value) {
             val type_name = (t.inferred ? "$" : "") + string(t.name.text(this.input.source.text))
-            for (pattern in patterns.names) if (type_name == pattern && !primitive(canonical_type(pattern))) item.forwards = true
+            for (var i: usize = 0; i < patterns.names.size(); i += 1) {
+                if (!patterns.is_value_parameter(i) && type_name == patterns.names[i] && !primitive(canonical_type(type_name))) item.forwards = true
+            }
         }
         if (this.accept(token_kind.ellipsis)) {
             if (!patterns.has_pack) this.fail("expected a template parameter pack")
             pack_name = string(param.text(this.input.source.text))
             pack_start = parameters.size()
-            if (!t.substitution.starts_with("$pack")) parameters.push_back(item)
+            val wrapped = t.arguments.size() == 1 && t.arguments[0].substitution.starts_with("$pack")
+            val pack = wrapped ? t.arguments[0].substitution : t.substitution
+            if (!pack.starts_with("$pack")) parameters.push_back(item)
             else {
-                val parts = type_parts(t.substitution)
+                val parts = type_parts(pack)
                 for (var j: usize = 1; j < parts.size(); j += 1) {
                     val syntax = type_syntax(t.name)
-                    syntax.substitution = parts[j]
+                    if (wrapped) {
+                        val inner = type_syntax(t.arguments[0].name)
+                        inner.substitution = parts[j]
+                        syntax.arguments.push_back(inner)
+                    } else syntax.substitution = parts[j]
                     val element = parameter(param, syntax, null, writable)
                     element.requires_constant = required
                     element.expanded_name = format(pack_name, ".", j)
@@ -197,6 +211,7 @@ fun parser.function(owner: string, hidden: bool, external: bool = false, constru
             returns_reference = this.accept_word("ref")
             if (writable_result && !returns_reference) this.fail("expected 'ref' after 'mut'")
             result = this.parse_type("expected a return type")
+            if (result!!.name.text(this.input.source.text) == "never") never_returns = true
         }
     }
     var requirements = vector<requirement>()
@@ -267,7 +282,8 @@ fun parser.function(owner: string, hidden: bool, external: bool = false, constru
         this.input.tokens[this.cursor + 1].text(this.input.source.text) == "default"
     var body = statement(name, statement_form.block(vector<statement>()))
     val comparison = generated && operation == "=="
-    val hashing = generated && operation.empty() && name.text(this.input.source.text) == "hash_code"
+    val hashing = generated && operation.empty() && name.text(this.input.source.text) == this.input.source.library_role("default_hash_member") &&
+        this.input.tokens[this.cursor + 2].kind != token_kind.open_parenthesis
     if (hashing) this.input.source.default_hash_site = name.span
     if (comparison || hashing) {
         discard this.take()
@@ -378,10 +394,11 @@ private fun parser.payload(): field_declaration {
     return field_declaration(name, this.parse_type("expected a payload type"), null, false, false, false)
 }
 
-fun parser.enumeration(output: mut declarations, hidden: bool) {
+fun parser.enumeration(output: mut declarations, hidden: bool, attributes: annotation_group?) {
     discard this.take()
     val name = this.expect(token_kind.identifier, "expected an enum name")
     val decl = type_declaration(this.input.source, name, record_kind.enumeration)
+    decl.attributes = attributes
     decl.hidden = hidden
     val patterns = this.template_parameters(this.cursor - 2)
     if (!patterns.names.empty() && this.instance.empty()) decl.patterns = patterns
@@ -623,6 +640,7 @@ fun parser.record(output: mut declarations, hidden: bool, attributes: annotation
                 val fn = function_declaration(decl.source, site, vector<parameter>(), null, this.block(), false, decl.qualified_name())
                 fn.friends = friends
                 fn.attributes = labels
+                this.record_suppressions(labels, fn.name.span.offset)
                 fn.restricted = restricted
                 fn.destructor = true
                 fn.hidden = hidden
@@ -631,6 +649,7 @@ fun parser.record(output: mut declarations, hidden: bool, attributes: annotation
                 val fn = this.function(decl.qualified_name(), hidden, constructing: true)
                 fn.friends = friends
                 fn.attributes = labels
+                this.record_suppressions(labels, fn.name.span.offset)
                 fn.restricted = restricted
                 fn.explicit_only = explicit_ctor
                 if (!fn.copying && !fn.moving) decl.has_constructor = true
@@ -640,6 +659,7 @@ fun parser.record(output: mut declarations, hidden: bool, attributes: annotation
                 this.require_separator(true)
                 method.friends = friends
                 method.attributes = labels
+                this.record_suppressions(labels, method.name.span.offset)
                 method.restricted = restricted
                 if (decl.contract && decl.patterns.has_value && !method.is_static) decl.interface_methods.push_back(method)
                 if (method.is_static && decl.patterns.has_value) decl.static_methods.push_back(method)
@@ -710,6 +730,7 @@ fun parser.external_declarations(output: mut declarations, attributes: annotatio
         val fn = this.function("", hidden: false, external: true)
         fn.system_abi = system_abi
         fn.attributes = prefix
+        this.record_suppressions(prefix, fn.name.span.offset)
         if (!library.symbol.empty()) fn.linkage = library.symbol
         if (dynamic) this.dynamic_declaration(fn, library.name, optional)
         else fn.native_library_name = library.name
@@ -777,4 +798,29 @@ fun parser.extension_property(hidden: bool): function_declaration {
     getter.extension_type = extension_type
     if (!patterns.names.empty()) getter.patterns = patterns
     return getter
+}
+
+// A group supplies a common receiver for structural extension methods.
+// The override implements the concept requirement without a class vtable.
+fun parser.extension_group(output: mut declarations, hidden: bool) {
+    discard this.take()
+    val receiver = this.parse_type("expected an extension receiver")
+    discard this.expect(token_kind.colon, "expected ':' before the concept interface")
+    val contract = this.parse_type("expected a concept interface")
+    discard this.expect(token_kind.open_brace, "expected an extension body")
+    while (this.kind != token_kind.close_brace) {
+        val attributes = this.annotations()
+        val method = this.function("", hidden)
+        if (!method.overrides || method.extension || method.is_static) this.fail("expected an override in an extension")
+        method.owner = string(receiver.name.text(this.input.source.text))
+        method.attributes = attributes
+        method.extension = true
+        method.extension_type = receiver
+        method.extension_contract = contract
+        method.virtual_method = false
+        method.overrides = false
+        output.functions.push_back(method)
+        this.require_separator(true)
+    }
+    discard this.take()
 }

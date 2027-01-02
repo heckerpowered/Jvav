@@ -138,7 +138,7 @@ class parser(val input: token_stream) {
             }
         }
         if (kind == token_kind.identifier && this.next_kind() == token_kind.open_parenthesis) {
-            return !this.word("typeof") && !this.word("bitint") && !this.word("ubitint")
+            return !this.word("typeof") && !this.word("bitint") && !this.word("ubitint") && !this.word("bitfloat")
         }
         if (kind != token_kind.number && kind != token_kind.identifier) return false
         val op = this.next_kind()
@@ -239,7 +239,17 @@ class parser(val input: token_stream) {
         }
         if (!result.prefix.empty()) result.substitution = result.prefix + name
         else result.substitution = bindings.find(name)
-        if ((name == "bitint" || name == "ubitint") && this.accept(token_kind.open_parenthesis)) {
+        if (name == "bitfloat" && this.accept(token_kind.open_parenthesis)) {
+            result.width = this.parse_expression(1, true)
+            if (this.accept(token_kind.comma)) result.exponent_width = this.parse_expression(1, true)
+            discard this.expect(token_kind.close_parenthesis, "expected ')' after floating-point dimensions")
+            if (this.instance.empty()) {
+                val module = input.source.library_role("binary_float")
+                if (module.empty()) this.fail("missing floating-point provider in the library profile")
+                input.source.rooted_modules.push_back(module)
+                input.source.rooted_sites.push_back(result.name.span)
+            }
+        } else if ((name == "bitint" || name == "ubitint") && this.accept(token_kind.open_parenthesis)) {
             if (this.kind == token_kind.number && this.next_kind() == token_kind.close_parenthesis) {
                 val width = this.take().integer_value
                 if (width == 0 || width > 8388608) this.fail("integer width outside the supported range 1..8388608")
@@ -324,12 +334,12 @@ class parser(val input: token_stream) {
         else {
             input.source.imports.push_back(name)
             input.source.import_sites.push_back(site.span)
-            if (name == "std.intrinsic.jvm" && !input.jvm.has_value) input.jvm = this.load_opcodes("jvm", site)
-            if (name == "std.intrinsic.msil" && !input.msil.has_value) input.msil = this.load_opcodes("msil", site)
+            if (name == input.source.library_role("jvm") && !input.jvm.has_value) input.jvm = this.load_opcodes("jvm", site)
+            if (name == input.source.library_role("msil") && !input.msil.has_value) input.msil = this.load_opcodes("msil", site)
         }
     }
 
-    fun parse_into(output: mut declarations) {
+    fun parse_into(output: mut declarations, imports_only: bool = false) {
         output.sources.push_back(input.source)
         val init = initialization(input.source)
         var imports = true
@@ -362,6 +372,7 @@ class parser(val input: token_stream) {
                     this.require_separator(true)
                     continue
                 }
+                if (imports_only) return
                 imports = false
                 val hidden = this.accept_word("private")
                 if (!hidden) discard this.accept_word("public")
@@ -369,14 +380,16 @@ class parser(val input: token_stream) {
                 else if (this.accept_word("architecture")) this.architecture_declaration(output)
                 else if (this.word("instruction") && this.next_kind() == token_kind.open_parenthesis) output.instructions.push_back(this.instruction_definition())
                 else if (this.word("using") || this.word("distinct")) output.aliases.push_back(this.alias_declaration(hidden))
-                else if (kind == token_kind.enum_keyword) this.enumeration(output, hidden)
+                else if (kind == token_kind.enum_keyword) this.enumeration(output, hidden, attributes)
                 else if (this.word("concept") && this.next_kind() == token_kind.identifier &&
                     input.tokens[cursor + 1].text(input.source.text) != "interface") output.predicates.push_back(this.predicate(hidden))
                 else if (kind == token_kind.struct_keyword || this.word("annotation") || this.word("union") || this.word("pack") || this.word("alignas") || this.word("class") || this.word("concept") || this.word("interface") || this.word("abstract") || this.word("final")) this.record(output, hidden, attributes)
+                else if (this.word("extension") && this.next_kind() == token_kind.identifier) this.extension_group(output, hidden)
                 else if (this.extension_property_prefix()) output.functions.push_back(this.extension_property(hidden))
                 else if (this.starts_function()) {
                     val fn = this.function("", hidden)
                     fn.attributes = attributes
+                    this.record_suppressions(attributes, fn.name.span.offset)
                     if (attributes.has_value) fn.test = attributes!!.test_data
                     output.functions.push_back(fn)
                 }

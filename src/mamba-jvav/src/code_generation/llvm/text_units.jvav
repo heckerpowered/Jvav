@@ -1,13 +1,20 @@
 import std.collections
 import std.io
 
+fun llvm_function.text_view(pointer: string, length: string): string {
+    val view = this.allocate(2)
+    this.write_value(view, "uint64", length)
+    this.write_value(this.field_address(view, 1), "void*", pointer)
+    return view
+}
+
 fun llvm_module.wide_constant(text: string, t: string): string {
     val key = owned_text(t) + text
     val existing = this.wide_strings.get(key)
     if (existing.has_value) return format("@jv.wide.", existing!!)
     val id = this.wide_strings.size()
     this.wide_strings[key] = id
-    val code = this.program.llvm_type(sequence_element(t))
+    val code = this.program.llvm_type(this.program.sequence_element(t))
     val units = decode_units(text, t).units
     this.globals.print("@jv.units.", id, " = private constant [", units.size(), " x " + code + "] [")
     for (var i: usize = 0; i < units.size(); i += 1) {
@@ -19,7 +26,7 @@ fun llvm_module.wide_constant(text: string, t: string): string {
     return format("@jv.wide.", id)
 }
 
-// Byte-oriented runtime operations borrow a descriptor with a scaled length.
+// Byte-oriented runtime operations use a descriptor with a scaled length.
 // The original string and every view exposed to Jvav count code units.
 fun llvm_function.text_scale(n: string, t: string, bytes: bool): string {
     if (narrow_text(t)) return n

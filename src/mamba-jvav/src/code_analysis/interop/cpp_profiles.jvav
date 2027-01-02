@@ -1,0 +1,114 @@
+import std.collections
+import std.text
+
+// Operation groups, scalar preconditions and checked value methods are shared
+// with the native importer. Clang still validates the resulting C++ calls.
+class cpp_method_profile(val group: string, val name: string, val result: string, val action: string) {
+    val parameters = vector<string>()
+    var receiver_guard = ""
+
+    fun accepts(call: cpp_call): bool {
+        if (call.parameters.size() != this.parameters.size()) return false
+        if (call.constructor) return this.action == "construct"
+        if (call.kind == cpp_operation.index) return this.action == "read"
+        if (call.kind == cpp_operation.assign) return this.action == "write"
+        return this.action == "call" && call.name == this.name
+    }
+
+    fun substitute(t: string, element: string): string {
+        if (t == "T") return element
+        return t == "usize" ? "uint64" : t
+    }
+
+    fun apply_to(call: mut cpp_call, element: string) {
+        for (var i: usize = 0; i < this.parameters.size(); i += 1) call.parameters[i] = this.substitute(this.parameters[i], element)
+        if (this.action == "read" || this.action == "write") call.index_member = this.name
+        call.receiver_guard = this.receiver_guard
+        call.result = call.constructor ? call.owner : this.substitute(this.result, element)
+    }
+}
+
+class cpp_value_profile(val owner: string, val name: string, val argument: string, val result: string) {
+    fun matches(call: cpp_call, element: string): bool {
+        if (this.argument == "-") {
+            if (!call.parameters.empty()) return false
+        } else if (this.argument != "T" || call.parameters.size() != 1 || call.parameters[0] != element) return false
+        if (call.constructor) return this.name == "-"
+        return call.kind == cpp_operation.method && call.name == this.name && call.result == (this.result == "T" ? element : this.result)
+    }
+}
+
+class cpp_extension(val header: string, val required: vector<string>, val names: vector<string>) {
+    // The Clang index normally retains only referenced identifiers. An
+    // extension must also see its other declarations before it can bind.
+    fun collect(catalog: mut cpp_catalog) {
+        for (name in this.names) {
+            if (!catalog.used.contains(name)) continue
+            for (entry in this.required) catalog.used[mixed_leaf(entry.replace("::", "."))] = 1
+            return
+        }
+    }
+
+    fun available(catalog: cpp_catalog): bool {
+        for (name in this.required) if (!catalog.paths.contains(name.replace("::", "."))) return false
+        return true
+    }
+}
+
+class cpp_profiles {
+    var subscript_reader = ""
+    val extensions = vector<cpp_extension>()
+    val records = hash_set<string>()
+    val groups = hash_map<string, string>()
+    val methods = vector<cpp_method_profile>()
+    val checked_values = vector<cpp_value_profile>()
+    val requirements = hash_map<string, string>()
+
+    fun read(text: string) {
+        for (line in opcode_fields(text, '\n')) {
+            if (line.empty() || line[0] == '#') continue
+            val row = opcode_fields(line.trim(), '\t')
+            if (row.size() == 2 && row[0] == "subscript") {
+                if (!this.subscript_reader.empty() || !c_identifier(row[1])) throw clang_error.bad_output
+                this.subscript_reader = row[1]
+            } else if (row.size() == 5 && row[0] == "algorithm") this.requirements[row[1] + "/" + row[3]] = row[4]
+            else if (row.size() == 5 && row[0] == "sequence") this.groups[row[1]] = row[4]
+            else if (row.size() == 5 && row[0] == "value") this.checked_values.push_back(cpp_value_profile(row[1], row[2], row[3], row[4]))
+            else if (row.size() == 5 && row[0] == "extension") {
+                if (!c_identifier(row[1])) throw clang_error.bad_output
+                discard this.records.insert(row[2].replace("::", "."))
+                this.extensions.push_back(cpp_extension(row[1], opcode_fields(row[3], ' '), opcode_fields(row[4], ' ')))
+            } else if ((row.size() == 6 || row.size() == 7) && row[0] == "method") {
+                val profile = cpp_method_profile(row[1], row[2], row[4], row[5])
+                if (row.size() == 7) {
+                    if (!c_identifier(row[6])) throw clang_error.bad_output
+                    profile.receiver_guard = row[6]
+                }
+                if (row[3] != "-") {
+                    for (param in opcode_fields(row[3], ' ')) {
+                        val parts = opcode_fields(param, ':')
+                        if (parts.size() != 2) throw clang_error.bad_output
+                        profile.parameters.push_back(parts[1])
+                    }
+                }
+                this.methods.push_back(profile)
+            } else throw clang_error.bad_output
+        }
+    }
+
+    fun bind_sequence(call: mut cpp_call, owner: string, element: string): bool {
+        for (group in opcode_fields(this.groups[owner], ' ')) {
+            for (profile in this.methods) {
+                if (profile.group != group || !profile.accepts(call)) continue
+                profile.apply_to(call, element)
+                return true
+            }
+        }
+        return false
+    }
+
+    fun checked_value(call: cpp_call, owner: string, element: string): bool {
+        for (entry in this.checked_values) if (entry.owner == owner && entry.matches(call, element)) return true
+        return false
+    }
+}

@@ -1,6 +1,22 @@
 import std.collections
 import std.text
 
+private fun vm_builder.compare_optional(op: token_kind, t: string, a_type: string, b_type: string, left: usize, right: usize): usize {
+    if (!optional_type(t)) return this.binary(op, t, left, right)
+    val a = a_type == t ? this.length(left) : this.number("int", 1)
+    val b = b_type == t ? this.length(right) : this.number("int", 1)
+    val result = this.binary(op, "int", a, b)
+    val done = this.code.label()
+    this.code.branch(a, done, false)
+    this.code.branch(b, done, false)
+    val payload = optional_element(t)
+    val x = a_type == t ? this.payload(left, payload) : left
+    val y = b_type == t ? this.payload(right, payload) : right
+    this.code.copy(result, this.compare_optional(op, payload, payload, payload, x, y))
+    this.code.mark(done)
+    return result
+}
+
 private fun vm_builder.read_value(node: expression, t: string): usize {
     if (node.binding == reference_kind.local) {
         val id = this.defaults.has_value ? this.defaults!![node.symbol] : this.slot(node.symbol)
@@ -200,7 +216,7 @@ fun vm_builder.value(node: expression, t: string): usize {
     }
     if (form is expression_form.unwrap) {
         val input = this.evaluate(form.operand)
-        this.require_value(this.length(input), library_error_code("empty_optional")!!)
+        this.require_value(this.length(input), builtin_error_code("empty_optional")!!)
         return this.payload(input, t)
     }
     if (form is expression_form.unary) {
@@ -224,6 +240,11 @@ fun vm_builder.value(node: expression, t: string): usize {
         }
         val left = this.evaluate(form.left)
         val right = this.evaluate(form.right)
+        if (!node.test_null && (optional_type(form.left.result_type) || optional_type(form.right.result_type))) {
+            val lhs = form.left.result_type
+            val rhs = form.right.result_type
+            return this.compare_optional(op, comparison_optional(lhs, rhs), lhs, rhs, left, right)
+        }
         if (this.wasm && pointer_type(form.left.result_type) && (op == token_kind.plus || op == token_kind.minus)) {
             val stride = wasm_bytes_of(this.program, pointed_type(form.left.result_type))
             if (pointer_type(form.right.result_type)) {
@@ -280,7 +301,7 @@ fun vm_builder.evaluate(node: expression): usize {
     var result = this.value(node, actual)
     if (this.wasm && node.yields_address) result = this.read_memory(result, actual)
     while (actual != t && optional_type(actual)) {
-        this.require_value(this.length(result), library_error_code("empty_optional")!!)
+        this.require_value(this.length(result), builtin_error_code("empty_optional")!!)
         actual = optional_element(actual)
         result = this.payload(result, actual)
     }

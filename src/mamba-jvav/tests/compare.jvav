@@ -296,7 +296,7 @@ private fun stages(llvm: comparison, first: string, sdk: string, machine_seed: s
 
 fun main(): int {
     val build = environment.current_directory.parent.parent.parent / "build"
-    val seed = environment.get("MAMBA_REFERENCE") ?: (build / "project").text
+    val seed = environment.get("MAMBA_REFERENCE") ?: (build / "mamba").text
     val first = environment.get("MAMBA_JVAV") ?: (build / "mamba-jvav").text
     val machine_seed = environment.get("MAMBA_MACHINE_SEED") ?: (environment.get("MAMBA_MACHINE_ASSEMBLER") ?: seed)
     val sdk = process.output("/usr/bin/xcrun", "--show-sdk-path")

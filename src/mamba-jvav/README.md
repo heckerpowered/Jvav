@@ -9,12 +9,12 @@ The self-hosted driver defaults to `--progress=compact` on an interactive termin
 ## Bootstrap with LLVM
 
 Start in the repository root with a [local toolchain](../../CONTRIBUTING.md#build-from-source)
-built with LLVM enabled. Stage 0 is `build/project`. It evaluates this project's
+built with LLVM enabled. Stage 0 is `build/mamba`. It evaluates this project's
 [build script](build.jvav) and produces Stage 1. The next stages use the same ordered
 list of production sources. The default path uses Clang to turn their LLVM IR into native code.
 
 ```sh
-build/project --project src/mamba-jvav -O0 -o build/mamba-jvav
+build/mamba --project src/mamba-jvav -O0 -o build/mamba-jvav
 set -- $(find src/mamba-jvav/src -name '*.jvav' ! -name '*_tests.jvav' | LC_ALL=C sort)
 mkdir -p build/mamba-jvav-stages/2 build/mamba-jvav-stages/3
 build/mamba-jvav "$@" -o build/mamba-jvav-stages/2/mamba-jvav
@@ -23,9 +23,9 @@ build/mamba-jvav-stages/3/mamba-jvav --help
 ```
 
 The source list above uses the project's space-free relative production paths.
-The self-hosted driver accepts explicit source files. Project discovery and build-script
-evaluation still belong to the seed toolchain. A previously built `mamba-jvav` that can
-compile the current sources can also start the source-file steps.
+The self-hosted driver accepts explicit source files or a project directory.
+When bootstrapping with explicit sources, a previously built `mamba-jvav`
+that can compile the current sources can also start the source-file steps.
 
 The [bootstrap regression](tests/src/driver.jvav) builds both later stages in a fresh
 directory, compares the LLVM IR emitted by all three compilers byte for byte and runs
@@ -42,8 +42,8 @@ settings when configuring CMake. All commands below run from the repository root
 
 ```sh
 cmake -S . -B build/no-llvm -G Ninja -DCMAKE_BUILD_TYPE=Release -DMAMBA_ENABLE_LLVM=OFF -DMAMBA_ENABLE_CLANG=OFF
-cmake --build build/no-llvm --target project
-seed="$PWD/build/no-llvm/project"
+cmake --build build/no-llvm --target mamba
+seed="$PWD/build/no-llvm/mamba"
 sdk=$(xcrun --show-sdk-path)
 set -- $(find src/mamba-jvav/src -name '*.jvav' ! -name '*_tests.jvav' | LC_ALL=C sort)
 mkdir -p build/architecture/1 build/architecture/2 build/architecture/3
@@ -100,10 +100,12 @@ The last command prints `120`.
 | Arguments | Result |
 | --- | --- |
 | `SOURCE...` | Check the files as one program. Warnings go to standard error and allow compilation to continue. |
+| `--project DIR [--product NAME]` | Run the project's `build.jvav` and compile the selected product. |
 | `--stdlib DIR` | Load standard modules from DIR. The default is `src/stdlib` relative to the working directory. |
 | `--module-path DIR` | Add a directory to the search path for application modules. Repeat for more directories, in search order. |
 | `--define NAME[=VALUE]` | Define a Boolean, integer or string for conditional compilation. An omitted value means `true`. Each file has its own `#define` and `#undef` scope. |
 | `--release` | Set `target.release` to true and `target.debug` to false for conditional compilation. |
+| `--emit-wasm SOURCE... -o FILE` | Emit a WebAssembly module with the reachable host imports. |
 | `--emit-llvm SOURCE... -o FILE` | Emit one LLVM module without launching a child compiler. |
 | `--emit-machine SOURCE... -o FILE` | Emit word assembly for an executable, including its process entry wrapper. |
 | `--emit-machine TARGET SOURCE... -o FILE` | Expand a declared target and emit binary instruction words. `--entry NAME` selects the function, defaulting to `main`. |
@@ -255,22 +257,24 @@ replaces a global object inside a callback and checks when the old object is des
 copies through `indirect<T>`. The [unwinding test](tests/language/indirect-copy-unwind.jvav)
 checks that a throwing copy still destroys the original value exactly once.
 [Erased copies](tests/language/erased-derived-copy.jvav) track the concrete
-constructor and destructor through a borrowed base and an `object` parameter.
+constructor and destructor through a base reference and an `object` parameter.
 A [checked conversion](tests/language/checked-reference-conversion.jvav)
 returns `null` if the conversion operator throws or copying its reference
 result fails. Both errors are handled inside `as?`.
 
-The [module loader](src/modules.jvav) resolves supported standard-library
-imports from source. The [binder](src/code_analysis/binding/) also recognizes
-bootstrap operations such as `vector<T>`, `hash_map<string, usize>`, string
-buffers and file and process operations. The two backends emit their own
-support routines. Passing the bootstrap checks establishes that the compiler
-can compile itself. Language and library coverage is tested separately below.
+The [module loader](src/modules.jvav) uses the same [ordered module list](../stdlib/detail/modules.tsv)
+as the seed. The [bootstrap manifest](../stdlib/detail/bootstrap.tsv)
+specifies additional runtime dependencies, target-specific headers and
+names required before binding. Containers, text searches, output operations
+and project descriptors use their Jvav declarations and bodies.
+[Library contracts](../stdlib/detail/README.md) describe storage, frame
+operations and other behavior shared with the runtime.
 
 When comparing compilers, use the same standard-library revision throughout.
 The C++ compiler embeds its library at build time. The Jvav compiler reads
-source files at invocation time. Keep a copy of that source tree and pass
-`--stdlib` when running a stage outside the checkout it was built from.
+the library at invocation time. Copy the entire tree, including the tables
+and bridge templates under `detail/`, and pass `--stdlib` when running a
+stage outside the checkout it was built from.
 
 ## Tests
 
@@ -279,7 +283,7 @@ Run the following from the repository root after building Stage 1.
 
 ```sh
 build/lakers --project src/mamba-jvav test --offline
-MAMBA_JVAV="$PWD/build/mamba-jvav" MAMBA_REFERENCE="$PWD/build/project" \
+MAMBA_JVAV="$PWD/build/mamba-jvav" MAMBA_REFERENCE="$PWD/build/mamba" \
     build/lakers --project src/mamba-jvav/tests test --offline
 ```
 
@@ -306,8 +310,8 @@ and uses both backends of every self-hosted compiler. Cases ending in
 the system linker for the reference run.
 
 ```sh
-build/project -O0 src/mamba-jvav/tests/language.jvav src/mamba-jvav/tests/src/driver.jvav -o build/language
-MAMBA_REFERENCE=build/project build/language build/mamba-jvav build/mamba-jvav-stages/2/mamba-jvav build/mamba-jvav-stages/3/mamba-jvav
+build/mamba -O0 src/mamba-jvav/tests/language.jvav src/mamba-jvav/tests/src/driver.jvav -o build/language
+MAMBA_REFERENCE=build/mamba build/language build/mamba-jvav build/mamba-jvav-stages/2/mamba-jvav build/mamba-jvav-stages/3/mamba-jvav
 ```
 
 Positive cases must return 42 and match stdout and stderr. Cases starting
@@ -326,14 +330,14 @@ multi-file fixtures and temporary workspaces.
 ```sh
 cd src/mamba-jvav/tests
 mkdir -p ../../../build/mamba-compare
-../../../build/project -O0 compare.jvav src/driver.jvav -o ../../../build/mamba-compare/compare
-MAMBA_MACHINE_SEED="$PWD/../../../build/no-llvm/project" ../../../build/mamba-compare/compare
+../../../build/mamba -O0 compare.jvav src/driver.jvav -o ../../../build/mamba-compare/compare
+MAMBA_MACHINE_SEED="$PWD/../../../build/no-llvm/mamba" ../../../build/mamba-compare/compare
 ```
 
 The comparison runs the LLVM and machine backends of C++ Mamba, followed
 by two chains of three Jvav stages. The LLVM chain starts with `MAMBA_JVAV`
 (default `build/mamba-jvav`). The architecture chain builds its own Stage 1 from
-source with `MAMBA_MACHINE_SEED` (default `build/project`) and the system
+source with `MAMBA_MACHINE_SEED` (default `build/mamba`) and the system
 linker. The remaining stages use the built-in assembler. Each chain checks
 that its Stage 2 and Stage 3 compilers are byte-identical. After the architecture
 chain finishes, all three stages and the C++ reference assembler independently

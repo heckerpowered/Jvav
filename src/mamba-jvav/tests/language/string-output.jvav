@@ -13,5 +13,9 @@ fun main(): int {
     output.clear()
     if (!output.print(build_string { this.print("ok") })) return 2
     if (before != "2a 1s" || output.take() != "ok" || output.size != 0) return 3
+    val speed: uint64? = 2500000000
+    if ((speed?.bit_rate(precision: 2, trim: false) ?: "Unknown") != "2.50 Gbps") return 4
+    if (byte_size(999995, precision: 2, unit: data_unit.kilo) != "1000 kB") return 5
+    if (binary_size(1536000) != "1.46 MiB" || byte_rate(125000000) != "125 MB/s") return 6
     return 42
 }

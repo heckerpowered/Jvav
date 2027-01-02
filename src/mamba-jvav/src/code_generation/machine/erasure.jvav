@@ -1,6 +1,6 @@
 import std.io
 
-// A borrowed object uses the same descriptor as an owned one. Ownership
+// A non-owning object uses the same descriptor as an owned one. Ownership
 // changes only when a value is acquired by a binding, argument or result.
 fun machine_function.erase(value: string, t: string): string {
     if (t == "object") return value
@@ -89,7 +89,7 @@ fun machine_function.object_cast(node: expression, input: expression, t: string)
         if (to != "object") {
             this.jump(done)
             this.begin(missing)
-            this.raise_code(format(library_error_code("bad_cast")!!))
+            this.raise_code(format(builtin_error_code("bad_cast")!!))
             this.begin(done)
         }
         return cast

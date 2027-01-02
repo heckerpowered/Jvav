@@ -23,7 +23,7 @@ class expansion_reachability {
 
 fun binder.report_unreachable(span: source_span) {
     if (this.match_reachability.has_value) this.match_reachability!!.record(span)
-    else this.fn.source.warn(span, "unreachable code", this.expanding > 0)
+    else this.fn.source.warn(span, "unreachable code", this.expanding > 0, code: "unreachable")
 }
 
 // Give the first statement in a disconnected sequence one warning, even
@@ -42,7 +42,7 @@ fun binder.warn_unreachable(node: statement): bool {
 // A writable local can still have an exact value between its initialization
 // and first write. Do not carry that value around a loop or through an alias.
 private fun binder.condition_bounds(node: expression): integer_bounds? {
-    if (node.text == "size" && !node.folded) return this.observed_length(node)
+    if (node.binding == reference_kind.intrinsic && node.text == "size" && !node.folded) return this.observed_length(node)
     // An induction bound used to prove an index safe is not the fixed
     // point of a diagnostic analysis across a loop's back edge.
     if (node.binding == reference_kind.local && this.loop_depth > 0) {
@@ -143,7 +143,7 @@ private fun expression.reads_runtime_value(): bool {
 }
 
 private fun binder.warn_condition(node: expression, value: int) {
-    this.fn.source.warn(node.inner_span ?: node.span, value == 0 ? "condition is always false" : "condition is always true")
+    this.fn.source.warn(node.inner_span ?: node.span, value == 0 ? "condition is always false" : "condition is always true", code: "constant_condition")
 }
 
 // Evaluate each reachable operand under the comparisons established by

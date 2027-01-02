@@ -1,20 +1,21 @@
 import std.collections
 import std.text
 
-fun conversion_rank(node: expression, actual: string, expected: string): int {
+fun compilation.conversion_rank(node: expression, actual: string, expected: string): int {
     if (actual == "<never>") return 0
     if (node.proven_present && !node.reference_arg && actual == node.result_type && optional_type(actual) && expected != "object") {
         if (actual == expected) return 3
-        return conversion_rank(node, optional_element(actual), expected)
+        return this.conversion_rank(node, optional_element(actual), expected)
     }
     if (actual == expected || actual == "<error>") return 0
     val t = optional_type(expected) ? optional_element(expected) : expected
     if (pointer_conversion(actual, t) || (actual == "null" && callable(t))) return 1
-    if (span_type(actual) && span_type(t) && compatible_bytes(span_element(actual), span_element(t))) return 1
+    if (this.span_type(actual) && this.span_type(t) && compatible_bytes(span_element(actual), span_element(t))) return 1
     val wrap = optional_type(expected) && (actual == "null" || actual == t)
     val view = text_type(actual) && t == actual + "_view"
     if (wrap) return 3
     if (view) return 1
+    if (this.lossless_bitfloat(node, actual, t)) return optional_type(expected) ? 5 : 2
     val rank = numeric_rank(node, actual, t)
     if (rank >= 0 && optional_type(expected)) return rank + 3
     return rank
@@ -27,6 +28,14 @@ fun binder.convert(node: expression, actual: string, expected: string): bool {
         return this.convert(node, inner, expected)
     }
     val target = optional_type(expected) ? optional_element(expected) : expected
+    if (actual != target && this.program.lossless_bitfloat(node, actual, target)) {
+        if (this.convert_bitfloat(node, node.input_value(), target, false) != target) return false
+        if (optional_type(expected)) {
+            node.converted_from = target
+            node.result_type = expected
+        }
+        return true
+    }
     if (!node.borrowed_conversion && this.program.polymorphism && actual != target && this.program.subtype(actual, target)) {
         val base = this.program.record(target)
         if (base.has_value && base!!.declaration.kind == record_kind.structure) return false
@@ -41,7 +50,7 @@ fun binder.convert(node: expression, actual: string, expected: string): bool {
         this.program.uses_native_callbacks = true
     }
     if (target == "object" && actual != "void" && actual != "null" && actual != "<never>") this.erase_value(node, actual)
-    else if (conversion_rank(node, actual, expected) < 0 && !this.program.subtype(actual, target) &&
+    else if (this.program.conversion_rank(node, actual, expected) < 0 && !this.program.subtype(actual, target) &&
         !this.program.function_conversion(actual, target) && !this.program.variant_conversion(actual, target)) {
         if (this.program.conversions.empty()) return false
         val selected = this.program.conversion_index(node, target, false)
@@ -83,7 +92,7 @@ private fun binder.unary(node: expression, operand: expression): string {
         this.check_place(operand, false)
         node.pointer_origin = t
         val item = operand.form
-        if (item is expression_form.subscript && (array_type(item.receiver.result_type) || span_type(item.receiver.result_type))) {
+        if (item is expression_form.subscript && (array_type(item.receiver.result_type) || this.program.span_type(item.receiver.result_type))) {
             node.extent = pointer_extent()
             operand.extent = node.extent
         }
@@ -131,35 +140,11 @@ fun binder.common_type(left: expression, right: expression): string {
 }
 
 private fun binder.comparable(t: string): bool {
-    if (primitive(t) || nominal(t) || pointer_type(t) || callable(t) || vector_type(t)) return t != "void"
+    if (primitive(t) || nominal(t) || pointer_type(t) || callable(t)) return t != "void"
     val record = this.program.record(t)
-    if (!record.has_value) return library_error_type(t)
+    if (!record.has_value) return t == "<builtin-error>"
     return record!!.declaration.kind == record_kind.reference ||
         (record!!.declaration.kind == record_kind.enumeration && !record!!.has_payload)
-}
-
-fun binder.bind_assertion(node: expression, name: string, args: vector<expression>): string {
-    var failure = ""
-    if (name == "fail") failure = "failed"
-    else if (name == "assert_true") failure = "expected_true"
-    else if (name == "assert_false") failure = "expected_false"
-    else if (name == "assert_equals") failure = "expected_equal"
-    else if (name == "assert_not_equals") failure = "expected_different"
-    else return ""
-    node.constant = this.fn.source.library_error("assertion_error", failure)!!
-    this.raise_error(node.constant)
-    if (name == "fail") return this.intrinsic(node, name, "void", args)
-    if (name == "assert_true" || name == "assert_false") return this.intrinsic(node, name, "void", args, "bool")
-    node.binding = reference_kind.intrinsic
-    node.text = name
-    if (args.size() != 2) {
-        this.report(node.anchor, "expected two arguments for '" + name + "'")
-        return "<error>"
-    }
-    discard this.bind_expression(args[0])
-    discard this.bind_expression(args[1])
-    if (!this.comparable(this.common_type(args[0], args[1]))) this.report(node.anchor, "expected comparable values")
-    return "void"
 }
 
 fun binder.binary(site: token, left: expression, right: expression, assignment: bool): string {
@@ -201,7 +186,6 @@ fun binder.binary(site: token, left: expression, right: expression, assignment: 
         if (a != b) this.check_error_type(a == "exception" ? right : left, a == "exception" ? b : a)
         return "bool"
     }
-    if (!assignment && a == "path" && text_type(b) && op == token_kind.slash) return "path"
     if (text_type(a) && text_type(b) && text_unit_size(a) == text_unit_size(b) && op == token_kind.plus && (!assignment || a == owned_text(a))) return owned_text(a)
     var t = "<error>"
     if (assignment && range_type(a)) {
@@ -251,7 +235,7 @@ private fun binder.subscript(node: expression, receiver: expression, index: expr
     if (writing && (receiver.readonly_span || (array_type(t) && this.from_view(receiver)))) {
         this.report(node.anchor, "cannot modify elements through a read-only view")
     }
-    if (vector_storage_type(t)) this.borrow_element(node, receiver)
+    if (this.program.vector_storage_type(t)) this.borrow_element(node, receiver)
     if (this.program.has_operators() && this.program.record(t).has_value) {
         val args = this.subscript_args(node, receiver, index)
         val call = this.operator_call(node.anchor, "[]", args)
@@ -261,16 +245,11 @@ private fun binder.subscript(node: expression, receiver: expression, index: expr
         }
     }
     if (!node.indices.empty()) this.report(node.anchor, "expected a single index")
-    if (t == "hash_map<string,uint64>") {
-        this.require_type(index, key, "string", "the map key")
-        return "uint64"
-    }
     if (!integer_type(key)) this.report(index.anchor, "expected an integer index")
     if (pointer_type(t)) {
         return this.dereference(receiver, t, writing, index)
     }
-    if (vector_type(t)) return vector_element(t)
-    if (span_type(t)) return span_element(t)
+    if (this.program.span_type(t)) return span_element(t)
     if (array_type(t)) {
         if (t.ends_with("[]")) this.require_type(index, key, "int", "array index")
         if (!this.inactive && !receiver.implicit_local) {
@@ -279,10 +258,9 @@ private fun binder.subscript(node: expression, receiver: expression, index: expr
         }
         return array_element(t)
     }
-    if (t == "writable_bytes" || (!writing && t == "bytes")) return "byte"
     if (!writing && text_type(t)) {
         if (!this.inactive) this.check_text_index(receiver, index)
-        return sequence_element(t)
+        return this.program.sequence_element(t)
     }
     this.report(receiver.anchor, "cannot index a value of type '" + t + "' here")
     return "<error>"
@@ -363,7 +341,7 @@ private fun binder.expression_type(node: expression, returned: bool): string {
     if (form is expression_form.unwrap) {
         val t = this.bind_expression(form.operand)
         if (optional_type(t) || nullable_value(t)) {
-            if (!this.constant_present(form.operand)) this.raise_error(library_error_code("empty_optional")!!)
+            if (!this.constant_present(form.operand)) this.raise_error(builtin_error_code("empty_optional")!!)
             node.pointer_origin = form.operand.pointer_origin
             node.extent = form.operand.extent
             return optional_payload(t)
@@ -400,8 +378,22 @@ private fun binder.expression_type(node: expression, returned: bool): string {
             node.test_null = true
             return "bool"
         }
-        if (site.kind == token_kind.shift_left && form.left.result_type == "cpp.ostream" && this.program.cpp.has_value) {
-            return this.cpp_insert(node, form.left, form.right)
+        if ((site.kind == token_kind.double_equals || site.kind == token_kind.bang_equals) &&
+            (optional_type(form.left.result_type) || optional_type(form.right.result_type))) {
+            val a = form.left.result_type
+            val b = form.right.result_type
+            val t = comparison_optional(a, b)
+            val payload = optional_element(t)
+            var base = payload
+            while (optional_type(base)) base = optional_element(base)
+            if (this.comparable(base) && (!callable(base) || this.program.signature(base).native)) {
+                if (a == b || a == payload || b == payload) return "bool"
+                val plain = a == t ? form.right : form.left
+                if (numeric_type(payload) && numeric_type(plain.result_type) && plain.fold_constant() &&
+                    numeric_rank(plain, plain.result_type, payload) >= 0 && this.convert(plain, plain.result_type, payload)) return "bool"
+            }
+            this.report(site, "operator '" + this.fn.spelling(site) + "' cannot be applied to " + a + " and " + b)
+            return "<error>"
         }
         if (form.left.proven_present && optional_type(form.left.result_type)) discard this.unwrap_receiver(form.left)
         if (form.right.proven_present && optional_type(form.right.result_type)) discard this.unwrap_receiver(form.right)
@@ -413,6 +405,16 @@ private fun binder.expression_type(node: expression, returned: bool): string {
             return "bool"
         }
         if (this.program.has_operators()) {
+            val a = form.left.result_type
+            val b = form.right.result_type
+            if (a != b && this.program.bitfloat_conversion(a, b)) {
+                if (this.program.lossless_bitfloat(form.left, a, b, true)) this.require_type(form.left, a, b, "the left operand")
+                else if (this.program.lossless_bitfloat(form.right, b, a, true)) this.require_type(form.right, b, a, "the right operand")
+                else {
+                    this.report(site, "mixed floating-point operands require an explicit conversion")
+                    return "<error>"
+                }
+            }
             val name = site.kind == token_kind.double_equals ? "==" : this.fn.spelling(site)
             val t = this.overloaded_binary(node, name, form.left, form.right)
             if (!t.empty()) return t
@@ -471,7 +473,7 @@ private fun binder.expression_type(node: expression, returned: bool): string {
                 if (this.conditional_depth == 0) local.mixed_lengths = false
                 else if (previous.has_value && (!source.has_value || !previous!!.same_owner(source!!))) local.mixed_lengths = true
             }
-            if (vector_storage_type(target.result_type)) this.assign_vector(target.symbol, form.value, this.conditional_depth > 0 || this.loop_depth > 0)
+            if (this.program.vector_storage_type(target.result_type)) this.assign_vector(target.symbol, form.value, this.conditional_depth > 0 || this.loop_depth > 0)
         }
         val result = this.binary(site, target, form.value, true)
         if (pointer_type(target.result_type) && !this.inactive && !this.probing) {
@@ -504,7 +506,7 @@ private fun binder.expression_type(node: expression, returned: bool): string {
             if (this.loop_depth == local.declaration_loop_depth && !local.indirect && !local.exposed_to_writes) local.assigned_integer = form.value.bounds()
         }
         if (target.binding == reference_kind.local && this.program.stores_view(target.result_type)) {
-            if (span_type(target.result_type) && !target.readonly_span && form.value.readonly_span) this.report(site, "cannot assign a read-only span to a writable span")
+            if (this.program.span_type(target.result_type) && !target.readonly_span && form.value.readonly_span) this.report(site, "cannot assign a read-only span to a writable span")
             this.assign_view(target.symbol, this.view_sources(form.value), site)
         } else if (target.form is expression_form.subscript && !this.inactive && this.program.stores_view(target.result_type)) {
             this.assign_view_element(target, this.view_sources(form.value), site)
@@ -544,7 +546,7 @@ private fun binder.expression_type(node: expression, returned: bool): string {
         // control flow. A nested selection stays inside its expression.
         if (branch && outcome.observed >= 0 && !this.inactive && !this.probing && this.constant_depth == 0 && this.expanding == 0) {
             val dead = outcome.observed == 0 ? form.yes : form.no
-            this.fn.source.warn(dead.span, "unreachable code")
+            this.fn.source.warn(dead.span, "unreachable code", code: "unreachable")
         }
         val inactive = this.inactive
         val before = this.access
@@ -592,6 +594,7 @@ private fun binder.expression_type(node: expression, returned: bool): string {
             this.report(form.type_name.name, "a range alias cannot be used as a cast target")
             return "<error>"
         }
+        if (this.program.bitfloat_conversion(t, target)) return this.convert_bitfloat(node, form.input, target, node.checked)
         if (!this.program.conversions.empty()) {
             val id = this.program.conversion_index(form.input, target, true)
             if (id.has_value) return this.cast_call(node, form.input, id!!, target)
@@ -631,7 +634,7 @@ private fun binder.expression_type(node: expression, returned: bool): string {
         if (numeric_type(target) && numeric_type(t)) return node.checked ? target + "?" : target
         if (this.program.record(target).has_value && this.program.record(t).has_value) {
             node.tested_type = target
-            if (!node.checked && !this.program.subtype(t, target)) this.raise_error(library_error_code("bad_cast")!!)
+            if (!node.checked && !this.program.subtype(t, target)) this.raise_error(builtin_error_code("bad_cast")!!)
             return node.checked ? target + "?" : target
         }
         if (integer_type(target) && t == "bool") return target

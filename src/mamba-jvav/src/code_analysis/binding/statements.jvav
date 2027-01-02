@@ -181,8 +181,8 @@ private fun binder.bind_return(site: token, result: expression?) {
             this.symbol.behavior.allocates = true
             this.symbol.behavior.copies_object = true
         }
-        if (borrowed_view(expected)) this.check_view_lifetime(site, this.view_sources(value), true)
-        if (span_type(expected) && value.readonly_span && this.fn.result.has_value && !this.fn.result!!.readonly_elements()) {
+        if (this.program.borrowed_view(expected)) this.check_view_lifetime(site, this.view_sources(value), true)
+        if (this.program.span_type(expected) && value.readonly_span && this.fn.result.has_value && !this.fn.result!!.readonly_elements()) {
             this.report(site, "cannot return a read-only span as a writable span")
         }
         if (value.binding == reference_kind.local && value.symbol >= this.fn.parameters.size() && !this.symbol.locals[value.symbol].indirect) {
@@ -193,7 +193,7 @@ private fun binder.bind_return(site: token, result: expression?) {
 }
 
 fun binder.check_error_type(value: expression, t: string) {
-    if (t == "<error>" || library_error_type(t)) return
+    if (t == "<error>" || t == "<builtin-error>") return
     val record = this.program.record(t)
     if (!record.has_value || record!!.declaration.kind != record_kind.enumeration || record!!.has_payload) {
         this.report(value.anchor, "expected a member of an enum without payloads")
@@ -265,6 +265,11 @@ private fun binder.rethrow_errors(input: expression): bool {
 fun binder.bind_statement(node: statement): exits {
     val normal = exits(true, false, false)
     val form = node.form
+    if (form is statement_form.proof) {
+        node.expansion = statement(node.anchor, statement_form.block(vector<statement>()))
+        this.bind_proof(node.anchor, form.condition, form.required, form.message, form.monotonic)
+        return normal
+    }
     if (form is statement_form.bytecode) return this.bind_bytecode(form.first)
     if (form is statement_form.block) {
         this.block_depth += 1
@@ -333,7 +338,7 @@ fun binder.bind_statement(node: statement): exits {
         }
         local.indirect = node.alias
         if (callable(optional_payload(t))) local.callback_source = form.initializer
-        if (vector_storage_type(t) && !node.alias) this.assign_vector(node.local_slot, form.initializer, false)
+        if (this.program.vector_storage_type(t) && !node.alias) this.assign_vector(node.local_slot, form.initializer, false)
         if (node.alias) local.borrowed_type = this.borrowed_type(form.initializer)
         else if (form.initializer.is_location() && !form.initializer.transfers_value()) this.check_value_copy(form.initializer, t)
         if (this.program.stores_view(t)) local.view_owner = this.view_sources(form.initializer)
@@ -351,7 +356,7 @@ fun binder.bind_statement(node: statement): exits {
         }
         if ((array_type(optional_payload(t)) || text_type(optional_payload(t))) && !node.alias) this.note_array_length(local, form.initializer)
         val annotation = form.annotation
-        if (span_type(t) && annotation.has_value && !annotation!!.arguments.empty()) {
+        if (this.program.span_type(t) && annotation.has_value && !annotation!!.arguments.empty()) {
             if (annotation!!.readonly_elements()) local.readonly_span = true
             else if (local.readonly_span) this.report(form.name, "cannot initialize a writable span from a read-only span")
         }
@@ -381,7 +386,7 @@ fun binder.bind_statement(node: statement): exits {
         if (form.value.produces_owner()) this.record_drop(form.value.result_type)
         if (!node.discarded && form.value.binding == reference_kind.function_call &&
             this.program.functions[form.value.symbol].declaration.must_use) {
-            this.fn.source.warn(node.anchor.span, "use the result of the nodiscard call or explicitly discard it")
+            this.fn.source.warn(node.anchor.span, "use the result of the nodiscard call or explicitly discard it", code: "ignored_result")
         }
         return exits(true, form.value.breaks_loop, form.value.continues_loop)
     }
@@ -432,6 +437,7 @@ fun binder.bind_statement(node: statement): exits {
     if (form is statement_form.return_statement) {
         val value = form.result
         this.bind_return(node.anchor, value)
+        if (this.fn.never_returns && !this.inactive && (!value.has_value || !value!!.terminates)) this.report(node.anchor, "noreturn function cannot return")
         this.finish_views()
         this.check_access_result(node.anchor)
         if (value.has_value) return exits(false, value!!.breaks_loop, value!!.continues_loop)
@@ -520,13 +526,11 @@ fun binder.bind_statement(node: statement): exits {
         }
         if (node.compile_time || form.collection.substitution.starts_with("$pack")) return this.expand_iteration(node, form.name, form.collection)
         val t = this.bind_expression(form.collection)
-        if (node.writable_alias && span_type(t) && form.collection.readonly_span) {
+        if (node.writable_alias && this.program.span_type(t) && form.collection.readonly_span) {
             this.report(form.name, "cannot take a mutable reference to a read-only element")
             return normal
         }
-        val array_cursor = array_type(t) && this.program.type_templates.contains(t.ends_with("[]") ? "std.collections.array_iterator" : "std.collections.span_iterator")
-        val span_cursor = span_type(t) && this.program.type_templates.contains("std.collections.span_iterator")
-        if (node.asynchronous || (!vector_type(t) && !array_cursor && !span_cursor)) {
+        if (node.asynchronous || (!array_type(t) && !this.program.span_type(t))) {
             if (t == "<error>") return normal
             return this.bind_iteration(node, form.name, form.collection, form.body)
         }
@@ -534,17 +538,10 @@ fun binder.bind_statement(node: statement): exits {
         if (node.writable_alias && array_type(t) && !this.writable(form.collection)) {
             this.report(form.name, "cannot take a mutable reference to a read-only element")
         }
-        if (node.moving) {
-            if (!vector_type(t)) this.report(form.name, "moving iteration requires a consuming iterator")
-            val guard = local_symbol("", "void*", false)
-            guard.drain = consumed_sequence(t, form.collection.move_value)
-            node.drain_slot = this.symbol.locals.size()
-            this.symbol.locals.push_back(guard)
-            if (form.collection.move_value && form.collection.binding == reference_kind.local) this.consume_local(form.collection.symbol)
-        }
-        this.declare_local(node, form.name, sequence_element(t), node.writable_alias)
+        if (node.moving) this.report(form.name, "moving iteration requires a consuming iterator")
+        this.declare_local(node, form.name, this.program.sequence_element(t), node.writable_alias)
         this.symbol.locals[node.local_slot].indirect = node.alias
-        if (node.pattern.has_value) this.bind_pattern(node.pattern!!, node.local_slot, sequence_element(t), false)
+        if (node.pattern.has_value) this.bind_pattern(node.pattern!!, node.local_slot, this.program.sequence_element(t), false)
         this.loop_depth += 1
         val before = this.access
         discard this.bind_statement(form.body)

@@ -1,10 +1,10 @@
 enum Color { red, green, blue }
 
-struct Box<C: Color> { val value: int }
+struct Box<val C: Color> { val value: int }
 struct Box<Color.green> { val shade: int }
-fun channel<C: Color>(): int = 0
+fun channel<val C: Color>(): int = 0
 fun channel<Color.green>(): int = 2
-fun is_green<C: Color>(): bool = C == Color.green
+fun is_green<val C: Color>(): bool = C == Color.green
 
 fun main(): int {
     if (is_green<Color.blue>() || !is_green<Color.green>()) return 1

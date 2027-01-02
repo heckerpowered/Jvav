@@ -38,7 +38,7 @@ fun machine_function.atomic_call(key: string, args: vector<expression>): string 
 fun word_function.atomic_word(key: string, bits: usize, order: usize) {
     if (!valid_order(key, order, 0)) throw assembly_error.invalid
     if (key == "__fence") {
-        if (order != 0) this.words.push_back(order == 1 ? 0xd50339bf : 0xd5033bbf)
+        if (order != 0) this.words.push_back(order == 1 ? 0xd50339bf as usize : 0xd5033bbf as usize)
         return
     }
     if (bits != 8 && bits != 16 && bits != 32 && bits != 64) throw assembly_error.invalid
@@ -55,7 +55,7 @@ fun word_function.atomic_word(key: string, bits: usize, order: usize) {
     }
     val compare = key == "__atomic_compare_exchange"
     if (compare && bits < 64) {
-        this.words.push_back(bits == 8 ? 0x53001d4a : (bits == 16 ? 0x53003d4a : 0x2a0a03ea))
+        this.words.push_back(bits == 8 ? 0x53001d4a as usize : (bits == 16 ? 0x53003d4a as usize : 0x2a0a03ea as usize))
     }
     val acquire = order == 1 || order >= 3
     val release = order >= 2

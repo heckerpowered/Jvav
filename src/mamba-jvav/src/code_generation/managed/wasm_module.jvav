@@ -1,5 +1,6 @@
 import std.collections
 import std.text
+import std.text.ascii
 
 class wasm_function(val result: usize) {
     val inputs = vector<usize>()
@@ -43,17 +44,19 @@ fun wasm_signature(method: vm_method): wasm_function {
 
 private fun wasm_import(method: vm_method): bool = method.symbol.has_value && method.symbol!!.declaration.external
 
-// A user declaration named sqrt is still an ordinary host import.
-fun wasm_math(method: vm_method): usize {
+// Only the immediate-free scalar FP families have this stack signature.
+fun wasm_scalar_instruction(method: vm_method): usize {
     if (!wasm_import(method)) return 0
-    val source = method.symbol!!.declaration.source
-    if (!source.library_module || source.scope != "std.math") return 0
-    if (method.name == "ceil") return 0x9b
-    if (method.name == "floor") return 0x9c
-    if (method.name == "trunc") return 0x9d
-    if (method.name == "sqrt") return 0x9f
-    if (method.name == "copysign") return 0xa6
-    return 0
+    val code = method.symbol!!.declaration.library_role("wasm_instruction")
+    if (code.size() != 2 || !is_hex_digit(code[0] as int) || !is_hex_digit(code[1] as int)) return 0
+    val opcode = vm_opcode(code)
+    val first: usize = opcode < 0x99 ? 0x8b : 0x99
+    val t = opcode < 0x99 ? "float" : "double"
+    if (opcode < first || opcode >= first + 14 || method.result != t) return 0
+    val arity: usize = opcode < first + 7 ? 1 : 2
+    if (method.arity != arity) return 0
+    for (var i: usize = 0; i < arity; i += 1) if (method.types[i] != t) return 0
+    return opcode
 }
 
 // Library overloads and unused externs must not introduce host dependencies.
@@ -129,7 +132,7 @@ class wasm_program(val module: vm_module) {
             }
         }
         for (var i: usize = 0; i < ids.size(); i += 1) {
-            if (ids[i] == usize.max_value || wasm_math(module.methods[i]) != 0) continue
+            if (ids[i] == usize.max_value || wasm_scalar_instruction(module.methods[i]) != 0) continue
             if (wasm_import(module.methods[i])) imports.push_back(i)
             else definitions.push_back(i)
         }

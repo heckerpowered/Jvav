@@ -69,6 +69,24 @@ fun compilation.range_key(source: source_file, syntax: type_syntax, t: string): 
 fun compilation.resolve_query(source: source_file, syntax: type_syntax, allow_value: bool = false): string {
     if (syntax.width.has_value) {
         val width = this.query_number(source, syntax.width!!)
+        if (syntax.name.text(source.text) == "bitfloat") {
+            val exponent = syntax.exponent_width.has_value ? this.query_number(source, syntax.exponent_width!!) : default_exponent(width)
+            if (!supported_bitfloat(width, exponent)) {
+                source.report(syntax.name.span, "bitfloat(N, E) requires 4 <= N <= 2097152 and 2 <= E <= min(60, N - 2)")
+                return "<error>"
+            }
+            if (width == 32 && exponent == 8) return "float"
+            if (width == 64 && exponent == 11) return "double"
+            val family = this.library_type("binary_float")
+            if (!this.type_templates.contains(family)) {
+                source.report(syntax.name.span, "missing std.math.bitfloat")
+                return "<error>"
+            }
+            val args = vector<string>()
+            args.push_back(format(width))
+            args.push_back(format(exponent))
+            return this.instantiate_record(source, syntax.name, family, args)
+        }
         if (width == 0 || width > 8388608) {
             source.report(syntax.name.span, "integer width outside the supported range 1..8388608")
             return "<error>"
@@ -102,6 +120,7 @@ fun binder.prepare_type(syntax: type_syntax) {
     if (syntax.lower_bound.has_value) discard this.bind_expression(syntax.lower_bound!!)
     if (syntax.upper_bound.has_value) discard this.bind_expression(syntax.upper_bound!!)
     if (syntax.width.has_value) discard this.bind_expression(syntax.width!!)
+    if (syntax.exponent_width.has_value) discard this.bind_expression(syntax.exponent_width!!)
     if (syntax.extent.has_value) discard this.bind_expression(syntax.extent!!)
     if (syntax.name.kind != token_kind.identifier) return
     val slot = this.lookup(this.fn.spelling(syntax.name))

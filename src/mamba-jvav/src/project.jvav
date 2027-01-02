@@ -4,16 +4,33 @@ import std.io.filesystem
 import std.system.process
 import std.text
 
-private fun build_flags(config: options): int {
-    var flags = host_darwin() ? 16 : (host_linux() ? 8 : 4)
-    flags |= host_x86_64() ? 64 : 32
-    if (config.conditions.release) flags |= 128
-    return flags
+// Read the same bit mapping that the native compiler embeds at configure time.
+// The script runs on the host but the flags describe the requested product.
+fun add_build_flags(sources: mut vector<source_file>, functions: mut declarations, target: compilation_conditions): bool {
+    for (decl in functions.types) {
+        if (decl.library_role("storage_model") != "build_context") continue
+        var seen = 0
+        var flags = 0
+        for (mapping in decl.mappings) {
+            val path = mapping.path.form
+            if (path !is expression_form.subscript || path.index.anchor.kind != token_kind.number || path.index.anchor.integer_value >= 16) return error("invalid build context flag")
+            val mask = 1 << (path.index.anchor.integer_value as int)
+            if ((seen & mask) != 0) return error("duplicate build context flag")
+            seen |= mask
+            val property = decl.spelling(mapping.member.name)
+            if (target.target.condition("target." + property, target.release) ?: false) flags |= mask
+        }
+        val source = source_file("<build flags>", format("fun __jvav_build_flags(): uint16 = ", flags))
+        sources.push_back(source)
+        parser(lex(source)).parse_into(functions)
+        return source.diagnostics.empty()
+    }
+    return error("missing build context in the standard library")
 }
 
 // Keep build(context) in its own compilation. The result travels through a
 // separate file so script output cannot be confused with the product list.
-fun add_build_driver(sources: mut vector<source_file>, functions: mut declarations, flags: int): bool {
+fun add_build_driver(sources: mut vector<source_file>, functions: mut declarations, library_path: string): bool {
     var entry: function_declaration? = null
     for (fn in functions.functions) {
         if (fn.qualified_name() != "build" || fn.patterns.has_value) continue
@@ -23,23 +40,11 @@ fun add_build_driver(sources: mut vector<source_file>, functions: mut declaratio
         entry = fn
     }
     if (!entry.has_value) return error("expected build(context: build_context)")
-    val fn = entry!!
-    val declarations_only = fn.result.has_value ? fn.spelling(fn.result!!.name) == "void" : !fn.body.returns_value()
-    val driver = code_writer(string_buffer())
-    driver.println("import std.build")
-    driver.println("import std.io")
-    driver.println("import std.io.filesystem")
-    driver.println("import std.system.command_line")
-    driver.println("fun main(): int {")
-    driver.println("    val context = build_context(", flags, ")")
-    driver.println(declarations_only ? "    build(context)" : "    val app = build(context)")
-    driver.println("    val output = file.overwrite(arguments()[0])")
-    if (declarations_only) driver.println("    val written = output.print(context.declarations(), \".\")")
-    else driver.println("    val written = output.print(app.name.size(), \":\", app.name, app.version.size(), \":\", app.version, app.build_data(), \".\")")
-    driver.println("    val status = output.close()")
-    driver.println("    return written && status == 0 ? 0 : 1")
-    driver.println("}")
-    val source = source_file("<build driver>", driver.take())
+    val driver = file.read_text(library_path + "/detail/build_driver.jvav.in")
+        .replace("@imports@", "import std.system.command_line")
+        .replace("@flags@", "__jvav_build_flags()")
+        .replace("@output@", "file.overwrite(arguments()[0])")
+    val source = source_file("<build driver>", driver)
     sources.push_back(source)
     parser(lex(source)).parse_into(functions)
     return source.diagnostics.empty()
@@ -62,7 +67,7 @@ private fun run_build_script(config: mut options, directory: string, result: str
     }
     script.output = config.work_files.temporary()
     var ready = false
-    try { ready = compile(script, build_flags(config)) }
+    try { ready = compile(script, config.conditions) }
     catch {
         script.work_files.close()
         return error("cannot compile " + config.build_file)

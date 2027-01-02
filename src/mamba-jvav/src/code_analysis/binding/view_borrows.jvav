@@ -51,13 +51,13 @@ fun binder.merge_views(other: view_binding?) {
     }
 }
 
-private fun span_pair(t: string): bool = t.starts_with("std.memory.span_parts<") && t.ends_with(">")
-fun borrowed_view(t: string): bool = text_view(t) || span_type(optional_payload(t)) || span_pair(optional_payload(t))
+private fun compilation.span_pair(t: string): bool = t.ends_with(">") && this.type_role(t, "library_type") == "split_view"
+fun compilation.borrowed_view(t: string): bool = text_view(t) || this.span_type(optional_payload(t)) || this.span_pair(optional_payload(t))
 
 // A value aggregate carries the lifetimes of the views stored in its fields.
 // A handle to a separate object does not embed that object's fields.
 fun compilation.stores_view(t: string, depth: int = 0): bool {
-    if (borrowed_view(t)) return true
+    if (this.borrowed_view(t)) return true
     if (depth >= 48) return false
     val value = optional_payload(t)
     if (array_type(value)) return !value.ends_with("[]") && this.stores_view(array_element(value), depth + 1)
@@ -110,25 +110,25 @@ fun binder.view_sources(node: expression): view_source? {
         return sources
     }
     if (form is expression_form.member) {
-        if (borrowed_view(node.result_type) && (node.binding == reference_kind.function_call || this.program.stores_view(form.receiver.result_type))) return this.view_sources(form.receiver)
+        if (this.program.borrowed_view(node.result_type) && (node.binding == reference_kind.function_call || this.program.stores_view(form.receiver.result_type))) return this.view_sources(form.receiver)
         val slot = this.root_slot(form.receiver)
         if (slot.has_value) return view_source(slot!!, this.fn.spelling(node.anchor), this.storage_writes.size(), null)
     }
     if (form is expression_form.call) {
         val callee = form.callee.form
-        if ((node.text == "slice" || node.text == "code_units" || node.text == "subspan" || node.text == "text_bytes") && callee is expression_form.member) return this.view_sources(callee.receiver)
+        if (node.binding == reference_kind.intrinsic && (node.text == "slice" || node.text == "code_units" || node.text == "text_bytes") && callee is expression_form.member) return this.view_sources(callee.receiver)
         if (node.text == "array_span" && !form.arguments.empty()) {
             val array = form.arguments[0]
             val sources = this.view_sources(array)
             if (array.binding == reference_kind.local) return merge_sources(sources, view_source(array.symbol, "", this.storage_writes.size(), null))
             return sources
         }
-        // The pointer and length constructor borrows its pointed-to storage.
+        // The pointer and length constructor refers to the supplied storage.
         // The temporary span object itself never owns this memory.
-        if (node.binding == reference_kind.constructor && span_pair(node.result_type) && form.arguments.size() == 2) {
+        if (node.binding == reference_kind.constructor && this.program.span_pair(node.result_type) && form.arguments.size() == 2) {
             return merge_sources(this.view_sources(form.arguments[0]), this.view_sources(form.arguments[1]))
         }
-        if ((node.text == "string_range" || node.binding == reference_kind.constructor && span_type(node.result_type)) && form.arguments.size() == 2) {
+        if ((node.text == "string_range" || node.binding == reference_kind.constructor && this.program.span_type(node.result_type)) && form.arguments.size() == 2) {
             return this.address_sources(form.arguments[0])
         }
         if ((node.binding == reference_kind.constructor || node.binding == reference_kind.function_call && this.program.functions[node.symbol].declaration.constructor) &&
@@ -144,10 +144,10 @@ fun binder.view_sources(node: expression): view_source? {
             val target = this.program.functions[node.symbol]
             if (this.program.stores_view(target.result_type) || target.declaration.returns_reference) {
                 var result: view_source? = null
-                if (target.declaration.has_receiver && (span_type(target.result_type) || span_pair(target.result_type) || text_type(target.declaration.owner)) && callee is expression_form.member) result = this.view_sources(callee.receiver)
+                if (target.declaration.has_receiver && (this.program.span_type(target.result_type) || this.program.span_pair(target.result_type) || text_type(target.declaration.owner)) && callee is expression_form.member) result = this.view_sources(callee.receiver)
                 for (var i: usize = 0; i < target.declaration.parameters.size(); i += 1) {
                     if (!this.program.stores_view(target.locals[i].value_type) && !target.declaration.parameters[i].by_reference && !target.declaration.parameters[i].borrowed &&
-                        !(span_type(target.result_type) && target.locals[i].value_type.ends_with("[]"))) continue
+                        !(this.program.span_type(target.result_type) && target.locals[i].value_type.ends_with("[]"))) continue
                     val pos = i < node.arguments_in_order.size() ? node.arguments_in_order[i] : i
                     if (pos < form.arguments.size()) result = merge_sources(result, this.view_sources(form.arguments[pos]))
                 }
@@ -180,19 +180,19 @@ fun binder.address_sources(node: expression): view_source? {
         if (node.anchor.kind == token_kind.unsafe_keyword) return this.address_sources(form.operand)
         if (node.anchor.kind != token_kind.ampersand) return null
         val element = form.operand.form
-        if (element is expression_form.subscript && span_type(element.receiver.result_type)) return this.span_pointer_sources(element.receiver)
+        if (element is expression_form.subscript && this.program.span_type(element.receiver.result_type)) return this.span_pointer_sources(element.receiver)
         val slot = this.root_slot(form.operand)
         if (!slot.has_value) return null
         val source = this.symbol.locals[slot!!]
-        if (span_type(source.value_type) || (pointer_type(source.value_type) && form.operand.binding != reference_kind.local)) return this.view_at(slot!!, this.views)
+        if (this.program.span_type(source.value_type) || (pointer_type(source.value_type) && form.operand.binding != reference_kind.local)) return this.view_at(slot!!, this.views)
         return view_source(slot!!, "", this.storage_writes.size(), null)
     }
     if (form is expression_form.conversion) return this.address_sources(form.input)
     if (form is expression_form.unwrap) return this.address_sources(form.operand)
     if (form is expression_form.binary) return this.address_sources(form.left)
     if (form is expression_form.conditional) return merge_sources(this.address_sources(form.yes), this.address_sources(form.no))
-    if (form is expression_form.member && span_type(form.receiver.result_type)) return this.span_pointer_sources(form.receiver)
-    if (form is expression_form.subscript && span_type(form.receiver.result_type)) return this.span_pointer_sources(form.receiver)
+    if (form is expression_form.member && this.program.span_type(form.receiver.result_type)) return this.span_pointer_sources(form.receiver)
+    if (form is expression_form.subscript && this.program.span_type(form.receiver.result_type)) return this.span_pointer_sources(form.receiver)
     if (node.binding == reference_kind.local) return this.symbol.locals[node.symbol].view_owner
     return null
 }
@@ -206,10 +206,10 @@ fun binder.check_view_lifetime(site: token, sources: view_source?, escaping: boo
             return
         }
         val storage = this.symbol.locals[owner.slot]
-        val supplied = owner.slot < this.fn.parameters.size() && (borrowed_view(storage.value_type) || storage.value_type.ends_with("[]") ||
+        val supplied = owner.slot < this.fn.parameters.size() && (this.program.borrowed_view(storage.value_type) || storage.value_type.ends_with("[]") ||
             this.fn.parameters[owner.slot].by_reference || this.fn.parameters[owner.slot].borrowed)
-        if (address && escaping && span_type(storage.value_type)) {
-            this.report(site, "the address may outlive its local storage or call-scoped borrow")
+        if (address && escaping && this.program.span_type(storage.value_type)) {
+            this.report(site, "the address may outlive local storage or remain in use after the call that grants access")
             return
         }
         if (!storage.in_scope || (escaping && !supplied)) {
@@ -284,7 +284,7 @@ fun binder.assign_view_element(target: expression, sources: view_source?, site: 
 fun binder.finish_views() {
     for (var i: usize = 0; i < this.fn.parameters.size(); i += 1) {
         val local = this.symbol.locals[i]
-        if (!local.indirect || !local.writable || !borrowed_view(local.value_type)) continue
+        if (!local.indirect || !local.writable || !this.program.borrowed_view(local.value_type)) continue
         local.returned_view = merge_sources(local.returned_view, this.view_at(i, this.views))
     }
 }

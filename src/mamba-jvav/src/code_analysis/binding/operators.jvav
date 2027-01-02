@@ -209,7 +209,7 @@ fun binder.default_hash() {
     seed.bound = true
     if (!owner!!.parent.empty()) {
         val parent = owner!!.parent
-        val method = this.program.find_method(fn.source, parent, "hash_code")
+        val method = this.program.find_method(fn.source, parent, fn.spelling(fn.name))
         if (!method.has_value) { this.report(fn.name, "base type has no hash_code method"); return }
         seed = this.selected_call(fn.name, method!!, self, vector<expression>())
         seed.direct_call = true
@@ -224,7 +224,7 @@ fun binder.default_hash() {
     hints.push_back(fn.owner)
     for (var i: usize = 0; i < this.program.function_templates.size(); i += 1) {
         val candidate = this.program.function_templates[i]
-        if (candidate.source.scope != "std.utility" || candidate.spelling(candidate.name) != "hash_fields") continue
+        if (!candidate.source.library_module || candidate.source.scope != this.program.catalog.role("default_hash") || candidate.spelling(candidate.name) != "hash_fields") continue
         val target = this.program.specialize(i, candidate, args, hints, "uint64")
         if (!target.has_value) break
         discard result!!.replace_with(this.selected_call(fn.name, target!!, null, args))

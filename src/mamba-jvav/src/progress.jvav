@@ -4,7 +4,7 @@ import std.io.terminal.device
 import std.system
 import std.system.host
 import std.text
-import std.time.clock
+import std.detail.os.time.clock
 
 // The self-hosted driver visits one file or function at a time. Sample at
 // those boundaries so a short compilation needs no background thread.

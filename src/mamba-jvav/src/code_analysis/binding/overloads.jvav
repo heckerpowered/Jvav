@@ -73,9 +73,11 @@ fun function_symbol.rank(program: compilation, args: vector<expression>, match: 
             if (match.has_value) match!!.record(pos, 0)
             continue
         }
-        if (arg.form is expression_form.output && !this.locals[i].writable) return -1
+        if (arg.form is expression_form.output) {
+            if (!this.locals[i].writable) return -1
+        } else if (this.declaration.operation.empty() && arg.reference_arg != this.declaration.parameters[i].by_reference) return -1
         val expected = this.locals[i].value_type
-        var rank = conversion_rank(arg, arg.result_type, expected)
+        var rank = program.conversion_rank(arg, arg.result_type, expected)
         if (rank < 0) {
             if (program.function_conversion(arg.result_type, expected)) rank = 1
             else if (program.conversion_index(arg, expected, false).has_value) rank = 5
@@ -96,7 +98,7 @@ fun binder.accepts_arguments(first: usize, args: vector<expression>): bool {
     // template. Bind independent arguments in source order so a later
     // mutation still sees earlier references to the same storage.
     val fn = this.program.functions[first].declaration
-    if (this.program.template_names.contains(fn.qualified_name()) || this.program.known_type(this.program.type_name(this.fn.source, fn.spelling(fn.name)))) {
+    if (this.program.template_names.contains(fn.lookup_key()) || this.program.known_type(this.program.type_name(this.fn.source, fn.spelling(fn.name)))) {
         for (arg in args) if (!this.contextual(arg)) discard this.bind_expression(arg)
     }
     var index: usize? = first
@@ -120,7 +122,7 @@ fun binder.accepts_arguments(first: usize, args: vector<expression>): bool {
             else if (arg.bound) {
                 val t = arg.result_type
                 val expected = candidate.locals[i].value_type
-                if (conversion_rank(arg, t, expected) < 0 && !this.program.subtype(t, expected) &&
+                if (this.program.conversion_rank(arg, t, expected) < 0 && !this.program.subtype(t, expected) &&
                     !this.program.function_conversion(t, expected) && !this.program.variant_conversion(t, expected)) matches = false
             }
         }
@@ -129,9 +131,97 @@ fun binder.accepts_arguments(first: usize, args: vector<expression>): bool {
     return false
 }
 
-fun binder.resolve_overload(node: expression, first: usize, args: vector<expression>): usize? {
+fun binder.class_method(owner: string, name: string, want_static: bool): usize? {
+    var current = owner
+    while (!current.empty()) {
+        val method = this.program.find_function(this.fn.source, current + "." + name)
+        if (method.has_value) {
+            if (this.program.functions[method!!].declaration.is_static == want_static) return method
+        }
+        val record = this.program.record(current)
+        if (!record.has_value) return null
+        current = record!!.parent
+    }
+    return null
+}
+
+// Keep the declaring specialization on each candidate. Only the lookup
+// walks up the concrete base chain, never the generated call.
+private fun binder.next_declaration(candidate: function_symbol): usize? {
+    val fn = candidate.declaration
+    if (candidate.overload.has_value || fn.owner.empty() || fn.extension || fn.constructor || fn.destructor || !fn.operation.empty()) return candidate.overload
+    val record = this.program.record(fn.owner)
+    if (!record.has_value || record!!.parent.empty()) return null
+    return this.class_method(record!!.parent, fn.spelling(fn.name), fn.is_static)
+}
+
+// An old parameter label or default cannot restore a hidden declaration.
+fun binder.next_overload(first: usize, candidate: function_symbol): usize? {
+    var index = this.next_declaration(candidate)
     val origin = this.program.functions[first]
-    if (!origin.overload.has_value) return first
+    while (index.has_value) {
+        val inherited = this.program.functions[index!!]
+        if (inherited.declaration.owner == origin.declaration.owner) return index
+        var previous: usize? = first
+        var hidden = false
+        while (previous.has_value) {
+            val nearer = this.program.functions[previous!!]
+            if (nearer.declaration.owner == inherited.declaration.owner) break
+            if (same_signature(nearer, inherited)) {
+                hidden = true
+                break
+            }
+            previous = this.next_declaration(nearer)
+        }
+        if (!hidden) return index
+        index = this.next_declaration(inherited)
+    }
+    return null
+}
+
+private fun binder.visible_overload(fn: function_declaration): bool {
+    if (fn.deleted) return false
+    return fn.file_private || (!fn.hidden && !fn.restricted) || this.can_access(fn.source, fn.owner, fn.restricted, fn.friends)
+}
+
+private fun binder.exact_base(node: expression, selected: function_declaration, args: vector<expression>, explicit_types: vector<string>, first: usize?): string {
+    val name = selected.spelling(selected.name)
+    if (explicit_types.empty()) {
+        var index = first
+        while (index.has_value) {
+            val base = this.program.functions[index!!]
+            if (base.declaration.owner != selected.owner && this.visible_overload(base.declaration) &&
+                this.program.subtype(selected.owner, base.declaration.owner) && base.rank(this.program, args) == 0) return base.declaration.qualified_name()
+            index = this.next_overload(first!!, base)
+        }
+    }
+    // Probe the signature only. A skipped template must never run its body.
+    val count = this.program.function_templates.size()
+    for (var i: usize = 0; i < count; i += 1) {
+        val fn = this.program.function_templates[i]
+        if (fn.owner.empty() || fn.owner == selected.owner || fn.extension || fn.concept_default || fn.patterns!!.specialized) continue
+        if (fn.file_private && fn.source.path != this.fn.source.path) continue
+        if (fn.is_static != selected.is_static || fn.spelling(fn.name) != name || !this.visible_overload(fn)) continue
+        if (this.program.member_depth(selected.owner, fn.owner) >= 64 || this.program.is_method_specialization(fn) || this.program.hidden_method_template(selected.owner, fn)) continue
+        val id = this.program.specialize(i, fn, args, explicit_types, node.expected_type, selected.owner)
+        if (id.has_value && this.program.functions[id!!].rank(this.program, args) == 0) return fn.qualified_name()
+    }
+    return ""
+}
+
+fun binder.warn_base_exact_match(node: expression, winner: function_symbol, args: vector<expression>, first: usize? = null, explicit_types: vector<string>? = null) {
+    val selected = winner.declaration
+    if (this.probing || this.inactive || this.expanding > 0 || args.empty() || selected.owner.empty() || selected.extension || selected.constructor || !selected.operation.empty()) return
+    val owner = this.program.record(selected.owner)
+    if (!owner.has_value || owner!!.parent.empty() || !this.visible_overload(selected)) return
+    for (arg in args) if (!arg.bound || arg.result_type == "<error>" || arg.result_type == "<never>") return
+    if (winner.rank(this.program, args) <= 0) return
+    val start = first.has_value ? first : this.class_method(owner!!.parent, selected.spelling(selected.name), selected.is_static)
+    val base = this.exact_base(node, selected, args, explicit_types ?: vector<string>(), start)
+    if (!base.empty()) this.fn.source.warn(node.anchor.span, "an implicit conversion selects '" + selected.qualified_name() + "' even though '" + base + "' matches exactly. Convert the argument explicitly if intentional", code: "base_exact_match")
+}
+
+fun binder.ordinary_matches(first: usize, args: vector<expression>): vector<overload_match> {
     var index: usize? = first
     val viable = vector<overload_match>()
     while (index.has_value) {
@@ -140,8 +230,16 @@ fun binder.resolve_overload(node: expression, first: usize, args: vector<express
             val item = overload_match(index!!, candidate.declaration.parameters.size() - args.size())
             if (candidate.rank(this.program, args, item) >= 0) viable.push_back(item)
         }
-        index = candidate.overload
+        index = this.next_overload(first, candidate)
+        if (!viable.empty() && index.has_value && this.program.functions[index!!].declaration.owner != candidate.declaration.owner) break
     }
+    return viable
+}
+
+fun binder.resolve_overload(node: expression, first: usize, args: vector<expression>): usize? {
+    val origin = this.program.functions[first]
+    if (!this.next_overload(first, origin).has_value) return first
+    val viable = this.ordinary_matches(first, args)
     for (item in viable) {
         var best = true
         for (other in viable) {
@@ -201,10 +299,10 @@ fun binder.check_arguments(node: expression, target: function_symbol, args: vect
             continue
         }
         for (slot in arg.bound_outputs) this.register_output(node, slot, arg.anchor, target.result_type)
-        if (arg.borrowed_conversion && span_type(target.locals[i].value_type) && span_type(arg.result_type) && arg.result_type != target.locals[i].value_type) {
-            this.report(arg.anchor, "a borrow requires addressable storage of exactly the parameter type and matching permissions")
+        if (arg.borrowed_conversion && this.program.span_type(target.locals[i].value_type) && this.program.span_type(arg.result_type) && arg.result_type != target.locals[i].value_type) {
+            this.report(arg.anchor, "direct binding requires addressable storage of exactly the parameter type and matching permissions")
         }
-        if (span_type(target.locals[i].value_type) && arg.readonly_span && !fn.parameters[i].type_name.arguments.empty() && !target.locals[i].readonly_span) {
+        if (this.program.span_type(target.locals[i].value_type) && arg.readonly_span && !fn.parameters[i].type_name.arguments.empty() && !target.locals[i].readonly_span) {
             this.report(arg.anchor, "expected a writable span for this argument")
         }
         // A requirement tests the expression's signature. It never hands
@@ -245,7 +343,7 @@ fun binder.check_arguments(node: expression, target: function_symbol, args: vect
     }
 }
 
-fun record_symbol.primary_rank(args: vector<expression>): int {
+fun record_symbol.primary_rank(program: compilation, args: vector<expression>): int {
     val names = vector<string>()
     val count = this.declaration.parameter_count
     for (var i: usize = 0; i < count; i += 1) names.push_back(this.fields[i].name)
@@ -260,7 +358,7 @@ fun record_symbol.primary_rank(args: vector<expression>): int {
             continue
         }
         val arg = args[pos]
-        val rank = conversion_rank(arg, arg.result_type, this.fields[i].value_type)
+        val rank = program.conversion_rank(arg, arg.result_type, this.fields[i].value_type)
         if (rank < 0) return -1
         cost += rank
     }

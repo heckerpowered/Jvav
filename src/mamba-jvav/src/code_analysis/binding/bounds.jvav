@@ -157,7 +157,10 @@ private fun binder.assume_local_bound(left: expression, right: expression, op: t
     if (left.binding != reference_kind.local || !left.converted_from.empty()) return
     val local = this.symbol.locals[left.symbol]
     if (local.indirect || local.exposed_to_writes || left.local_revision != local.revision) return
-    val known = right.bounds()
+    var known = right.bounds()
+    if (!known.has_value && right.binding == reference_kind.local && right.converted_from.empty() && !this.symbol.locals[right.symbol].writable) {
+        known = this.index_range(right)
+    }
     if (!known.has_value) return
     val t = local.value_type
     var current = local.known_bounds
@@ -211,7 +214,7 @@ private fun binder.assume_local_bound(left: expression, right: expression, op: t
 }
 
 fun length_receiver(value: expression): expression? {
-    if (value.text != "size") return null
+    if (value.binding != reference_kind.intrinsic || value.text != "size") return null
     val form = value.form
     if (form is expression_form.member) return form.receiver
     if (form is expression_form.call) {
@@ -223,7 +226,8 @@ fun length_receiver(value: expression): expression? {
 
 // Keep the owner and the revision observed at size(), including through a
 // local copy of the length. A checked decrement establishes a strict bound.
-class length_observation(val slot: usize, val member: string, val revision: usize, val writes: usize, val reduced: bool = false) {
+// A missing local denotes the read-only text receiver of this method.
+class length_observation(val slot: usize?, val member: string, val revision: usize, val writes: usize, val reduced: bool = false) {
     fun same_owner(other: length_observation): bool = slot == other.slot && member == other.member && revision == other.revision
 }
 
@@ -235,10 +239,20 @@ private fun binder.member_name(node: expression): string {
     return this.member_name(form.receiver) + "." + this.fn.spelling(node.anchor)
 }
 
+private fun binder.immutable_text_receiver(node: expression): bool =
+    node.binding == reference_kind.receiver && this.fn.view_receiver && text_type(node.result_type)
+
 private fun binder.observe_length(receiver: expression): length_observation? {
+    if (this.immutable_text_receiver(receiver)) return length_observation(null, "", 0, 0)
     val slot = this.root_slot(receiver)
     if (!slot.has_value || (!text_type(receiver.result_type) && !array_type(receiver.result_type))) return null
     return length_observation(slot!!, this.member_name(receiver), this.symbol.locals[slot!!].revision, this.storage_writes.size())
+}
+
+private fun binder.guard_length(check: length_guard) {
+    val slot = check.source.slot
+    val local = slot.has_value ? this.symbol.locals[slot!!] : local_symbol("this", this.fn.owner, false)
+    this.guards.push_back(variant_guard(local, local.active_variant, check))
 }
 
 fun binder.length_source(value: expression): length_observation? {
@@ -268,14 +282,12 @@ fun binder.assume_length(left: expression, right: expression, op: token_kind, tr
     val limit = forward ? left : right
     val strict = equality ? truth == (op == token_kind.bang_equals) : truth == (op == token_kind.less || op == token_kind.greater)
     if (equality && strict && !limit.exact_integer(0)) return
-    val local = this.symbol.locals[origin!!.slot]
     val other = this.length_source(limit)
     val check = length_guard(origin!!, limit, strict || origin!!.reduced, other)
-    this.guards.push_back(variant_guard(local, local.active_variant, check))
+    this.guard_length(check)
     if (equality && !strict && other.has_value) {
-        val peer = this.symbol.locals[other!!.slot]
         val reverse = length_guard(other!!, forward ? right : left, other!!.reduced, origin)
-        this.guards.push_back(variant_guard(peer, peer.active_variant, reverse))
+        this.guard_length(reverse)
     }
 }
 
@@ -286,23 +298,22 @@ private fun index_base(value: expression): expression {
 }
 
 private fun binder.replaced_text(check: length_observation): bool {
-    if (this.symbol.locals[check.slot].revision != check.revision) return true
+    if (!check.slot.has_value) return false
+    if (this.symbol.locals[check.slot!!].revision != check.revision) return true
     for (var i = check.writes; i < this.storage_writes.size(); i += 1) {
         val write = this.storage_writes[i]
-        if (write.slot == check.slot && (write.member.empty() || "." + write.member == check.member)) return true
+        if (write.slot == check.slot!! && (write.member.empty() || "." + write.member == check.member)) return true
     }
     return false
 }
 
 fun binder.assume_nonempty(receiver: expression) {
-    val slot = this.root_slot(receiver)
-    if (!slot.has_value) return
+    val source = this.observe_length(receiver)
+    if (!source.has_value) return
     val zero = expression(receiver.anchor, expression_form.literal)
     zero.result_type = "uint64"
     zero.folded = true
-    val local = this.symbol.locals[slot!!]
-    val check = length_guard(this.observe_length(receiver)!!, zero, true)
-    this.guards.push_back(variant_guard(local, local.active_variant, check))
+    this.guard_length(length_guard(source!!, zero, true))
 }
 
 private fun index_offset(value: expression): int64? {
@@ -439,12 +450,12 @@ fun binder.check_text_index(receiver: expression, index: expression) {
     }
     val slot = this.root_slot(receiver)
     val base = index_base(index)
-    if (slot.has_value) {
+    if (slot.has_value || this.immutable_text_receiver(receiver)) {
         val offset = index_offset(index)
         val source = this.length_source(base)
-        if (source.has_value && offset.has_value && source!!.slot == slot!! && source!!.member == this.member_name(receiver) &&
+        if (source.has_value && offset.has_value && source!!.slot == slot && source!!.member == this.member_name(receiver) &&
             !this.replaced_text(source!!) && (offset!! < 0 || (offset!! == 0 && source!!.reduced)) && this.at_least(base, -offset!!)) return
-        if (this.array_guard_covers(receiver, index, slot!!, actual)) return
+        if (this.array_guard_covers(receiver, index, slot, actual)) return
     }
     this.report(index.anchor, "cannot prove that the index is nonnegative and below the available length on every path")
 }
@@ -595,7 +606,7 @@ fun binder.nonnegative_index(index: expression): bool {
     return this.counter_minimum(index, 0)
 }
 
-private fun binder.array_guard_covers(receiver: expression, index: expression, slot: usize, actual: integer_bounds?): bool {
+private fun binder.array_guard_covers(receiver: expression, index: expression, slot: usize?, actual: integer_bounds?): bool {
     val member = this.member_name(receiver)
     if (this.direct_guard_covers(slot, member, index, actual)) return true
     // An earlier comparison may relate two different sequences. Only
@@ -609,7 +620,7 @@ private fun binder.array_guard_covers(receiver: expression, index: expression, s
     return false
 }
 
-private fun binder.direct_guard_covers(slot: usize, member: string, index: expression, actual: integer_bounds?): bool {
+private fun binder.direct_guard_covers(slot: usize?, member: string, index: expression, actual: integer_bounds?): bool {
     val form = index.form
     for (guard in this.guards) {
         val proof = guard.length_check
@@ -636,7 +647,7 @@ private fun binder.direct_guard_covers(slot: usize, member: string, index: expre
             val offset = form.right.bounds()
             if (!length.has_value || !offset.has_value || offset!!.low <= 0) continue
             val owner = this.root_slot(length!!)
-            if (owner.has_value && owner!! == slot && this.member_name(length!!) == member &&
+            if ((owner.has_value || this.immutable_text_receiver(length!!)) && owner == slot && this.member_name(length!!) == member &&
                 (offset!!.high <= bound!!.low || (proof!!.strict && offset!!.high - 1 == bound!!.low))) return true
         }
     }
@@ -679,7 +690,7 @@ fun binder.check_array_index(receiver: expression, index: expression) {
             return
         }
     }
-    if (this.array_guard_covers(receiver, index, slot!!, actual)) return
+    if (this.array_guard_covers(receiver, index, slot, actual)) return
     if (direct && local.allocated_length.has_value) {
         val length = local.allocated_length!!
         if (length.binding == reference_kind.local && length.local_revision == this.symbol.locals[length.symbol].revision) {

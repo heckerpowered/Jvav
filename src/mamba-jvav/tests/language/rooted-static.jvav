@@ -1,0 +1,15 @@
+class file {
+    fun read(): int = 2
+    static fun open(n: int): int = n + 1
+}
+
+class box<T> {
+    static fun unwrap(value: T): T = value
+}
+
+fun main(): int {
+    val file = file()
+    val other = ::file()
+    val open: (int) -> int = ::file.open
+    return file.read() + other.read() + ::file.open(17) + open(::box.unwrap<int>(19))
+}

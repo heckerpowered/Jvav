@@ -9,7 +9,7 @@ fun machine_function.scaled_address(base: string, key: string, t: string): strin
 }
 
 fun machine_function.array_literal(t: string, elements: vector<expression>): string {
-    val element = sequence_element(t)
+    val element = this.program.sequence_element(t)
     val stride = this.program.memory_stride(element)
     val count = elements.empty() ? array_extent(t) : elements.size()
     val array = this.op("call", ".rt.alloc 24")
@@ -44,7 +44,7 @@ fun machine_function.array_literal(t: string, elements: vector<expression>): str
 }
 
 fun machine_function.duplicate_array(t: string, value: string, moving: bool): string {
-    val element = sequence_element(t)
+    val element = this.program.sequence_element(t)
     val test = this.label()
     val body = this.label()
     val done = this.label()
@@ -72,7 +72,7 @@ fun machine_function.duplicate_array(t: string, value: string, moving: bool): st
 }
 
 fun machine_function.drop_array(t: string, value: string) {
-    val element = sequence_element(t)
+    val element = this.program.sequence_element(t)
     if (this.program.native_record(element) || integer_bits(element) > 64) return
     val test = this.label()
     val body = this.label()
@@ -91,9 +91,9 @@ fun machine_function.drop_array(t: string, value: string) {
 }
 
 fun compilation.element_access(t: string): string {
-    if (text_type(t)) return format(" 0 ", this.slot_bytes(sequence_element(t)) * 8)
-    if (span_type(t)) return format(" 0 ", this.slot_bytes(span_element(t)) * 8)
-    if (array_type(t) || vector_type(t)) return format(" 0 ", this.slot_bytes(sequence_element(t)) * 8)
+    if (text_type(t)) return format(" 0 ", this.slot_bytes(this.sequence_element(t)) * 8)
+    if (this.span_type(t)) return format(" 0 ", this.slot_bytes(span_element(t)) * 8)
+    if (array_type(t)) return format(" 0 ", this.slot_bytes(this.sequence_element(t)) * 8)
     if (pointer_type(t)) return format(" 0 ", this.slot_bytes(pointed_type(t)) * 8)
     return ""
 }

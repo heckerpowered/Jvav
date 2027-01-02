@@ -12,14 +12,14 @@ fun machine_function.retain_count(address: string) {
     this.out.println("store ", address, " ", next)
 }
 
-fun machine_function.last_owner(address: string, last: string = "1"): string {
+fun machine_function.last_owner(address: string): string {
     if (this.program.threaded) {
         val old = this.op("atomic", "__atomic_fetch_sub 64 3 " + address + " 1")
-        return this.op("eq", old + " " + last)
+        return this.op("eq", old + " 1")
     }
     val old = this.op("load", address)
     this.out.println("store ", address, " ", this.op("sub", old + " 1"))
-    return this.op("eq", old + " " + last)
+    return this.op("eq", old + " 1")
 }
 
 fun machine_function.allocate_record(record: record_symbol, dest: string) {
@@ -230,7 +230,7 @@ fun machine_function.copy_value(t: string, value: string): string = this.duplica
 fun machine_function.duplicate(t: string, value: string, moving: bool): string {
     if (moving && !this.program.needs_move(t)) return value
     if (this.program.native_owner(t)) {
-        this.out.println("call _ std.detail.native.retain ", value)
+        this.out.println("call _ ", this.program.runtime_symbol("retain"), " ", value)
         return value
     }
     if (callable(t) && this.program.managed(t)) return this.op("call", ".closure.retain " + value)
@@ -238,10 +238,6 @@ fun machine_function.duplicate(t: string, value: string, moving: bool): string {
         val copy = this.op("call", ".copy.object " + value)
         if (this.program.fallible_copies) this.check_error()
         return copy
-    }
-    if (vector_type(t) && this.program.managed(t)) {
-        this.retain_count(this.op("add", value + " 32"))
-        return value
     }
     if (array_type(t) && this.program.managed(t)) return this.duplicate_array(t, value, moving)
     if (!this.program.managed(t)) return value
@@ -270,7 +266,7 @@ fun machine_function.duplicate(t: string, value: string, moving: bool): string {
 fun machine_function.drop(t: string, value: string) {
     if (!this.program.managed(t)) return
     if (this.program.native_owner(t)) {
-        this.out.println("call _ std.detail.native.release ", value)
+        this.out.println("call _ ", this.program.runtime_symbol("release"), " ", value)
         return
     }
     if (callable(t)) {
@@ -290,19 +286,6 @@ fun machine_function.drop(t: string, value: string) {
         this.drop(optional_element(t), this.op("load", value))
         this.jump(end)
         this.begin(end)
-        return
-    }
-    if (vector_type(t)) {
-        val check = this.label()
-        val destroy = this.label()
-        val done = this.label()
-        this.branch(this.op("ne", value + " 0"), check, done)
-        this.begin(check)
-        this.branch(this.last_owner(this.op("add", value + " 32"), "0"), destroy, done)
-        this.begin(destroy)
-        this.drop_array(t, value)
-        this.jump(done)
-        this.begin(done)
         return
     }
     if (array_type(t)) {
@@ -361,8 +344,7 @@ fun machine_function.release_locals(depth: usize) {
         val slot = this.lifetime.locals[i]
         val local = this.symbol.locals[slot]
         val value = format("s", slot)
-        if (local.drain.has_value) this.finish_consuming(value, local.drain!!)
-        else this.drop(local.value_type, value)
+        this.drop(local.value_type, value)
     }
 }
 

@@ -1,6 +1,12 @@
 #define ON
 #define n = -12
 #define tag "te\x73t"
+#if target.desktop != (target.linux || target.darwin || target.windows) || target.mobile != (target.android || target.ios)
+#error "inconsistent platform groups"
+#endif
+#if target.hosted != (target.desktop || target.mobile)
+#error "inconsistent hosted selection"
+#endif
 #if false
 /*
 #else

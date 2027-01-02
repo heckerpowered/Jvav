@@ -13,6 +13,7 @@ class type_syntax(val name: token) {
     mut var substitution = ""
     var query: expression? = null
     var width: expression? = null
+    var exponent_width: expression? = null
     var extent: expression? = null
     var lower_bound: expression? = null
     var upper_bound: expression? = null
@@ -91,7 +92,6 @@ class expression(val anchor: token, val form: expression_form) {
     mut var result_type = "<error>"
     mut var converted_from = ""
     mut var binding = reference_kind.none
-    mut var can_fail = false
     mut var symbol: usize = 0
     mut var constant: uint64 = 0
     mut var wide: magnitude? = null
@@ -130,6 +130,7 @@ class expression(val anchor: token, val form: expression_form) {
     var tested_syntax: type_syntax? = null
     mut var implicit_local = false
     mut var rooted_name = ""
+    var contextual_enum = false
     mut var optional_import: usize? = null
     mut var resolved_slot: usize? = null
     mut var proven_present = false
@@ -175,6 +176,7 @@ class value_handler(val head: catch_head, val value: expression)
 class catch_clause(val head: catch_head, val body: statement)
 
 enum statement_form {
+    proof(condition: expression, required: bool, message: expression?, monotonic: bool),
     suspension(value: expression?),
     raise(value: expression),
     attempt(body: statement, handlers: vector<catch_clause>),
@@ -209,7 +211,6 @@ class statement(val anchor: token, val form: statement_form) {
     var alias = false
     var writable_alias = false
     var moving = false
-    mut var drain_slot: usize? = null
     var discarded = false
     var file_private = false
     var unsafe_block = false
@@ -229,6 +230,7 @@ class parameter(val name: token, val type_name: type_syntax, val default_value: 
     var expanded_name = ""
     var inline_argument = false
     var moving = false
+    var deferred = false
     var implicit = false
     var borrowed = false
 
@@ -293,6 +295,7 @@ class function_declaration(val source: source_file, val name: token, val paramet
     val requirements = vector<requirement>()
     var constraint: expression? = null
     var extension_type: type_syntax? = null
+    var extension_contract: type_syntax? = null
     var returns_reference = false
     var writable_result = false
     var origin: expression? = null

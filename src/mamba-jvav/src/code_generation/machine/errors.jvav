@@ -4,7 +4,7 @@ import std.io
 // Keep zero for success. The type discriminator distinguishes equal tags in
 // different enums. A failing call's result is never used on its error edge.
 fun machine_function.error_code(pattern: expression): string {
-    if (library_error_type(pattern.result_type) && !this.program.type_names.contains(pattern.result_type)) return format(pattern.symbol)
+    if (pattern.result_type == "<builtin-error>") return format(pattern.symbol)
     return format(this.program.error_base(pattern.result_type) + pattern.symbol)
 }
 
@@ -14,6 +14,7 @@ fun machine_function.exception_code(value: string, t: string): string {
 }
 
 fun machine_function.exception_text(code: string, key: string): string {
+    if (key == "code") return "0"
     val result = this.op("move", "0")
     val done = this.label()
     for (item in this.program.exception_messages()) {
@@ -77,7 +78,7 @@ fun machine_function.propagate() {
         this.jump(this.handler)
         return
     }
-    if (this.program.serialized_heap(this.symbol.declaration)) this.out.println("call _ std.detail.native.unlock_heap")
+    if (this.program.serialized_heap(this.symbol.declaration)) this.out.println("call _ ", this.program.runtime_symbol("unlock_heap"))
     if (this.lifetime.partial.has_value) {
         val record = this.lifetime.partial!!
         if (record.managed) this.out.println("call _ .cleanup.", record.linkage, " self")
@@ -85,7 +86,7 @@ fun machine_function.propagate() {
     if (this.symbol.frame != frame_kind.ordinary) {
         val code = this.op("load", this.error_address())
         this.out.println("store ", this.error_address(), " 0")
-        this.out.println("call _ std.detail.native.frame_fail ", code)
+        this.out.println("call _ ", this.program.runtime_symbol("frame_fail"), " ", code)
     }
     this.out.println("return 0")
     this.current_block = ""

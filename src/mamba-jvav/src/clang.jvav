@@ -53,6 +53,8 @@ fun import_c_headers(config: options, sources: mut vector<source_file>, output: 
         }
         if (headers.empty()) return true
         val bindings = c_declarations()
+        val profiles = config.library_path + "/detail/c_prototypes.tsv"
+        if (path(profiles).exists()) bindings.load_checks(file.read_text(profiles))
         for (source in sources) {
             for (name in source.header_names) bindings.used[name] = 1
         }
@@ -77,6 +79,8 @@ fun import_cpp_headers(config: options, sources: mut vector<source_file>, output
     if (!needed) return true
     try {
         val env = cpp_environment(clang_driver(true), config.work_files)
+        val profiles = config.library_path + "/detail/cpp_profiles.tsv"
+        if (path(profiles).exists()) env.profiles.read(file.read_text(profiles))
         env.standard = config.cpp_standard
         if (!config.sysroot.empty()) {
             env.flags.push_back("-isysroot")
@@ -104,7 +108,7 @@ fun import_cpp_headers(config: options, sources: mut vector<source_file>, output
                 if (!duplicate) env.headers.push_back(spelling)
             }
         }
-        env.prepare()
+        env.prepare(config.library_path)
         val source = source_file("<C++ headers>", env.catalog.support())
         source.generated_binding = true
         sources.push_back(source)

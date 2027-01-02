@@ -8,6 +8,17 @@ class Sink {
     fun flush(): bool { this.calls += 1; return true }
 }
 
+// An owning memory buffer grows. Simulate a device that fails after accepting
+// the bytes that fit in its current allocation.
+class ShortWriter(val storage: byte_buffer) : output_stream {
+    fun write_some(src: span<view byte>): io_result {
+        val available = this.storage.bytes.length - this.storage.size
+        if (src.length <= available) return this.storage.write_some(src)
+        val accepted = this.storage.write_some(src.subspan(0, available))
+        return io_result(accepted.bytes, -5)
+    }
+}
+
 fun main(): int {
     val data = memory_buffer(32)
     if (!data.print("Jvav\r\n42")) return 1
@@ -22,10 +33,11 @@ fun main(): int {
     data.rewind()
     val bytes = data.read_to_end()
     val cursor = write_cursor(bytes.bytes)
-    val first = memory_buffer(6)
+    val first = ShortWriter(memory_buffer(6))
     val last = memory_buffer(2)
     try { first.write(cursor); return 4 } catch (stream_error.write_failed) {}
-    if (cursor.position != 6 || cursor.remaining != 2) return 5
+    if (cursor.position != 6 || cursor.remaining != 2 || first.storage.size != 6) return 5
     last.write(cursor)
+    if (cursor.remaining != 0 || last.size != 2) return 6
     return (last.bytes[0] as int - 48) * 10 + (last.bytes[1] as int - 48)
 }

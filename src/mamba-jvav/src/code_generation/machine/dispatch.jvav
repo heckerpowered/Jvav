@@ -106,7 +106,7 @@ fun machine_function.checked_cast(node: expression, value: string, from: string,
     this.out.println("move ", result, " ", converted)
     this.jump(end)
     this.begin(bad)
-    if (!node.checked) this.raise_code(format(library_error_code("bad_cast")!!))
+    if (!node.checked) this.raise_code(format(builtin_error_code("bad_cast")!!))
     else this.jump(end)
     this.begin(end)
     return result

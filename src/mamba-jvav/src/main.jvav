@@ -200,27 +200,31 @@ private fun print_issue(source: source_file, issue: diagnostic, severity: string
     println(stderr(), source.path + ":" + format(line) + ":" + format(column) + ": " + severity + ": " + issue.message)
 }
 
-fun compile(config: mut options, build_flags: int = -1): bool {
+fun compile(config: mut options, build_target: compilation_conditions? = null): bool {
     config.progress.phase(1, "LOADING", "Reading compiler inputs")
     if (config.kind == output_kind.assembly_input) return assemble_input(config)
+    val program = compilation()
+    if (!program.catalog.load(config, config.conditions.for_library().target)) return false
     val sources = vector<source_file>()
     val functions = declarations()
     val mixed = mixed_project()
+    val transitions = transition_batch()
     var success = true
     config.progress.phase(4, "COMPILING", "Lexing and parsing sources")
     for (name in config.sources) {
         if (config.progress.due()) config.progress.phase(4 + (sources.size() * 10 / config.sources.size()) as int, "COMPILING", name)
         if (cpp_source_file(name)) {
             if (!mixed.load(name)) success = false
-        } else if (!parse_source(name, sources, functions, config.conditions, progress: config.progress, library_path: config.library_path)) success = false
+        } else if (!parse_source(name, sources, functions, config.conditions, progress: config.progress, library_path: config.library_path, transitions: transitions, catalog: program.catalog)) success = false
     }
-    if (success && build_flags >= 0 && !add_build_driver(sources, functions, build_flags)) success = false
+    if (!transitions.finish(sources, functions, config.conditions)) success = false
+    if (success && build_target.has_value && !add_build_driver(sources, functions, config.library_path)) success = false
     config.progress.phase(15, "IMPORTING", "Resolving modules and runtime dependencies")
-    val program = compilation()
     if (success && !mixed.imports(config, sources, functions)) success = false
     if (success && !import_objc_headers(config, sources, functions)) success = false
     if (success && !import_cpp_headers(config, sources, functions, program)) success = false
-    if (success && !resolve_modules(config, sources, functions)) success = false
+    if (success && !resolve_modules(config, sources, functions, program.catalog)) success = false
+    if (success && build_target.has_value && !add_build_flags(sources, functions, build_target!!)) success = false
     if (success && !import_c_headers(config, sources, functions)) success = false
     program.progress = config.progress
     for (target in functions.architectures) {
@@ -241,6 +245,7 @@ fun compile(config: mut options, build_flags: int = -1): bool {
         // A failure still needs the full diagnostic context for that file.
         if (!source.runtime_dependency || !source.diagnostics.empty()) {
             for (issue in source.warnings) print_issue(source, issue, "warning")
+            for (issue in source.information) print_issue(source, issue, "information")
         }
         for (issue in source.diagnostics) print_issue(source, issue, "error")
         if (!source.diagnostics.empty()) success = false

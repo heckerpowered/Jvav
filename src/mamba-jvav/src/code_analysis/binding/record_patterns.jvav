@@ -6,7 +6,7 @@ private fun compilation.check_record_members(primary: type_declaration, decl: ty
         // parameter pattern must stay general under this specialization.
         var matches = primary.has_primary && primary.parameter_count == decl.parameter_count
         for (var i: usize = 0; i < primary.patterns!!.names.size(); i += 1) {
-            if (!this.value_parameter(primary.patterns!!, i).empty() && !decl.patterns!!.fixed[i].empty()) matches = false
+            if (primary.patterns!!.is_value_parameter(i) && !decl.patterns!!.fixed[i].empty()) matches = false
         }
         for (var i: usize = 0; matches && i < decl.parameter_count; i += 1) {
             val a = primary.fields[i].annotation
@@ -76,9 +76,10 @@ fun compilation.register_record_patterns(first: usize) {
 }
 
 private fun compilation.record_constraints(header: template_header, args: vector<string>): bool {
-    for (var i: usize = 0; i < header.value_types.size() && i < args.size(); i += 1) {
-        val syntax = header.value_types[i]
-        if (!syntax.has_value || syntax!!.function_result.has_value || !this.value_parameter(header, i).empty()) continue
+    for (var i: usize = 0; i < header.annotations.size() && i < args.size(); i += 1) {
+        if (!header.has_constraint(i)) continue
+        val syntax = header.annotations[i]
+        if (syntax!!.function_result.has_value) continue
         val source = header.stream.source
         val decl = this.concept_declaration(source, syntax!!)
         if (decl.has_value && !this.implements_concept(args[i], source, syntax!!, decl!!)) return false

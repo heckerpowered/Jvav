@@ -52,9 +52,9 @@ fun binder.writable(node: expression): bool {
     if (form is expression_form.subscript) {
         val t = form.receiver.result_type
         if (pointer_type(t)) return !readonly_pointer(t)
-        if (span_type(t)) return !form.receiver.readonly_span
+        if (this.program.span_type(t)) return !form.receiver.readonly_span
         if (array_type(t)) return t.ends_with("[]") || this.writable(form.receiver)
-        return !text_type(t) && t != "bytes"
+        return !text_type(t)
     }
     if (form is expression_form.unary) {
         if (node.anchor.kind == token_kind.unsafe_keyword) return this.writable(form.operand)
@@ -110,7 +110,7 @@ fun binder.prepare_reference(node: expression, writing: bool) {
         return
     }
     if (writing && node.binding == reference_kind.local) this.symbol.locals[this.access_slot(node.symbol)].exposed_to_writes = true
-    // A receiver is already a value in the calling convention. A borrowed
+    // A receiver is already a value in the calling convention. A directly bound
     // argument needs a slot containing that value, including for scalars.
     if (writing || (node.is_location() && node.binding != reference_kind.receiver && node.converted_from.empty())) {
         this.check_place(node, writing)
@@ -120,7 +120,7 @@ fun binder.prepare_reference(node: expression, writing: bool) {
     this.symbol.locals.push_back(local_symbol("", node.result_type, false))
 }
 
-// A projection borrows the storage of its receiver. Keep a temporary
+// A projection refers to the storage of its receiver. Keep a temporary
 // receiver in a local until the scope of the reference ends.
 private fun binder.extend_receiver(receiver: expression) {
     if (!receiver.is_location() && receiver.produces_owner() && !receiver.temporary_slot.has_value) {

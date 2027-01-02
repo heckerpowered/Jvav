@@ -11,7 +11,7 @@ fun parser.query(): expression {
     val optional = next == token_kind.question && this.cursor + 2 < this.input.tokens.size() &&
         this.input.tokens[this.cursor + 2].kind == token_kind.close_parenthesis
     val type_only = this.function_query() || (this.kind == token_kind.identifier && (optional || next == token_kind.star ||
-        next == token_kind.coalesce || next == token_kind.open_bracket || this.word("bitint") || this.word("ubitint") ||
+        next == token_kind.coalesce || next == token_kind.open_bracket || this.word("bitint") || this.word("ubitint") || this.word("bitfloat") ||
         (next == token_kind.less && this.has_type_arguments(true))))
     if (site.kind != token_kind.noexcept_keyword && (field || type_only)) syntax = this.parse_type("expected a type for this query")
     else operand = this.parse_expression(1, true)

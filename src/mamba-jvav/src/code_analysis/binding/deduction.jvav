@@ -35,10 +35,27 @@ class deduction(val header: template_header) {
         for (var i: usize = 0; i < header.names.size(); i += 1) values.push_back(i < fixed ? args[i] : "")
     }
 
+    private fun dimension(pattern: expression, n: int): bool {
+        if (pattern.form !is expression_form.name) return true
+        val name = pattern.anchor.text(header.stream.source.text)
+        for (var i = fixed; i < header.names.size(); i += 1) {
+            if (header.names[i] != name) continue
+            val spelling = format(n)
+            if (values[i].empty()) values[i] = spelling
+            return values[i] == spelling
+        }
+        return true
+    }
+
     fun match_type(program: compilation, pattern: type_syntax, actual: string, result_position: bool = false): bool {
         var t = actual
         if (pattern.optional && t == "null") return true
         if (pattern.optional && optional_type(t)) t = optional_element(t)
+        if (pattern.width.has_value && pattern.name.text(header.stream.source.text) == "bitfloat") {
+            if (!floating_type(t) && !program.software_float(t)) return false
+            if (!this.dimension(pattern.width!!, float_width(t))) return false
+            return !pattern.exponent_width.has_value || this.dimension(pattern.exponent_width!!, exponent_width(t))
+        }
         if (pattern.width.has_value) {
             // An explicit width needs no deduction. Contextual conversion
             // (including the range of an integer literal) is checked later.
@@ -50,16 +67,7 @@ class deduction(val header: template_header) {
             if (!integer_type(t) || t == "byte" || t.starts_with("char")) return false
             val signed = pattern.name.text(header.stream.source.text) == "bitint"
             if (signed != signed_integer(t)) return false
-            val width = pattern.width!!
-            if (width.form !is expression_form.name) return true
-            val name = width.anchor.text(header.stream.source.text)
-            for (var i: usize = 0; i < header.names.size(); i += 1) {
-                if (header.names[i] != name) continue
-                val actual_width = format(integer_bits(t))
-                if (values[i].empty()) values[i] = actual_width
-                return values[i] == actual_width
-            }
-            return true
+            return this.dimension(bound, integer_bits(t))
         }
         if (pattern.function_result.has_value) {
             if (!callable(t)) return false
@@ -125,9 +133,6 @@ class deduction(val header: template_header) {
             return this.match_type(program, pattern.arguments[0], t, true)
         }
         val parts = type_parts(t)
-        if (name == "vector" && vector_type(t) && parts.size() == 2 && pattern.arguments.size() == 2) {
-            parts.push_back(program.default_allocator(parts[1]))
-        }
         if (parts.size() < pattern.arguments.size() + 1) return false
         if (parts.size() > pattern.arguments.size() + 1) {
             val template = program.type_templates.get(parts[0])
@@ -139,7 +144,7 @@ class deduction(val header: template_header) {
         }
         if (parts[0] != name && !parts[0].ends_with("." + name)) return false
         for (var i: usize = 0; i < pattern.arguments.size(); i += 1) {
-            if (!this.match_type(program, pattern.arguments[i], parts[i + 1])) return false
+            if (!this.match_type(program, pattern.arguments[i], parts[i + 1], true)) return false
         }
         return true
     }
@@ -203,9 +208,10 @@ fun compilation.specialize(index: usize, fn: function_declaration, args: vector<
             if (!fn.parameters[i].default_value.has_value) return null
         } else if (!match_args.match_type(this, fn.parameters[i].type_name, args[pos].result_type)) return null
     }
-    for (var i: usize = 0; i < header.value_types.size() && i < match_args.values.size(); i += 1) {
-        val constraint = header.value_types[i]
-        if (constraint.has_value && constraint!!.function_result.has_value && !match_args.values[i].empty() &&
+    for (var i: usize = 0; i < header.annotations.size() && i < match_args.values.size(); i += 1) {
+        if (!header.has_constraint(i)) continue
+        val constraint = header.annotations[i]
+        if (constraint!!.function_result.has_value && !match_args.values[i].empty() &&
             !match_args.match_type(this, constraint!!, match_args.values[i])) return null
     }
     if (!expected.empty() && fn.result.has_value) discard match_args.match_type(this, fn.result!!, expected)
@@ -220,9 +226,10 @@ fun compilation.specialize(index: usize, fn: function_declaration, args: vector<
         if (!expected_receiver.empty() && !this.subtype(receiver, expected_receiver)) return null
     }
     val required = constraint_set()
-    for (var i: usize = 0; i < header.value_types.size() && i < match_args.values.size(); i += 1) {
-        val syntax = header.value_types[i]
-        if (!syntax.has_value || syntax!!.function_result.has_value) continue
+    for (var i: usize = 0; i < header.annotations.size() && i < match_args.values.size(); i += 1) {
+        if (!header.has_constraint(i)) continue
+        val syntax = header.annotations[i]
+        if (syntax!!.function_result.has_value) continue
         val predicate = this.predicate(fn.source, fn.spelling(syntax!!.name))
         if (predicate.has_value) {
             val types = vector<string>()
@@ -263,32 +270,75 @@ fun compilation.specialize(index: usize, fn: function_declaration, args: vector<
     return id
 }
 
-private fun visible_template(source: source_file, name: string, fn: function_declaration): bool {
-    if (fn.file_private && source.path != fn.source.path) return false
+// Resolve the template family before ranking its specializations. A local
+// declaration hides imported functions, including other parameter packs.
+private fun compilation.local_template(source: source_file, name: string): string {
+    val local = source.qualify(name)
+    val hidden = local + "@" + source.path
+    if (this.template_names.contains(hidden)) return hidden
+    if (this.template_names.contains(local)) return local
+    if (!source.scope.empty() && name.contains(".")) {
+        if (this.template_names.contains(name + "@" + source.path)) return name + "@" + source.path
+        if (this.template_names.contains(name)) return name
+    }
+    return ""
+}
+
+private fun visible_template(source: source_file, name: string, local: string, fn: function_declaration): bool {
+    if (!local.empty()) return fn.lookup_key() == local
+    if (fn.file_private) return false
     val expected = fn.qualified_name()
-    if (expected == name || source.qualify(name) == expected) return true
     for (module in source.imports) if (module + "." + name == expected) return true
     return false
 }
 
-fun binder.template_call(node: expression, name: string, types: vector<type_syntax>, args: vector<expression>,
-    receiver: string = "", static_only: bool = false, implicit: bool = false): string {
+// An unqualified call can find a public template in an argument's
+// declaring namespace, including in a substituted requirement.
+private fun binder.associated_template(fn: function_declaration, name: string, args: vector<expression>): bool {
+    if (fn.file_private || !fn.owner.empty() || fn.extension || fn.name.span.length != name.size() || fn.spelling(fn.name) != name) return false
+    for (arg in args) {
+        if (this.contextual(arg)) continue
+        val record = this.program.record(this.bind_expression(arg))
+        if (record.has_value && record!!.declaration.source.scope == fn.source.scope) return true
+    }
+    return false
+}
+
+// Interface requirements are peers after the concrete base chain.
+fun compilation.member_depth(receiver: string, owner: string): int {
+    var current = receiver
+    for (var depth = 0; depth < 64; depth += 1) {
+        if (current == owner) return depth
+        val record = this.record(current)
+        if (!record.has_value || record!!.parent.empty()) break
+        current = record!!.parent
+    }
+    return 64
+}
+
+fun binder.template_call(node: expression, name: string, types: vector<type_syntax>, args: vector<expression>, receiver: string = "", static_only: bool = false, implicit: bool = false, before_depth: int = 66, ordinary: vector<overload_match>? = null): string {
     var found = false
     var rank = 2147483647
+    var best_depth = before_depth
     val viable = vector<usize>()
     val concrete = vector<string>()
     val count = this.program.function_templates.size()
+    val local = receiver.empty() ? this.program.local_template(this.fn.source, name) : ""
     for (var i: usize = 0; i < count; i += 1) {
         val fn = this.program.function_templates[i]
         if (fn.concept_default || fn.patterns!!.specialized) continue
+        var depth = 0
         if (receiver.empty()) {
-            if (!visible_template(this.fn.source, name, fn)) continue
+            if (!visible_template(this.fn.source, name, local, fn) && (!local.empty() || !this.associated_template(fn, name, args))) continue
         } else {
-            if (fn.owner.empty() || (static_only && !fn.is_static) || (implicit && fn.extension)) continue
+            if (fn.owner.empty() || (!implicit && static_only != fn.is_static) || (implicit && fn.extension)) continue
             val label = (fn.getter ? ".get." : "") + fn.spelling(fn.name)
             if (name != label) continue
             if (!fn.extension_type.has_value && !this.program.subtype(receiver, fn.owner)) continue
             if (fn.file_private && this.fn.source.path != fn.source.path) continue
+            depth = fn.extension ? 65 : this.program.member_depth(receiver, fn.owner)
+            if (depth >= before_depth || depth > best_depth) continue
+            if (depth > 0 && depth < 64 && this.program.hidden_method_template(receiver, fn)) continue
         }
         if (!found) {
             for (t in types) concrete.push_back(this.template_argument(t))
@@ -302,35 +352,44 @@ fun binder.template_call(node: expression, name: string, types: vector<type_synt
         if (!candidate.has_value) continue
         val preference = this.program.functions[candidate!!].preference(this.program, args)
         if (preference < 0) continue
-        val inherited = !receiver.empty() && receiver != fn.owner && !fn.extension
         val defaults = fn.parameters.size() > args.size() ? fn.parameters.size() - args.size() : 0
+        // Conversion quality precedes the preference for a non-template.
+        // Compare in argument order, including calls with named arguments.
+        if (ordinary.has_value) {
+            val match = overload_match(candidate!!, defaults)
+            discard this.program.functions[candidate!!].rank(this.program, args, match)
+            var better = true
+            for (other in ordinary!!) if (!match.better_than(other)) better = false
+            if (!better) continue
+        }
         val generic_receiver = fn.extension_type.has_value && fn.extension_type!!.arguments.empty()
         var specific = 0
         for (pattern in fn.patterns!!.names) {
             val named = this.program.type_name(fn.source, pattern)
             if (primitive(canonical_type(pattern)) || this.program.type_names.contains(named) || this.program.concrete_alias(named)) specific += 1
         }
-        val score = preference * 4096 + 128 - specific + (generic_receiver ? 16384 : 0) + (inherited ? 2048 : 0) + (defaults as int)
-        if (score < 0 || score > rank) continue
-        if (score < rank) {
+        val score = preference * 4096 + 128 - specific + (generic_receiver ? 16384 : 0) + (defaults as int)
+        if (score < 0 || (depth == best_depth && score > rank)) continue
+        if (depth < best_depth || score < rank) {
             while (!viable.empty()) discard viable.pop_back()
         }
+        best_depth = depth
         viable.push_back(candidate!!)
         rank = score
     }
-    if (!found) return ""
+    if (!found || (viable.empty() && (before_depth < 66 || ordinary.has_value))) return ""
     val best = this.program.strongest_candidate(viable)
     if (viable.empty() && !receiver.empty() && !static_only) {
         val fallback = this.concept_call(node, receiver, name, types, args)
         if (!fallback.empty()) return fallback
     }
-    if (viable.empty() && receiver.empty() && (name == "print" || name == "println" || name == "write_all") && this.fn.source.imports_module("std.io")) return ""
     if (!best.has_value) {
         this.report(node.anchor, (!viable.empty() ? "ambiguous call to '" : "cannot deduce template arguments for '") + name + "'")
         return "<error>"
     }
     val selected = this.select_method_specialization(node, best!!, args, receiver)
     val target = this.program.functions[selected]
+    if (!receiver.empty() && best_depth < 64) this.warn_base_exact_match(node, target, args, explicit_types: concrete)
     if (!this.probing && !target.instantiation.has_value) target.instantiation = template_invocation(this.fn.source, args)
     return this.bind_selected(node, selected, args)
 }
@@ -355,7 +414,16 @@ private fun compilation.specialize_pack(index: usize, fn: function_declaration, 
     if (fn.result.has_value && !expected.empty()) discard deduction_args.match_type(this, fn.result!!, expected)
     if (!fn.pack_name.empty()) {
         if (pack.size() > args.size() - regular) return null
-        for (var i = regular + pack.size(); i < args.size(); i += 1) pack.push_back(args[i].result_type)
+        val pattern = fn.parameters[regular].type_name
+        for (var i = regular + pack.size(); i < args.size(); i += 1) {
+            if (pattern.arguments.empty()) pack.push_back(args[i].result_type)
+            else {
+                val element = deduction(header)
+                element.initialize(vector<string>())
+                if (!element.match_type(this, pattern, args[i].result_type) || element.values[fixed].empty()) return null
+                pack.push_back(element.values[fixed])
+            }
+        }
     }
     deduction_args.values[fixed] = specialized_name("$pack", pack)
     if (!deduction_args.complete(this)) return null

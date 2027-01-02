@@ -235,7 +235,6 @@ fun llvm_function.emit_call(node: expression, receiver: expression?, args: vecto
         return result
     }
     if (node.binding == reference_kind.variant) return this.variant(node, t, args)
-    if (node.binding == reference_kind.host_call) return this.emit_host(node, receiver, args, t)
     if (node.binding == reference_kind.intrinsic) return this.intrinsic(node, receiver, args, t)
     val code = code_writer(string_buffer())
     val constructing = node.binding == reference_kind.constructor

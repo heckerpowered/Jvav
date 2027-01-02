@@ -1,2 +1,0 @@
-class Row { static fun first(): int = 42 }
-fun main(): int = ::Row.first()

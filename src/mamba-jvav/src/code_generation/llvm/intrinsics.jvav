@@ -2,105 +2,18 @@ import std.collections
 import std.io
 import std.text
 
-private fun llvm_function.emit_ascii(name: string, value: string): string {
-    if (name == "is_blank") {
-        val space = this.instruction("icmp eq i32 " + value + ", 32")
-        val tab = this.instruction("icmp eq i32 " + value + ", 9")
-        return this.instruction("or i1 " + space + ", " + tab)
-    }
-    val digit = this.instruction("sub i32 " + value + ", 48")
-    val numeric = this.instruction("icmp ult i32 " + digit + ", 10")
-    if (name == "is_digit") return numeric
-    val lower = this.instruction("or i32 " + value + ", 32")
-    val offset = this.instruction("sub i32 " + lower + ", 97")
-    if (name == "hex_value") {
-        val hex = this.instruction("icmp ult i32 " + offset + ", 6")
-        val n = this.instruction("add i32 " + offset + ", 10")
-        val alpha = this.instruction("select i1 " + hex + ", i32 " + n + ", i32 -1")
-        return this.instruction("select i1 " + numeric + ", i32 " + digit + ", i32 " + alpha)
-    }
-    val letter = this.instruction("icmp ult i32 " + offset + ", 26")
-    if (name == "is_alpha") return letter
-    return this.instruction("or i1 " + numeric + ", " + letter)
-}
-
-private fun llvm_function.append_byte(buffer: string, byte: string) {
-    val dst = this.instruction("call ptr @jv.extend(ptr " + buffer + ", i64 1, i64 1)")
-    this.write_value(dst, "char8", byte)
-}
-
-private fun llvm_function.emit_output(key: string, receiver: string, args: vector<expression>): string {
-    this.module.needs_format = true
-    val buffer = receiver.empty() ? this.allocate(3) : receiver
-    var descriptor = "1"
-    // A nested argument can write to the same buffer.
-    val values = vector<string>()
-    for (arg in args) values.push_back(this.emit_expression(arg))
-    for (var i: usize = 0; i < args.size(); i += 1) {
-        val arg = args[i]
-        val value = values[i]
-        if (arg.result_type == "stream" || arg.result_type == "std.system.stream") { descriptor = value; continue }
-        if (arg.result_type == "output_file") { descriptor = this.read_value(value, "int"); continue }
-        val t = arg.result_type
-        if (t == "char8") this.append_byte(buffer, value)
-        else if (integer_type(t)) {
-            val n = this.convert(value, t, "uint64")
-            this.out.println("  call void @jv.decimal(ptr ", buffer, ", i64 ", n, ", i1 ", signed_integer(t), ")")
-        } else {
-            var text = value
-            if (t == "bool") {
-                val yes = this.module.string_constant("true")
-                val no = this.module.string_constant("false")
-                text = this.instruction("select i1 " + value + ", ptr " + yes + ", ptr " + no)
-            }
-            this.out.println("  call void @jv.append(ptr ", buffer, ", ptr ", text, ")")
-        }
-    }
-    if (key == "println" || key == "buffer_println") this.append_byte(buffer, "10")
-    if (key == "format") return buffer
-    if (!receiver.empty()) return "true"
-    return this.instruction("call i1 @jv.write(i32 " + descriptor + ", ptr " + buffer + ")")
-}
-
 fun llvm_function.intrinsic(node: expression, receiver: expression?, args: vector<expression>, t: string): string {
     val key = node.text
     if (key == "__link_address") return this.module.link_address(this.program.link_symbols[node.symbol])
     if (key == "__entry_address") return "ptrtoint (ptr @" + this.module.function_name(this.program.functions[node.symbol].declaration) + " to i64)"
+    // The bootstrap ABI carries only the enum. Preserve argument effects.
+    if (key == "system_error") {
+        val reason = this.emit_expression(args[0])
+        discard this.emit_expression(args[1])
+        return reason
+    }
     if (key == "syscall") return this.native_syscall(args)
-    if (key == "fail" || key.starts_with("assert_")) {
-        var ok = "false"
-        if (!args.empty()) {
-            val first = this.emit_expression(args[0])
-            if (key == "assert_true") ok = first
-            else if (key == "assert_false") ok = this.instruction("xor i1 " + first + ", true")
-            else {
-                val op = key == "assert_equals" ? token_kind.double_equals : token_kind.bang_equals
-                ok = this.operation(op, args[0].result_type, first, this.emit_expression(args[1]))
-            }
-        }
-        val passed = this.label()
-        val failed = this.label()
-        this.branch(ok, passed, failed)
-        this.begin(failed)
-        this.raise_code(format(node.constant))
-        this.begin(passed)
-        return ""
-    }
     val base = receiver.has_value ? this.emit_expression(receiver!!) : ""
-    if (receiver.has_value && vector_type(receiver!!.result_type)) {
-        val collection = receiver!!.result_type
-        if (key == "finish_iteration") {
-            this.consume_prefix(base, this.emit_expression(args[0]), vector_element(collection))
-            this.write_value(this.field_address(base, 5), "uint64", "0")
-            return ""
-        }
-        this.check_vector_access(collection, base)
-        if (key == "vector_data") return this.read_value(this.field_address(base, 1), "void*")
-        if (key == "begin_iteration") {
-            this.write_value(this.field_address(base, 5), "uint64", "1")
-            return this.read_value(base, "uint64")
-        }
-    }
     if (key == "fastfail") {
         this.out.println("  call void @llvm.trap()")
         this.out.println("  unreachable")
@@ -114,8 +27,6 @@ fun llvm_function.intrinsic(node: expression, receiver: expression?, args: vecto
         return this.address(args[0])
     }
     if (key == "assume") return ""
-    if (key == "bit_cast" || key == "bit_cast_unchecked" || key == "read_unaligned" || key == "write_unaligned") return this.representation(key, args, t)
-    if (key == "allocator") return "null"
     if (key == "io_storage" || key == "string_storage") {
         val capacity = this.emit_expression(args[0])
         val dest = this.emit_expression(args[1])
@@ -142,40 +53,6 @@ fun llvm_function.intrinsic(node: expression, receiver: expression?, args: vecto
         this.write_value(this.field_address(result, 1), "uint64", key == "text_bytes" ? this.text_scale(count, receiver!!.result_type, true) : count)
         return result
     }
-    if (key == "subspan") {
-        val a = this.emit_expression(args[0])
-        val b = this.emit_expression(args[1])
-        val first = node.arguments_in_order[0] == 0 ? a : b
-        val count = node.arguments_in_order[0] == 0 ? b : a
-        val size = this.read_value(this.field_address(base, 1), "uint64")
-        this.guard(this.instruction("icmp ugt i64 " + first + ", " + size))
-        val remaining = this.instruction("sub i64 " + size + ", " + first)
-        this.guard(this.instruction("icmp ugt i64 " + count + ", " + remaining))
-        val start = this.packed_slot(this.read_value(base, "void*"), first, span_element(receiver!!.result_type))
-        val result = this.allocate(2)
-        this.write_value(result, "void*", start)
-        this.write_value(this.field_address(result, 1), "uint64", count)
-        return result
-    }
-    if (key == "swap_at") {
-        val first = this.emit_expression(args[0])
-        val second = this.emit_expression(args[1])
-        val seq = receiver!!.result_type
-        val left = this.element_address(indexed_target(base, seq, first, "uint64"))
-        val right = this.element_address(indexed_target(base, seq, second, "uint64"))
-        val element = vector_element(seq)
-        if (this.program.native_record(element)) {
-            val saved = this.allocate((this.program.memory_stride(element) + 7) / 8)
-            this.write_bytes(saved, element, left)
-            this.write_bytes(left, element, right)
-            this.write_bytes(right, element, saved)
-            return ""
-        }
-        val saved = this.read_value(left, element)
-        this.write_value(left, element, this.read_value(right, element))
-        this.write_value(right, element, saved)
-        return ""
-    }
     if (key == "array_allocate") {
         val count = this.convert(this.emit_expression(args[0]), args[0].result_type, "uint64")
         val stride = this.program.memory_stride(array_element(t))
@@ -187,141 +64,26 @@ fun llvm_function.intrinsic(node: expression, receiver: expression?, args: vecto
         this.write_value(this.field_address(array, 1), "void*", data)
         return array
     }
-    if (key == "allocate") {
-        val count = this.emit_expression(args[0])
-        val stride = this.program.memory_stride(pointed_type(t))
-        this.guard(this.instruction(format("icmp ugt i64 ", count, ", ", usize.max_value / stride)))
-        val size = this.instruction(format("mul i64 ", count, ", ", stride))
-        return this.instruction("call ptr @jv.alloc(i64 " + size + ")")
-    }
-    if (key == "drop_trivial_tail") {
-        val end = this.emit_expression(args[0])
-        val size = this.read_value(base, "uint64")
-        this.guard(this.instruction("icmp ugt i64 " + end + ", " + size))
-        val removed = this.instruction("sub i64 " + size + ", " + end)
-        val version = this.field_address(base, 3)
-        this.write_value(version, "uint64", this.instruction("add i64 " + this.read_value(version, "uint64") + ", " + removed))
-        this.write_value(base, "uint64", end)
-        return ""
-    }
-    if (key == "replace_words") {
-        val data = this.emit_expression(args[0])
-        val count = this.emit_expression(args[1])
-        this.write_value(this.field_address(base, 1), "void*", data)
-        this.write_value(this.field_address(base, 2), "uint64", count)
-        this.write_value(base, "uint64", count)
-        val version = this.field_address(base, 3)
-        this.write_value(version, "uint64", this.instruction("add i64 " + this.read_value(version, "uint64") + ", 1"))
-        return ""
-    }
-    if (key == "construct_at" || key == "destroy_at" || key == "deallocate") {
+    if (key == "construct_at" || key == "destroy_at") {
         val address = this.emit_expression(args[0])
         val element = pointed_type(args[0].result_type)
         if (key == "construct_at") {
             val value = this.acquire(args[1], this.emit_expression(args[1]))
             if (this.program.native_record(element)) this.write_bytes(address, element, value)
             else this.write_value(address, element, value)
-        } else if (key == "destroy_at") {
+        } else {
             if (!this.program.native_record(element)) this.drop(element, this.read_value(address, element))
         }
-        else discard this.emit_expression(args[1])
         return ""
-    }
-    if (key == "collection" || key == "buffer") {
-        this.module.needs_vectors = true
-        if (key == "collection") {
-            for (arg in args) discard this.emit_expression(arg)
-            if (this.program.scoped_vectors.contains(t)) return this.allocate(6)
-            return this.allocate(5)
-        }
-        return this.allocate(3)
     }
     if (key == "code_units") return base
     if (key == "byte_size") return this.text_scale(this.read_value(base, "uint64"), receiver!!.result_type, true)
     if (key == "size") return this.read_value(base, "uint64")
     if (key == "empty") return this.instruction("icmp eq i64 " + this.read_value(base, "uint64") + ", 0")
-    if (key == "take") {
-        this.module.needs_format = true
-        return this.instruction("call ptr @jv.take(ptr " + base + ")")
-    }
-    if (key == "print" || key == "println" || key == "buffer_print" || key == "buffer_println" || key == "format") {
-        return this.emit_output(key, base, args)
-    }
-    if (key == "capacity") return this.read_value(this.field_address(base, 2), "uint64")
-    if (key == "version") return this.read_value(this.field_address(base, 3), "uint64")
-    if (key == "remove_at" || key == "swap_remove") {
-        val index = this.emit_expression(args[0])
-        val size = this.read_value(base, "uint64")
-        this.guard(this.instruction("icmp uge i64 " + index + ", " + size))
-        val data = this.read_value(this.field_address(base, 1), "void*")
-        val address = this.packed_slot(data, index, t)
-        val removed = this.program.native_record(t) ? this.read_bytes(address, t) : this.read_value(address, t)
-        val last = this.instruction("sub i64 " + size + ", 1")
-        val stride = this.program.memory_stride(t)
-        if (key == "swap_remove") this.move_bytes(address, this.packed_slot(data, last, t), stride)
-        else {
-            this.module.needs_vectors = true
-            val tail = this.instruction(format("getelementptr i8, ptr ", address, ", i64 ", stride))
-            val count = this.instruction("sub i64 " + last + ", " + index)
-            val bytes = this.instruction(format("mul i64 ", count, ", ", stride))
-            this.out.println("  call void @llvm.memmove.p0.p0.i64(ptr ", address, ", ptr ", tail, ", i64 ", bytes, ", i1 false)")
-        }
-        this.write_value(base, "uint64", last)
-        val revision = this.field_address(base, 3)
-        this.write_value(revision, "uint64", this.instruction("add i64 " + this.read_value(revision, "uint64") + ", 1"))
-        return removed
-    }
-    if (key == "pop_back" || key == "clear") {
-        val revision = this.field_address(base, 3)
-        val changed = this.instruction("icmp ne i64 " + this.read_value(base, "uint64") + ", 0")
-        val step = this.instruction("zext i1 " + changed + " to i64")
-        this.write_value(revision, "uint64", this.instruction("add i64 " + this.read_value(revision, "uint64") + ", " + step))
-    }
-    if (key == "clear") {
-        val sequence = receiver!!.result_type
-        if (this.program.managed(sequence) && !this.program.native_record(vector_element(sequence))) this.drop_array(sequence, base)
-        else this.write_value(base, "uint64", "0")
-        return ""
-    }
-    if (key == "append_copies") {
-        this.module.needs_vectors = true
-        val source = this.emit_expression(args[0])
-        val count = this.read_value(source, "uint64")
-        val append = this.label()
-        val done = this.label()
-        this.branch(this.instruction("icmp eq i64 " + count + ", 0"), done, append)
-        this.begin(append)
-        this.guard(this.instruction("icmp eq ptr " + base + ", " + source))
-        val stride = this.program.memory_stride(vector_element(receiver!!.result_type))
-        val input = this.read_value(this.field_address(source, 1), "void*")
-        val dest = this.instruction(format("call ptr @jv.extend(ptr ", base, ", i64 ", count, ", i64 ", stride, ")"))
-        val bytes = this.instruction(format("mul i64 ", count, ", ", stride))
-        this.out.println("  call void @llvm.memmove.p0.p0.i64(ptr ", dest, ", ptr ", input, ", i64 ", bytes, ", i1 false)")
-        val revision = this.field_address(base, 3)
-        this.write_value(revision, "uint64", this.instruction("add i64 " + this.read_value(revision, "uint64") + ", " + count))
-        this.jump(done)
-        this.begin(done)
-        return ""
-    }
-    if (key == "reserve") {
-        this.module.needs_vectors = true
-        val wanted = this.emit_expression(args[0])
-        this.out.println("  call void @jv.reserve(ptr ", base, ", i64 ", wanted, ", i64 ", this.program.memory_stride(vector_element(receiver!!.result_type)), ", i1 true)")
-        return ""
-    }
-    if (key == "pop_back") {
-        val size = this.read_value(base, "uint64")
-        this.guard(this.instruction("icmp eq i64 " + size + ", 0"))
-        val i = this.instruction("sub i64 " + size + ", 1")
-        this.write_value(base, "uint64", i)
-        val place = this.packed_slot(this.read_value(this.field_address(base, 1), "void*"), i, t)
-        if (this.program.native_record(t)) return this.read_bytes(place, t)
-        return this.read_value(place, t)
-    }
     val first = this.emit_expression(args[0])
     if (key == "is_boundary") {
         val size = this.read_value(base, "uint64")
-        val unit_type = sequence_element(receiver!!.result_type)
+        val unit_type = this.program.sequence_element(receiver!!.result_type)
         if (unit_type == "char32") return this.instruction("icmp ule i64 " + first + ", " + size)
         val inside = this.label()
         val done = this.label()
@@ -346,37 +108,6 @@ fun llvm_function.intrinsic(node: expression, receiver: expression?, args: vecto
         this.out.println("  call void @jv.append(ptr ", result, ", ptr ", source, ")")
         return this.scaled_text(result, t, false)
     }
-    if (key == "push_back" || key == "insert") {
-        this.module.needs_vectors = true
-        val element = vector_element(receiver!!.result_type)
-        val stride = this.program.memory_stride(element)
-        val argument = key == "insert" ? args[1] : args[0]
-        val data = key == "insert" ? this.emit_expression(argument) : first
-        val inline_value = this.program.native_record(element)
-        val value = inline_value ? data : this.acquire(argument, data)
-        val size = key == "insert" ? this.read_value(base, "uint64") : ""
-        if (key == "insert") this.guard(this.instruction("icmp ugt i64 " + first + ", " + size))
-        var ptr = this.instruction(format("call ptr @jv.extend(ptr ", base, ", i64 1, i64 ", stride, ")"))
-        if (key == "insert") {
-            val buffer = this.read_value(this.field_address(base, 1), "void*")
-            ptr = this.packed_slot(buffer, first, element)
-            val next = this.instruction(format("getelementptr i8, ptr ", ptr, ", i64 ", stride))
-            val count = this.instruction("sub i64 " + size + ", " + first)
-            val bytes = this.instruction(format("mul i64 ", count, ", ", stride))
-            this.out.println("  call void @llvm.memmove.p0.p0.i64(ptr ", next, ", ptr ", ptr, ", i64 ", bytes, ", i1 false)")
-        }
-        if (inline_value) this.write_bytes(ptr, element, value)
-        else this.write_value(ptr, element, value)
-        val revision = this.field_address(base, 3)
-        this.write_value(revision, "uint64", this.instruction("add i64 " + this.read_value(revision, "uint64") + ", 1"))
-        return ""
-    }
-    if (key == "map_get" || key == "map_contains") {
-        this.module.needs_map = true
-        val slot = this.instruction("call ptr @jv.lookup(ptr " + base + ", ptr " + first + ", i1 false)")
-        if (key == "map_contains") return this.instruction("icmp ne ptr " + slot + ", null")
-        return this.instruction("call ptr @jv.snapshot(ptr " + slot + ")")
-    }
     if (key == "slice") {
         this.module.needs_text = true
         val last = this.emit_expression(args[1])
@@ -386,10 +117,6 @@ fun llvm_function.intrinsic(node: expression, receiver: expression?, args: vecto
         val view = this.instruction(format("call ptr @jv.slice(ptr ", this.scaled_text(base, t, true), ", i64 ", start, ", i64 ", end, ")"))
         return this.scaled_text(view, t, false)
     }
-    val search_mode = text_search_mode(key)
-    if (!search_mode.empty()) {
-        this.module.needs_text = true
-        return this.instruction("call i1 @jv.find(ptr " + base + ", ptr " + first + ", i32 " + search_mode + ")")
-    }
-    return this.emit_ascii(key, first)
+    this.fn.source.report(node.anchor.span, "unknown intrinsic '" + key + "'")
+    return "poison"
 }

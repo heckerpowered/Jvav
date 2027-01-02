@@ -9,10 +9,7 @@ fun compilation.llvm_type(t: string): string {
     if (integer_type(t)) return format("i", integer_bits(t))
     if (floating_type(t)) return t
     if (t == "void") return "void"
-    if (!this.type_names.contains(t)) {
-        if (t == "stream" || t == "io_result" || library_error_type(t)) return "i32"
-        if (t == "process_result") return "i1"
-    }
+    if (t == "<builtin-error>") return "i32"
     val record = this.record(t)
     if (record.has_value && record!!.declaration.kind == record_kind.enumeration && !record!!.has_payload) return "i32"
     return "ptr"
@@ -29,13 +26,7 @@ class llvm_module(val program: compilation, val wrap_main: bool) {
     var needs_heap = false
     var needs_text = false
     var needs_vectors = false
-    var needs_format = false
     var needs_write = false
-    var needs_map = false
-    var needs_paths = false
-    var needs_files = false
-    var needs_process = false
-    var needs_uuid = false
 
     // A runtime routine and a native import can request the same C symbol.
     // LLVM accepts only one declaration for each symbol within a module.
@@ -52,10 +43,6 @@ class llvm_module(val program: compilation, val wrap_main: bool) {
     fun capture_arguments() {
         if (program.argument_capture.has_value) {
             functions.println("  call void @", this.function_name(program.argument_capture!!.declaration), "(i32 %argc, ptr %argv)")
-        }
-        if (program.uses_arguments) {
-            functions.println("  store i32 %argc, ptr @jv.argc")
-            functions.println("  store ptr %argv, ptr @jv.argv")
         }
     }
 
@@ -145,7 +132,7 @@ class llvm_module(val program: compilation, val wrap_main: bool) {
             if (entry.frame == frame_kind.task) {
                 functions.println("  %failure = alloca i32")
                 functions.println("  %task = call ptr @.jvav.main()")
-                functions.println("  %status = call i32 @std.detail.native.frame_run(ptr %task, ptr %failure)")
+                functions.println("  %status = call i32 @", program.runtime_symbol("frame_run"), "(ptr %task, ptr %failure)")
                 this.finish_output()
                 functions.println("  %error = load i32, ptr %failure")
                 functions.println("  %code = zext i32 %error to i64")
@@ -185,7 +172,7 @@ fun emit_llvm(program: compilation, executable: bool): string {
     }
     if (program.needs_heap_lock) {
         out.println("@jv.heap.lock = internal global i32 0, align 4")
-        out.println("define internal void @std.detail.native.lock_heap() {")
+        out.println("define internal void @", program.runtime_symbol("lock_heap"), "() {")
         out.println("  br label %try")
         out.println("try:")
         out.println("  %locked = atomicrmw xchg ptr @jv.heap.lock, i32 1 acquire")
@@ -194,7 +181,7 @@ fun emit_llvm(program: compilation, executable: bool): string {
         out.println("done:")
         out.println("  ret void")
         out.println("}")
-        out.println("define internal void @std.detail.native.unlock_heap() {")
+        out.println("define internal void @", program.runtime_symbol("unlock_heap"), "() {")
         out.println("  store atomic i32 0, ptr @jv.heap.lock release, align 4")
         out.println("  ret void")
         out.println("}")
@@ -334,7 +321,7 @@ class llvm_function(val module: llvm_module, val program: compilation, val out: 
             return
         }
         if (symbol.frame != frame_kind.ordinary) this.emit_frame_start()
-        if (program.serialized_heap(fn)) out.println("  call void @std.detail.native.lock_heap()")
+        if (program.serialized_heap(fn)) out.println("  call void @", program.runtime_symbol("lock_heap"), "()")
         // Keep allocas out of loops and make all slots promotable by mem2reg.
         for (var i: usize = 0; i < symbol.locals.size(); i += 1) {
             out.println("  %slot.", i, " = alloca ", this.local_type(i))
@@ -354,7 +341,7 @@ class llvm_function(val module: llvm_module, val program: compilation, val out: 
         this.emit_statement(fn.body)
         this.release_locals(0)
         if (!current_block.empty()) {
-            if (program.serialized_heap(fn)) out.println("  call void @std.detail.native.unlock_heap()")
+            if (program.serialized_heap(fn)) out.println("  call void @", program.runtime_symbol("unlock_heap"), "()")
             if (fn.constructor) out.println("  ret ptr %self")
             else if (symbol.frame != frame_kind.ordinary) out.println("  ret i64 0")
             else if (symbol.result_type == "void") out.println("  ret void")

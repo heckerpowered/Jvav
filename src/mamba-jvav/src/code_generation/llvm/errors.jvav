@@ -4,7 +4,7 @@ import std.io
 // Keep zero for success. The type discriminator distinguishes equal tags in
 // different enums. A failing call's result is never used on its error edge.
 fun llvm_function.error_code(pattern: expression): string {
-    if (library_error_type(pattern.result_type) && !this.program.type_names.contains(pattern.result_type)) return format(pattern.symbol)
+    if (pattern.result_type == "<builtin-error>") return format(pattern.symbol)
     return format(this.program.error_base(pattern.result_type) + pattern.symbol)
 }
 
@@ -14,6 +14,7 @@ fun llvm_function.exception_code(value: string, t: string): string {
 }
 
 fun llvm_function.exception_text(code: string, key: string): string {
+    if (key == "code") return "0"
     var result = "null"
     for (item in this.program.exception_messages()) {
         val matches = this.instruction(format("icmp eq i32 ", code, ", ", item.code))
@@ -73,7 +74,7 @@ fun llvm_function.propagate() {
         this.jump(this.handler)
         return
     }
-    if (this.program.serialized_heap(this.fn)) this.out.println("  call void @std.detail.native.unlock_heap()")
+    if (this.program.serialized_heap(this.fn)) this.out.println("  call void @", this.program.runtime_symbol("unlock_heap"), "()")
     if (this.lifetime.partial.has_value) {
         val record = this.lifetime.partial!!
         if (record.managed) this.out.println("  call void @.cleanup.", record.linkage, "(ptr %self)")
@@ -81,7 +82,7 @@ fun llvm_function.propagate() {
     if (this.symbol.frame != frame_kind.ordinary) {
         val code = this.instruction("load i32, ptr " + this.error_address())
         this.out.println("  store i64 0, ptr " + this.error_address())
-        this.out.println("  call void @std.detail.native.frame_fail(i32 ", code, ")")
+        this.out.println("  call void @", this.program.runtime_symbol("frame_fail"), "(i32 ", code, ")")
         this.out.println("  ret i64 0")
     } else if (this.symbol.result_type == "void") this.out.println("  ret void")
     else this.out.println("  ret ", this.program.return_type(this.symbol), " zeroinitializer")

@@ -1,0 +1,765 @@
+import std.collections
+import std.io
+import std.text
+
+// The pre-binding pass has two stages. Producers expose their input paths
+// and result shape first, so file order does not determine call semantics.
+class transition_batch {
+    val units = vector<transition_unit>()
+    val producers = hash_map<string, transition_producer>()
+
+    fun queue(stream: token_stream, index: usize): bool {
+        if (!stream.source.text.contains("transition") && !stream.source.text.contains("preview")) return false
+        for (item in stream.tokens) {
+            if (item.kind != token_kind.identifier) continue
+            val word = item.text(stream.source.text)
+            if (word == "transition" || word == "preview") {
+                this.units.push_back(transition_unit(stream, index, this.producers))
+                return true
+            }
+        }
+        return false
+    }
+
+    fun finish(sources: mut vector<source_file>, output: mut declarations, conditions: compilation_conditions): bool {
+        try {
+            for (unit in this.units) unit.collect()
+            var pending = true
+            while (pending) {
+                var progress = false
+                pending = false
+                for (unit in this.units) {
+                    for (p in unit.forwarding) {
+                        if (p.callee.empty()) continue
+                        if (unit.forward(p)) progress = true
+                        else pending = true
+                    }
+                }
+                if (pending && !progress) this.units[0].fail(0, "recursive transition forwarding")
+            }
+            var ok = true
+            for (unit in this.units) {
+                var stream = unit.stream
+                if (!this.producers.empty()) unit.applications()
+                if (!unit.edits.empty()) {
+                    val source = source_file(stream.source.path, unit.expanded())
+                    source.catalog = stream.source.catalog
+                    sources[unit.index] = source
+                    stream = lex(source, conditions)
+                    stream.library_path = unit.stream.library_path
+                }
+                if (stream.source.diagnostics.empty()) parser(stream).parse_into(output)
+                if (!stream.source.c_headers.empty() || !stream.source.cpp_headers.empty() || !stream.source.objc_headers.empty()) stream.collect_header_uses()
+                if (!stream.source.diagnostics.empty()) ok = false
+            }
+            return ok
+        } catch (parse_error.invalid) {
+            return false
+        }
+    }
+}
+
+struct transition_edit(val end: usize, val text: string)
+struct transition_clause(val field: usize, val first: usize, val end: usize)
+class transition_result(val opening: usize, val end: usize) {
+    val fields = vector<transition_clause>()
+    fun has(field: usize): bool {
+        for (item in this.fields) if (item.field == field) return true
+        return false
+    }
+}
+
+class transition_producer(val name: string) {
+    var pure_function = false
+    var callee = ""
+    var argument: usize = 0
+    var parameter: usize = 0
+    var root = ""
+    val reads = vector<string>()
+    val writes = vector<string>()
+    val conditional = hash_set<usize>()
+    fun scalar(): bool = this.writes.size() == 1 && this.conditional.empty()
+    fun record_name(): string = "__jvav_transition_patch_" + this.name
+}
+
+private fun transition_slot(fields: mut vector<string>, path: string): usize {
+    for (var i: usize = 0; i < fields.size(); i += 1) if (fields[i] == path) return i
+    fields.push_back(path)
+    return fields.size() - 1
+}
+
+private fun transition_overlap(a: string, b: string): bool =
+    a == b || a.starts_with(b + ".") || b.starts_with(a + ".")
+
+private fun transition_assignment(word: string): bool =
+    word == "=" || word == "+=" || word == "-=" || word == "*=" || word == "/=" ||
+    word == "%=" || word == "^=" || word == "&=" || word == "|=" || word == "<<=" || word == ">>="
+
+class transition_unit(val stream: token_stream, val index: usize, val producers: hash_map<string, transition_producer>) {
+    val words = vector<string>()
+    val ends = vector<usize>()
+    val edits = hash_map<usize, transition_edit>()
+    val forwarding = vector<transition_producer>()
+    var records = ""
+    val scopes = vector<usize>()
+    var outer_block: usize = 0
+    val saved = hash_map<string, transition_value>()
+    val applied = hash_map<usize, transition_value>()
+    var serial: usize = 0
+    val checks = hash_set<string>()
+
+    fun fail(at: usize, reason: string) {
+        val last = this.stream.tokens.size() - 1
+        this.stream.source.report(this.stream.tokens[at < last ? at : last].span, "transition: " + reason)
+        throw parse_error.invalid
+    }
+
+    fun word(i: usize): string = i < this.words.size() ? this.words[i] : ""
+    fun name(i: usize): bool = i < this.words.size() && this.stream.tokens[i].kind == token_kind.identifier
+    fun next(i: usize): usize = i < this.ends.size() ? this.ends[i] : i + 1
+    fun start(i: usize): usize = this.stream.tokens[i].span.offset
+    fun after(i: usize): usize = this.start(i) + this.stream.tokens[i].span.length
+
+    fun arguments(callee: usize): usize {
+        var i = callee + 1
+        if (this.word(i) == "<") {
+            while (i < this.words.size() && this.word(i) != "(" && this.word(i) != "}") i += 1
+        }
+        return i
+    }
+
+    fun newline(i: usize): bool {
+        if (i == 0 || i >= this.words.size()) return false
+        val gap = this.stream.source.text.slice(this.after(i - 1), this.start(i))
+        return gap.contains("\n") || gap.contains("\r")
+    }
+
+    fun slice(first: usize, end: usize): string {
+        if (first >= end) return ""
+        if (end > this.words.size()) this.fail(first, "incomplete expression")
+        return string(this.stream.source.text.slice(this.start(first), this.after(end - 1)))
+    }
+
+    fun path(i: mut usize): string {
+        if (!this.name(i)) this.fail(i, "expected a named root or field")
+        var result = this.word(i)
+        i += 1
+        while (this.word(i) == "." && this.name(i + 1) && this.word(i + 2) != "(" && this.word(i + 2) != "{") {
+            result += "." + this.word(i + 1)
+            i += 2
+        }
+        return result
+    }
+
+    fun replace(first: usize, end: usize, text: string) {
+        if (first >= end || end > this.words.size()) this.fail(first, "invalid transition expression")
+        this.edits[first] = transition_edit(end, text)
+    }
+
+    fun render(first: usize, end: usize): string {
+        if (first == end) return ""
+        var text = ""
+        var offset = this.start(first)
+        var i = first
+        while (i < end) {
+            val edit = this.edits.get(i)
+            if (!edit.has_value) { i += 1; continue }
+            text += string(this.stream.source.text.slice(offset, this.start(i))) + edit!!.text
+            i = edit!!.end
+            offset = this.after(i - 1)
+        }
+        return text + string(this.stream.source.text.slice(offset, this.after(end - 1)))
+    }
+
+    fun expanded(): string {
+        val source = this.stream.source.text
+        val n = this.words.size()
+        return string(source.slice(0, this.start(0))) + this.render(0, n) +
+            string(source.slice(this.after(n - 1), source.size())) + this.records
+    }
+
+    fun collect() {
+        val stack = vector<usize>()
+        for (item in this.stream.tokens) {
+            if (item.kind == token_kind.end_of_file) break
+            val i = this.words.size()
+            val text = string(item.text(this.stream.source.text))
+            this.words.push_back(text)
+            this.ends.push_back(i + 1)
+            if (text == "(" || text == "[" || text == "{") stack.push_back(i)
+            if (text == ")" || text == "]" || text == "}") {
+                if (stack.empty()) this.fail(i, "unmatched delimiter")
+                val opening = stack.pop_back()
+                if (this.word(opening) != (text == ")" ? "(" : text == "]" ? "[" : "{")) this.fail(i, "mismatched delimiter")
+                this.ends[opening] = i + 1
+            }
+        }
+        if (!stack.empty()) this.fail(stack.pop_back(), "unclosed delimiter")
+        var i: usize = 0
+        while (i < this.words.size()) {
+            if (this.word(i) == "fun") i = this.producer(i)
+            else i += 1
+        }
+    }
+
+    fun result_block(opening: usize, producer: mut transition_producer): transition_result {
+        val result = transition_result(opening, this.next(opening))
+        val close = result.end - 1
+        var i = opening + 1
+        while (i < close) {
+            val first = i
+            val path = this.path(i)
+            if (this.word(i) != "=") this.fail(i, "expected '=' after field path")
+            val field = transition_slot(producer.writes, path)
+            for (other in result.fields) {
+                if (transition_overlap(producer.writes[other.field], path)) this.fail(first, "overlapping replacements")
+            }
+            i += 1
+            val begin = i
+            while (i < close && this.word(i) != "," && this.word(i) != ";") {
+                if (i > begin && this.newline(i) && this.name(i)) {
+                    var probe = i
+                    discard this.path(probe)
+                    if (this.word(probe) == "=") break
+                }
+                i = this.next(i)
+            }
+            if (i == begin) this.fail(i, "expected a replacement value")
+            result.fields.push_back(transition_clause(field, begin, i))
+            if (this.word(i) == "," || this.word(i) == ";") i += 1
+        }
+        return result
+    }
+
+    fun producer(fn: usize): usize {
+        var args = fn + 2
+        if (this.word(args) == "<") {
+            while (args < this.words.size() && this.word(args) != "(" && this.word(args) != "{") args += 1
+        }
+        if (this.word(args) != "(") return fn + 1
+        val colon = this.next(args)
+        if (this.word(colon) != ":" || this.word(colon + 1) != "transition" || !this.name(colon + 2)) return fn + 1
+        if (!this.name(fn + 1) || !this.name(args + 1) || this.word(args + 2) != ":" || this.word(args + 3) != "transition")
+            this.fail(args, "the first parameter must designate the transition root")
+        var end_type = args + 4
+        var depth = 0
+        while (end_type < colon - 1 && (depth != 0 || this.word(end_type) != ",")) {
+            if (this.word(end_type) == "=") this.fail(end_type, "a root cannot have a default argument")
+            if (this.word(end_type) == "<") depth += 1
+            if (this.word(end_type) == ">") depth -= 1
+            if (this.word(end_type) == ">>") depth -= 2
+            end_type += 1
+        }
+        if (depth != 0 || end_type == args + 4) this.fail(args, "invalid transition root type")
+        for (var j = end_type; j < colon; j += 1) {
+            if (this.word(j) == ":" && this.word(j + 1) == "transition") this.fail(j, "a transition has exactly one root")
+        }
+        var body = colon + 2
+        for (var j = args + 4; j < end_type; j += 1) {
+            if (this.word(j) != this.word(body)) this.fail(body, "input and output root types differ")
+            body += 1
+        }
+        if (this.word(body) != "{") this.fail(body, "expected a transition body")
+        val name = this.word(fn + 1)
+        if (this.producers.contains(name)) this.fail(fn, "overloaded transition producers require distinct names")
+        val p = transition_producer(name)
+        var modifier = fn
+        var inline_policy = false
+        while (modifier > 0) {
+            val word = this.word(modifier - 1)
+            if (word == "pure") p.pure_function = true
+            else if (word == "inline" || word == "forceinline" || word == "constant_time") inline_policy = true
+            else if (word != "noexcept" && word != "noalloc" && word != "nodiscard" && word != "constexpr") break
+            modifier -= 1
+        }
+        if (!inline_policy) this.replace(fn, fn + 1, "inline fun")
+        this.producers[name] = p
+        val root = this.word(args + 1)
+        val results = vector<transition_result>()
+        val labels = hash_set<usize>()
+        for (var i = body + 1; i < this.next(body) - 1; i += 1) {
+            if (this.word(i) == "return") {
+                if (this.name(i + 1) && this.word(i + 2) == "(" && this.word(i + 3) == root &&
+                    (this.word(i + 4) == ")" || this.word(i + 4) == ",") && p.callee.empty() && results.empty()) {
+                    p.callee = this.word(i + 1)
+                    p.argument = i + 3
+                    p.parameter = args + 3
+                    p.root = root
+                    this.forwarding.push_back(p)
+                    i += 3
+                    continue
+                }
+                if (this.word(i + 1) != "{" || !p.callee.empty()) this.fail(i, "expected a transition result block")
+                val block = this.result_block(i + 1, p)
+                results.push_back(block)
+                for (field in block.fields) {
+                    var label = field.first - 2
+                    while (label >= 2 && this.word(label - 1) == ".") label -= 2
+                    discard labels.insert(label)
+                }
+            }
+            if (this.word(i) != root || this.word(i - 1) == "." || labels.contains(i)) continue
+            if (this.word(i + 1) != "." || !this.name(i + 2)) this.fail(i, "the input root only permits field reads")
+            var end = i + 2
+            val field = this.path(end)
+            if (transition_assignment(this.word(end)) || this.word(end) == "(" || this.word(end) == "[" || this.word(i - 1) == "&")
+                this.fail(i, "expected a read of an independent field")
+            this.replace(i, end, format("__jvav_transition_input", transition_slot(p.reads, field)))
+            i = end - 1
+        }
+        if (results.empty() && p.callee.empty()) this.fail(body, "missing transition result")
+        if (p.callee.empty()) this.result_type(p, root, results)
+        var parameters = "view " + this.slice(args + 4, end_type)
+        for (var k: usize = 0; k < p.reads.size(); k += 1) parameters += format(", view __jvav_transition_input", k)
+        this.replace(args + 3, end_type, parameters)
+        this.replace(colon, body, "")
+        return this.next(body)
+    }
+
+    fun forward(p: mut transition_producer): bool {
+        val target = this.producers.get(p.callee)
+        if (!target.has_value) this.fail(p.argument, "unknown transition producer")
+        val callee = target!!
+        if (!callee.callee.empty()) return false
+        val parameter = this.edits[p.parameter]
+        var parameters = parameter.text
+        var arguments = p.root
+        for (path in callee.reads) {
+            val count = p.reads.size()
+            val input = format("__jvav_transition_input", transition_slot(p.reads, path))
+            if (p.reads.size() != count) parameters += ", view " + input
+            arguments += ", " + input
+        }
+        this.replace(p.parameter, parameter.end, parameters)
+        this.replace(p.argument, p.argument + 1, arguments)
+        for (field in callee.writes) p.writes.push_back(field)
+        for (field in callee.conditional) discard p.conditional.insert(field)
+        p.callee = ""
+        return true
+    }
+
+    fun result_type(p: transition_producer, root: string, results: vector<transition_result>) {
+        val box = "__jvav_transition_replacement_" + p.name
+        var fields = ""
+        var types = ""
+        var arguments = ""
+        for (var k: usize = 0; k < p.writes.size(); k += 1) {
+            for (r in results) if (!r.has(k)) discard p.conditional.insert(k)
+            if (k != 0) { fields += ", "; types += ", "; arguments += ", " }
+            val field_type = format("F", k)
+            fields += format("val v", k, ": ", p.conditional.contains(k) ? box + "<" + field_type + ">?" : field_type)
+            types += format("F", k)
+            arguments += "typeof(" + root + "." + p.writes[k] + ")"
+        }
+        if (!types.empty()) { types = "<" + types + ">"; arguments = "<" + arguments + ">" }
+        if (!p.conditional.empty()) this.records += "\nstruct " + box + "<T>(val value: T)\n"
+        if (p.scalar()) this.records += "\nprivate pure inline fun " + p.record_name() + "<F0>(v0: value F0): F0 = v0\n"
+        else this.records += "\nstruct " + p.record_name() + types + "(" + fields + ")\n"
+        for (r in results) {
+            var values = ""
+            for (item in r.fields) {
+                if (!values.empty()) values += ", "
+                var value = this.render(item.first, item.end)
+                if (p.conditional.contains(item.field))
+                    value = box + "<typeof(" + root + "." + p.writes[item.field] + ")>(" + value + ")"
+                values += format("v", item.field, ": ", value)
+            }
+            for (var k: usize = 0; k < p.writes.size(); k += 1) {
+                if (r.has(k)) continue
+                if (!values.empty()) values += ", "
+                values += format("v", k, ": null")
+            }
+            this.replace(r.opening, r.end, " " + p.record_name() + arguments + "(" + values + ")")
+        }
+    }
+}
+
+struct transition_write(val field: string, val value: string, val present: string)
+
+class transition_value(val root: string) {
+    val reads = vector<string>()
+    val writes = vector<transition_write>()
+    var pending = ""
+    var since: usize = 0
+    var scope: usize = 0
+    var consumed = false
+    var preview = false
+
+    fun read(field: string): string {
+        for (item in this.writes) if (item.field == field) return item.value
+        return this.root + "." + field
+    }
+
+    fun depends(field: string): bool {
+        for (path in this.reads) if (transition_overlap(path, field)) return true
+        for (item in this.writes) if (transition_overlap(item.field, field)) return true
+        return false
+    }
+
+    fun snapshot(): transition_value {
+        val result = transition_value(this.root)
+        for (field in this.reads) result.reads.push_back(field)
+        for (item in this.writes) result.writes.push_back(item)
+        return result
+    }
+}
+
+private fun transition_unit.check_root(c: transition_value, annotation: string = ""): string {
+    val writable = annotation.empty()
+    val name = writable ? "__jvav_transition_writable" : "__jvav_transition_type"
+    if (this.checks.insert(name)) {
+        this.records += "\nprivate inline " + (writable ? "" : "pure ") + "fun " + name +
+            "<T>(value: " + (writable ? "mut" : "view") + " T) {}\n"
+    }
+    return name + (writable ? "" : "<" + annotation + ">") + "(" + c.root + "); "
+}
+
+private fun transition_unit.modifies(begin: usize, end: usize): bool {
+    val before = this.word(begin - 1)
+    val after = this.word(end)
+    return transition_assignment(after) || before == "&" || before == "move" || after == "[" || after == "." ||
+        ((after == "+" || after == "-") && this.word(end + 1) == after && !this.newline(end)) ||
+        ((before == "+" || before == "-") && begin >= 2 && this.word(begin - 2) == before && !this.newline(begin))
+}
+
+private fun transition_unit.projection(c: transition_value, i: mut usize): string {
+    val start = i
+    val field = this.path(i)
+    if (this.modifies(start, i)) this.fail(start, "a preview is read-only")
+    for (item in c.writes) {
+        if (transition_overlap(item.field, field) && item.field != field)
+            this.fail(start, "read the exact replacement path in a preview")
+    }
+    if (this.checks.insert("__jvav_transition_read"))
+        this.records += "\nprivate pure inline fun __jvav_transition_read<T>(input: value T): T = input\n"
+    return "__jvav_transition_read(" + c.read(field) + ")"
+}
+
+private fun transition_unit.aliases(c: transition_value): hash_set<string> {
+    val names = hash_set<string>()
+    discard names.insert(c.root)
+    for (var j = this.outer_block + 1; j < c.since; j += 1) {
+        if (this.word(j) != "=" || !this.name(j - 1) || this.word(j - 2) == "." || !this.name(j + 1)) continue
+        var end = j + 1
+        val path = this.path(end)
+        if (this.word(end) != ";" && this.word(end) != "}" && !this.newline(end)) continue
+        if (names.contains(path)) discard names.insert(this.word(j - 1))
+        else if (names.contains(this.word(j - 1)) && end == j + 2) discard names.insert(path)
+        else if (this.word(j - 2) == "ref" && names.contains(this.word(j + 1)) && end > j + 2 &&
+                 c.depends(string(path.slice(this.word(j + 1).size() + 1, path.size())))) discard names.insert(this.word(j - 1))
+    }
+    return names
+}
+
+private fun transition_unit.validate(c: transition_value, use: usize) {
+    if (c.consumed) this.fail(use, "transition was already consumed")
+    if (use >= c.scope) this.fail(use, "transition escaped its scope")
+    val roots = this.aliases(c)
+    for (var i = c.since; i < use; i += 1) {
+        if (this.word(i) == "{" && this.next(i) > use) {
+            val previous = this.word(i - 1)
+            if (previous == "=" || previous == "(" || previous == "," || this.name(i - 1))
+                this.fail(use, "a saved transition cannot be captured")
+            if (previous == ")" && !this.newline(i)) {
+                var opening = i - 2
+                while (opening > 0 && this.next(opening) != i) opening -= 1
+                if (opening == 0 || this.word(opening - 1) != "if") this.fail(use, "a saved transition cannot be captured")
+            }
+        }
+        if (this.word(i) == "for" || this.word(i) == "while" || this.word(i) == "do") {
+            val body = this.word(i + 1) == "(" ? this.next(i + 1) : i + 1
+            if (this.word(body) != "{" || this.next(body) > use)
+                this.fail(use, "a loop cannot replay a saved transition")
+        }
+        val applied = this.applied.get(i)
+        if (applied.has_value && roots.contains(applied!!.root) && c.pending.empty()) {
+            for (item in applied!!.writes) if (c.depends(item.field)) this.fail(use, "another transition changed a dependent field")
+        }
+        if (!this.name(i) || this.word(i - 1) == ".") continue
+        var end = i
+        val place = this.path(end)
+        val before = this.word(i - 1)
+        val after = this.word(end)
+        if (roots.contains(place) && (before == "var" || before == "val" || this.modifies(i, end)))
+            this.fail(use, "root was moved, rebound or mutably accessed")
+        if (!c.pending.empty()) continue
+        if (roots.contains(place) && (after == ")" || after == "," || before == "=")) {
+            if (i < 2 || before != "(" || (!this.producers.contains(this.word(i - 2)) && this.word(i - 2) != "transition"))
+                this.fail(use, "root may have escaped through an alias or call")
+        }
+        val dot = place.find(".")
+        val argument = (before == "," || before == ":" || (before == "(" && this.name(i - 2))) &&
+            (after == "," || after == ")")
+        val reference = before == "=" && this.word(i - 3) == "ref"
+        if (dot < place.size() && c.depends(string(place.slice(dot + 1, place.size()))) && (this.modifies(i, end) || argument || reference))
+            this.fail(use, "a field used by the saved transition may have changed")
+    }
+}
+
+private fun transition_unit.combine(a: mut transition_value, b: transition_value, sequential: bool, at: usize) {
+    if (a.root != b.root) this.fail(at, "transitions have different roots")
+    for (path in b.reads) discard transition_slot(a.reads, path)
+    for (item in b.writes) {
+        var replaced = false
+        for (var i: usize = 0; i < a.writes.size(); i += 1) {
+            val previous = a.writes[i]
+            if (!transition_overlap(previous.field, item.field)) continue
+            if (!sequential || previous.field != item.field) this.fail(at, "overlapping transition writes")
+            var present = ""
+            if (!item.present.empty() && !previous.present.empty()) present = "(" + previous.present + " || " + item.present + ")"
+            a.writes[i] = transition_write(item.field, item.value, present)
+            replaced = true
+            break
+        }
+        if (!replaced) a.writes.push_back(item)
+    }
+}
+
+private fun transition_unit.input_path(c: transition_value, previous: transition_value?, field: string, at: usize): string {
+    if (!previous.has_value) return c.root + "." + field
+    for (item in previous!!.writes) {
+        if (transition_overlap(item.field, field) && item.field != field) this.fail(at, "overlapping nested paths in then")
+    }
+    return previous!!.read(field)
+}
+
+class transition_invocation() {
+    mut var result = ""
+    mut var call = ""
+}
+
+private fun transition_unit.compute(i: mut usize, code: mut string, previous: transition_value? = null, parameter: string = "", parallel: transition_invocation? = null, immediate: bool = false): transition_value {
+    val begin = i
+    val producer = this.producers.get(this.word(i))
+    if (!producer.has_value) this.fail(i, "expected a transition producer")
+    val p = producer!!
+    i = this.arguments(begin)
+    if (this.word(i) != "(" || !this.name(i + 1) || (this.word(i + 2) != "," && this.word(i + 2) != ")"))
+        this.fail(i, "the first argument must name the root")
+    if (previous.has_value && this.word(i + 1) != parameter) this.fail(i + 1, "then must use its input as the next root")
+    val c = transition_value(previous.has_value ? previous!!.root : this.word(i + 1))
+    val end = this.next(i)
+    val temp = format("__jvav_transition_result", this.serial)
+    this.serial += 1
+    val arg = parallel.has_value ? temp + "_root" : c.root
+    if (parallel.has_value) {
+        if (!p.pure_function) this.fail(begin, "parallel_merge requires pure producers")
+        code += "val " + arg + " = " + c.root + "; "
+    }
+    var call = this.slice(begin, i) + "(" + arg
+    for (field in p.reads) {
+        c.reads.push_back(field)
+        call += ", " + (parallel.has_value ? arg + "." + field : this.input_path(c, previous, field, begin))
+    }
+    for (var j = i + 2; j < end - 1; j += 1) {
+        if (this.word(j) == c.root || (previous.has_value && this.word(j) == parameter))
+            this.fail(j, "root may only be supplied once")
+        val word = this.word(j)
+        if (parallel.has_value && word != "," && (this.word(j - 1) != "," || (this.word(j + 1) != "," && this.word(j + 1) != ")")))
+            this.fail(j, "bind parallel arguments to local values first")
+    }
+    call += this.slice(i + 2, end)
+    val fused = immediate && p.scalar() && this.word(end) != "."
+    if (parallel.has_value) {
+        parallel!!.result = temp
+        parallel!!.call = call
+    } else if (!fused) code += "val " + temp + " = " + call + "; "
+    for (var k: usize = 0; k < p.writes.size(); k += 1) {
+        val field = p.writes[k]
+        val value = p.scalar() ? (fused ? call : temp) : format(temp, ".v", k)
+        if (p.conditional.contains(k)) {
+            val fallback = this.input_path(c, previous, field, begin)
+            c.writes.push_back(transition_write(field, "(" + value + ".has_value ? " + value + "!!.value : " + fallback + ")", value + ".has_value"))
+        } else c.writes.push_back(transition_write(field, value, ""))
+    }
+    i = end
+    return c
+}
+
+private fun transition_unit.acquire(i: mut usize, code: mut string, borrow: bool = false): transition_value {
+    val saved_value = this.saved.get(this.word(i))
+    if (!saved_value.has_value) return this.compute(i, code)
+    val item = saved_value!!
+    this.validate(item, i)
+    if (item.preview) this.fail(i, "a preview cannot be committed")
+    if (!item.pending.empty()) {
+        if (item.scope != this.scopes[this.scopes.size() - 1]) this.fail(i, "demand a deferred transition in its declaring block")
+        code += item.pending
+        item.pending = ""
+        item.since = i + 1
+    }
+    if (!borrow) item.consumed = true
+    i += 1
+    return item.snapshot()
+}
+
+private fun transition_unit.parallel_pair(i: mut usize, code: mut string): transition_value {
+    val left = transition_invocation()
+    val right = transition_invocation()
+    val result = this.compute(i, code, parallel: left)
+    val op = i
+    i += 2
+    if (this.word(i) != "(") this.fail(i, "expected a second transition call")
+    val end = this.next(i)
+    i += 1
+    val other = this.compute(i, code, parallel: right)
+    if (i + 1 != end) this.fail(i, "parallel_merge expects one transition call")
+    i = end
+    this.combine(result, other, false, op)
+    val job = left.result + "_worker"
+    val worker = this.stream.source.library_role("parallel_worker")
+    if (worker.empty()) this.fail(op, "missing parallel worker in the library profile")
+    code += "val " + job + " = ::" + worker + " { " + left.call + " }; "
+    code += "val " + right.result + " = try { " + right.call +
+        " } catch (__jvav_transition_error) { discard try? " + job + ".join(); throw __jvav_transition_error }; "
+    code += "val " + left.result + " = " + job + ".join(); "
+    return result
+}
+
+private fun transition_unit.change(i: mut usize, code: mut string, immediate: bool = false): transition_value {
+    val opening = this.arguments(i)
+    val direct = this.producers.contains(this.word(i)) && this.word(opening) == "("
+    val parallel = direct && this.word(this.next(opening)) == "." && this.word(this.next(opening) + 1) == "parallel_merge"
+    val borrow = this.word(i + 1) == "." && this.word(i + 2) == "preview"
+    val result = parallel ? this.parallel_pair(i, code) :
+        direct ? this.compute(i, code, immediate: immediate) : this.acquire(i, code, borrow)
+    while (this.word(i) == ".") {
+        val op = i
+        i += 2
+        if (this.word(op + 1) == "merge" && this.word(i) == "(") {
+            val end = this.next(i)
+            i += 1
+            val other = this.acquire(i, code)
+            if (i + 1 != end) this.fail(i, "merge expects one transition")
+            this.combine(result, other, false, op)
+            i = end
+        } else if (this.word(op + 1) == "then" && this.word(i) == "{" && this.name(i + 1) &&
+                   this.word(i + 2) == "-" && this.word(i + 3) == ">") {
+            val end = this.next(i)
+            val parameter = this.word(i + 1)
+            i += 4
+            val other = this.compute(i, code, result, parameter)
+            if (i + 1 != end) this.fail(i, "then expects one transition-producing call")
+            this.combine(result, other, true, op)
+            i = end
+        } else if (this.word(op + 1) == "preview" && this.word(i) == "(" && this.word(i + 1) == ")") {
+            i += 2
+            result.preview = true
+            break
+        } else this.fail(op, "expected merge, then or preview")
+    }
+    return result
+}
+
+private fun transition_unit.check_end(end: usize) {
+    if (end < this.words.size() && this.word(end) != "}" && this.word(end) != ";" && !this.newline(end))
+        this.fail(end, "expected the end of the transition expression")
+}
+
+private fun transition_unit.binding(i: usize): usize {
+    var eq = i + 2
+    var deferred = false
+    var annotation = ""
+    if (this.word(eq) == ":") {
+        eq += 1
+        if (this.word(eq) == "defer") { deferred = true; eq += 1 }
+        if (this.word(eq) != "transition" || !this.name(eq + 1)) return i
+        eq += 1
+        val first = eq
+        while (eq < this.words.size() && this.word(eq) != "=" && this.word(eq) != ";" && this.word(eq) != "}") eq += 1
+        if (this.word(eq) != "=") this.fail(i, "expected a transition initializer")
+        annotation = this.slice(first, eq)
+    }
+    if (this.word(eq) != "=") return i
+    var end = eq + 1
+    if (this.word(end) == "defer") { deferred = true; end += 1 }
+    val name = this.word(i + 1)
+    val input = this.saved.get(this.word(end))
+    val direct = this.producers.contains(this.word(end)) && (this.word(end + 1) == "(" || this.word(end + 1) == "<")
+    if (!direct && (!input.has_value || input!!.preview)) return i
+    if (this.scopes.empty() || this.saved.contains(name)) this.fail(i, "expected a fresh local transition binding")
+    if (deferred && !direct) this.fail(end, "defer requires a new transition call")
+    val first = end
+    var code = ""
+    val c = this.change(end, code)
+    if (deferred && this.next(this.arguments(first)) != end)
+        this.fail(first, "defer requires one transition call")
+    if (!annotation.empty() && c.preview) this.fail(i, "a preview is not a transition")
+    if (c.preview && this.word(end) == ".") {
+        end += 1
+        code += "val " + name + " = " + this.projection(c, end)
+    } else {
+        this.check_end(end)
+        c.since = end
+        c.scope = this.scopes[this.scopes.size() - 1]
+        if (deferred) { c.pending = code; code = "if (false) { " + code + "}" }
+        if (!annotation.empty()) code = this.check_root(c, annotation) + code
+        this.saved[name] = c
+    }
+    this.replace(i, end, code.empty() ? ";" : code)
+    return end
+}
+
+private fun transition_unit.apply(i: usize): usize {
+    if (this.scopes.empty() || !this.name(i + 2) || this.word(i + 3) != ")") this.fail(i, "expected a named writable root")
+    var end = i + 5
+    var code = ""
+    val c = this.change(end, code, true)
+    if (c.root != this.word(i + 2) || c.preview) this.fail(i, "result does not belong to the application root")
+    this.check_end(end)
+    this.applied[i] = c
+    if (c.writes.empty()) code += this.check_root(c)
+    for (item in c.writes) {
+        if (!item.present.empty()) code += "if (" + item.present + ") "
+        code += c.root + "." + item.field + " = " + item.value + "; "
+    }
+    this.replace(i, end, "{ " + code + "}")
+    return end
+}
+
+fun transition_unit.applications() {
+    for (var j: usize = 0; j < this.words.size(); j += 1) {
+        if (this.name(j) && this.word(j).starts_with("__jvav_transition_")) this.fail(j, "reserved transition implementation name")
+    }
+    var i: usize = 0
+    while (i < this.words.size()) {
+        val edit = this.edits.get(i)
+        if (edit.has_value) { i = edit!!.end; continue }
+        val word = this.word(i)
+        if (word == "{") {
+            if (this.scopes.empty()) this.outer_block = i
+            this.scopes.push_back(this.next(i))
+        }
+        if (word == "}") {
+            val expired = vector<string>()
+            for (entry in this.saved) if (entry.second.scope == i + 1) expired.push_back(entry.first)
+            for (key in expired) discard this.saved.remove(key)
+            discard this.scopes.pop_back()
+        }
+        if (word == "val" && this.name(i + 1)) {
+            val end = this.binding(i)
+            if (end != i) { i = end; continue }
+        }
+        if (word == "transition" && this.word(i + 1) == "(" && this.word(this.next(i + 1)) == "=") {
+            i = this.apply(i)
+            continue
+        }
+        val saved_value = this.saved.get(word)
+        if (saved_value.has_value && this.word(i - 1) != ".") {
+            val c = saved_value!!
+            this.validate(c, i)
+            var end = i + 1
+            if (!c.preview && this.word(end) == "." && this.word(end + 1) == "preview" &&
+                this.word(end + 2) == "(" && this.word(end + 3) == ")") end += 4
+            else if (!c.preview) this.fail(i, "a saved transition must be applied, composed or previewed")
+            if (!c.pending.empty() || this.word(end) != ".") this.fail(i, "bind the preview before reading it")
+            if (this.word(i - 1) == "&" || this.word(i - 1) == "move") this.fail(i, "a preview is read-only")
+            end += 1
+            val value = this.projection(c, end)
+            this.replace(i, end, value)
+            i = end
+            continue
+        }
+        i += 1
+    }
+}

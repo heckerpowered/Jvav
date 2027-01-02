@@ -147,7 +147,7 @@ fun llvm_function.emit_statement(node: statement) {
         }
         this.release_temps(0, false)
         this.release_locals(0)
-        if (this.program.serialized_heap(this.fn)) this.out.println("  call void @std.detail.native.unlock_heap()")
+        if (this.program.serialized_heap(this.fn)) this.out.println("  call void @", this.program.runtime_symbol("unlock_heap"), "()")
         if (this.symbol.frame != frame_kind.ordinary) {
             val word = this.frame_word(value, this.symbol.body_type)
             this.out.println("  ret i64 ", word)

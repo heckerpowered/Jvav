@@ -105,7 +105,7 @@ fun binder.capture(name: string): usize? {
     }
     if (binding.indirect || binding.read_only_view || pointer_type(t) || (array_type(t) && !t.ends_with("[]")) || t == "string_view" ||
         (slot!! < outer.fn.parameters.size() && (outer.fn.parameters[slot!!].borrowed || outer.fn.parameters[slot!!].writable))) {
-        this.report(this.fn.name, "a closure cannot capture the borrowed value '" + name + "'")
+        this.report(this.fn.name, "a closure cannot capture the non-owning reference '" + name + "'")
     } else if (!this.program.can_capture(t, !this.concrete_closure || this.fn.has_receiver)) {
         this.report(this.fn.name, "cannot capture '" + name + "' of type " + integer_spelling(t) + " by value")
     }
@@ -267,8 +267,13 @@ fun compilation.function_choice_for(first: usize, expected: string): function_ch
 }
 
 fun binder.named_function(node: expression, name: string): string {
-    val first = this.program.find_function(this.fn.source, name)
-    if (!first.has_value || (!node.rooted_name.empty() && !this.program.functions[first!!].declaration.owner.empty())) return ""
+    var first = node.rooted_name.empty() ? this.program.find_function(this.fn.source, name) : this.rooted_free_function(name, node.anchor)
+    if (!first.has_value && !node.rooted_name.empty() && name.contains(".")) {
+        val owner = this.rooted_owner(name, node.anchor)
+        if (owner == "<error>") return owner
+        if (!owner.empty()) first = this.class_method(owner, mixed_leaf(name), true)
+    }
+    if (!first.has_value) return ""
     val expected = optional_payload(node.expected_type)
     val choice = this.program.function_choice_for(first!!, expected)
     if (!choice.has_value) {
@@ -282,6 +287,10 @@ fun binder.named_function(node: expression, name: string): string {
     node.binding = reference_kind.function_value
     node.symbol = choice!!.index
     val target = this.program.functions[node.symbol]
+    val fn = target.declaration
+    if (fn.is_static && (fn.hidden || fn.restricted) && !this.can_access(fn.source, fn.owner, fn.restricted, fn.friends)) {
+        this.report(node.anchor, "inaccessible function '" + name + "'")
+    }
     if (target.declaration.dangerous || target.declaration.forced_inline) this.report(node.anchor, "cannot use this declaration as a function value")
     target.addressed = true
     if (callable(expected) && this.program.signature(expected).native) target.native_addressed = true

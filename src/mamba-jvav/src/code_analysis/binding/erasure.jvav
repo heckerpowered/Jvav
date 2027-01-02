@@ -22,7 +22,7 @@ fun binder.object_cast(node: expression, from: string, to: string): string {
         this.report(node.anchor, "expected a concrete value for an object conversion")
         return "<error>"
     }
-    if (!node.checked) this.raise_error(library_error_code("bad_cast")!!)
+    if (!node.checked) this.raise_error(builtin_error_code("bad_cast")!!)
     if (to == "object") this.erase_value(node, from)
     node.binding = reference_kind.erased_value
     node.tested_type = to

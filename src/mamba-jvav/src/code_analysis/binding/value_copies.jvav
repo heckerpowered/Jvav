@@ -1,7 +1,7 @@
 import std.collections
 import std.text
 
-// A borrow can pass through several functions before it is copied. Preserve the
+// A reference can pass through several functions before it is copied. Preserve the
 // caller's original type and the formal slot so forwarding and virtual dispatch
 // can be resolved after the bodies have been bound.
 class borrowed_call(val source: source_file, val site: token, val actual: string, val origin: local_symbol?,
@@ -108,7 +108,7 @@ fun compilation.prepare_borrowed_copies() {
     var changed = true
     while (changed) {
         changed = false
-        // Binding a lazy copy constructor can append more borrowed calls.
+        // Binding a lazy copy constructor can append more calls with reference arguments.
         val count = this.borrowed_calls.size()
         for (var i: usize = 0; i < count; i += 1) {
             val call = this.borrowed_calls[i]
@@ -141,6 +141,6 @@ fun compilation.check_borrowed_calls() {
         if (copies && !call.may_copy) call.source.report(call.site.span, "a value stored in 'object' must be copyable")
         if (formal.value_type == "object" || formal.value_type == call.actual || !this.subtype(call.actual, formal.value_type)) continue
         if (slices) call.source.report(call.site.span, "cannot implicitly copy a base subobject")
-        if (replaces) call.source.report(call.site.span, "a replaceable borrow requires the exact parameter type")
+        if (replaces) call.source.report(call.site.span, "a replaceable reference requires the exact parameter type")
     }
 }

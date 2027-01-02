@@ -115,6 +115,19 @@ private fun parser.statement_body(in_block: bool): statement {
         declaration.compile_time = true
         return declaration
     }
+    if ((this.word("sayswho") || this.word("proveit")) && this.next_kind() == token_kind.open_parenthesis) {
+        val required = this.word("proveit")
+        discard this.take()
+        discard this.take()
+        val monotonic = this.word("monotonic") && this.next_kind() == token_kind.open_parenthesis
+        if (monotonic) { discard this.take(); discard this.take() }
+        val condition = this.parse_expression(1, true)
+        if (monotonic) discard this.expect(token_kind.close_parenthesis, "expected ')' after the ordering query")
+        var message: expression? = null
+        if (required && this.accept(token_kind.comma)) message = this.parse_expression(1, true)
+        discard this.expect(token_kind.close_parenthesis, "expected ')' after the proof condition")
+        return statement(item, statement_form.proof(condition, required, message, monotonic))
+    }
     if (this.kind == token_kind.open_brace && this.closure_prefix()) return this.simple_statement(false)
     if (this.kind == token_kind.open_brace) return this.block()
     if (this.accept(token_kind.semicolon)) return statement(item, statement_form.block(vector<statement>()))
@@ -239,7 +252,11 @@ private fun parser.statement_body(in_block: bool): statement {
 
 fun parser.parse_statement(in_block: bool = false): statement {
     this.enter()
+    var labels: annotation_group? = null
+    if (this.starts_shutup()) labels = this.annotations()
+    val start = this.current.span.offset
     val result = this.statement_body(in_block)
+    if (labels.has_value) this.record_suppressions(labels, start, true)
     this.leave()
     return result
 }

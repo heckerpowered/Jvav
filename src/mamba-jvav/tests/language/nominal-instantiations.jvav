@@ -4,7 +4,7 @@ using serial = port<uint8>
 fun port<uint8>.width(): int = 8
 fun port<uint32>.width(): int = 32
 fun port<T>.number<T>(): uint16 = this as uint16
-fun select<N: serial>(): serial = N
+fun select<val N: serial>(): serial = N
 fun increment(value: mut serial) { value = serial((value.number() + 1) as uint16) }
 
 fun main(): int {
