@@ -10,6 +10,9 @@ import std.type_traits
 import std.concurrency.async
 import std.time
 
+private val uleb128_continuation: uint64 = 0x80
+private val uleb128_payload_mask: uint64 = 0x7F
+
 enum frame_error { end_of_stream, truncated_frame, invalid_length, failed, busy, deadline, read_failed }
 
 /** Encode a ULEB128 byte count followed by exactly one binary value. */
@@ -85,9 +88,9 @@ class frame_input<T, Input> {
         }
         val b = this.single.bytes[0] as uint64
         if (this.shift == 63 && b > 1) throw frame_error.invalid_length
-        this.length |= (b & 127) << this.shift
+        this.length |= (b & uleb128_payload_mask) << this.shift
         if (this.length > this.limits.max_bytes as uint64) throw binary_error.byte_limit
-        if (b >= 128) {
+        if (b >= uleb128_continuation) {
             this.shift += 7
             return
         }
@@ -164,7 +167,7 @@ class message_reader<T, Input>(private val input: frame_input<T, Input>, private
             val bytes = source.bytes
             if (state.at_boundary() && cursor < size && size <= bytes.length) {
                 val n = bytes[cursor] as usize
-                if (n < 128 && n <= state.limits.max_bytes && n < size - cursor) {
+                if (n < uleb128_continuation && n <= state.limits.max_bytes && n < size - cursor) {
                     state.check_time()
                     val payload = bytes.subspan(cursor + 1, n)
                     source.cursor = cursor + 1 + n

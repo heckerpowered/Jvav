@@ -1,0 +1,141 @@
+namespace stdlib_tests.csv
+
+import std.collections
+import std.io
+import std.io.buffer
+import std.memory
+import std.serialization
+import std.serialization.csv
+import std.serialization.json
+import std.testing
+import stdlib_tests.devices
+import std.text
+import std.text.encoding
+
+[test]
+fun records_keep_headers_empty_fields_and_quoted_line_breaks() {
+    assert_true(csv.parse("").size() == 0)
+    val rows = parse_csv("a,b,c\r\n,\"二,三\",\"say \"\"hi\"\"\r\nagain\"\n\r1,")
+    assert_true(rows.size() == 4)
+    assert_true(rows[0].size() == 3 && rows[0][0] == "a")
+    assert_equals("", rows[1][0])
+    assert_equals("二,三", rows[1][1])
+    assert_equals("say \"hi\"\r\nagain", rows[1][2])
+    assert_true(rows[2].size() == 1 && rows[2][0] == "")
+    assert_true(rows[3].size() == 2 && rows[3][1] == "")
+    assert_equals("a,b,c\r\n,\"二,三\",\"say \"\"hi\"\"\r\nagain\"\r\n\"\"\r\n1,\r\n", csv.encode(rows))
+}
+
+[test]
+fun custom_quotes_and_tsv_round_trip() {
+    val options = csv_options(delimiter: '\t', quote: '\'', crlf: false)
+    val text = "key\tvalue\n1\t'it''s\there'\n"
+    val rows = csv.parse(text, options)
+    assert_equals("it's\there", rows[1][1])
+    assert_equals(text, csv.encode(rows, options))
+    val out = string_buffer()
+    csv.write_row(out, rows[1], options)
+    assert_equals("1\t'it''s\there'\n", out.take())
+}
+
+[test]
+fun explicit_escapes_survive_single_byte_reads() {
+    val options = csv_options(escape: '\\')
+    val text = "id,text\r\n1,\"a\\\"b,\\\\c\"\r\n"
+    val input = memory_buffer(64)
+    write(input, text)
+    val reader = csv.reader(input, options, buffer_size: 1)
+    val rows = vector<vector<string>>()
+    assert_true(reader.has_next() && reader.has_next())
+    for (row in reader) rows.push_back(row)
+    assert_true(rows.size() == 2 && rows[1][1] == "a\"b,\\c")
+    assert_equals(text, csv.encode(rows, options))
+    try { discard csv.parse("\"\\x\"", options); fail() } catch (csv_error.invalid_escape) {}
+    try { discard csv.reader(input, buffer_size: 0); fail() } catch (stream_error.invalid_size) {}
+}
+
+[test]
+fun stream_boundaries_do_not_split_records_or_utf8() {
+    val input = memory_buffer(1024)
+    var long_field = "中文"
+    for (var i = 0; i < 6; i += 1) long_field += long_field
+    val text = "1,\"a\"\"中\r\nb\"\r\n2," + long_field + "\r3,\n"
+    write(input, text)
+    for (var size: usize = 1; size <= 9; size += 1) {
+        input.rewind()
+        val reader = csv.reader(input, buffer_size: size)
+        val first = reader.read_row()!!
+        val second = reader.read_row()!!
+        val third = reader.read_row()!!
+        assert_true(reader.read_row() == null && reader.read_row() == null)
+        assert_equals("a\"中\r\nb", first[1])
+        assert_equals(long_field, second[1])
+        assert_equals("", third[1])
+    }
+    val output = memory_buffer(1024)
+    val rows = csv.parse(text)
+    csv.write(output, rows)
+    assert_equals(csv.encode(rows), decode_utf8(output.bytes.subspan(0, output.size)))
+    try { csv.write_row(limited_output(memory_buffer(1)), rows[0]); fail() } catch (stream_error.write_failed) {}
+}
+
+struct account(val name: string, val age: int, val active: bool, val score: double, val note: string? = null)
+
+[test]
+fun records_match_headers_by_name_and_round_trip() {
+    val users = csv.decode<account>("age,unused,name,score,active\n-1,x,\"A,B\",1.25,true\n42,y,B,0,false")
+    assert_true(users.size() == 2)
+    assert_equals("A,B", users[0].name)
+    assert_true(users[0].age == -1 && users[0].active && users[0].score == 1.25)
+    assert_true(users[1].note == null)
+    val encoded = csv.encode(users)
+    assert_true(encoded.starts_with("name,age,active,score,note\r\n"))
+    val again = csv.decode<account>(encoded)
+    assert_equals("A,B", again[0].name)
+    assert_true(again[1].age == 42 && !again[1].active && again[1].note == null)
+}
+
+struct number_row(val value: int)
+
+[test]
+fun typed_stream_reads_only_the_current_record() {
+    val input = memory_buffer(64)
+    write(input, "value\r\n-2147483648\r\n2147483647\r\nbad")
+    val records = csv.reader(input, buffer_size: 1).records<number_row>()
+    assert_equals(int.min_value, records.next().value)
+    assert_equals(int.max_value, records.next().value)
+    try { discard records.next(); fail() } catch (csv_error.invalid_value) {}
+    val empty = csv.decode<number_row>("value\n")
+    assert_true(empty.size() == 0)
+    assert_equals("value\r\n", csv.encode(empty))
+}
+
+struct named_column([csv_field(name: "user,id")] [json_field(name: "uid")] val id: uint64, val label: string = "guest")
+
+[test]
+fun csv_column_names_are_independent_of_json() {
+    val rows = csv.decode<named_column>("\"user,id\"\n18446744073709551615")
+    assert_true(rows[0].id == uint64.max_value && rows[0].label == "guest")
+    assert_equals("\"user,id\",label\r\n18446744073709551615,guest\r\n", csv.encode(rows))
+    assert_true(json.decode<named_column>("{\"uid\":42}").id == 42)
+    try { discard csv.decode<named_column>("\"user,id\"\n-1"); fail() } catch (csv_error.overflow) {}
+}
+
+[test]
+fun malformed_fields_headers_and_numbers_are_rejected() {
+    try { discard csv.parse("a\"b"); fail() } catch (csv_error.unexpected_quote) {}
+    try { discard csv.parse("\"a"); fail() } catch (csv_error.unclosed_quote) {}
+    try { discard csv.parse("\"a\" "); fail() } catch (csv_error.trailing_text) {}
+    try { discard csv.parse("", csv_options(delimiter: '"')); fail() } catch (csv_error.invalid_options) {}
+    try { discard csv.parse("", csv_options(quote: '\n')); fail() } catch (csv_error.invalid_options) {}
+    try { csv.write_row(string_buffer(), vector<string>()); fail() } catch (csv_error.empty_row) {}
+    try { discard csv.decode<number_row>("value,value\n1,2"); fail() } catch (csv_error.duplicate_header) {}
+    try { discard csv.decode<number_row>("other\n1"); fail() } catch (csv_error.missing_column) {}
+    try { discard csv.decode<number_row>("value\n1,2"); fail() } catch (csv_error.wrong_width) {}
+    try { discard csv.decode<number_row>("value\n12x"); fail() } catch (csv_error.invalid_value) {}
+    try { discard csv.decode<number_row>("value\n2147483648"); fail() } catch (csv_error.overflow) {}
+    val invalid = memory_buffer(2)
+    val bytes: byte[2] = { 0xc3, 0x20 }
+    discard invalid.write_some(span<view byte>(bytes))
+    try { discard csv.reader(invalid, buffer_size: 1).read_row(); fail() } catch (encoding_error.invalid_unicode) {}
+}

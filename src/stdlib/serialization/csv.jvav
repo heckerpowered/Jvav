@@ -1,0 +1,334 @@
+namespace std.serialization.csv
+
+import std.collections
+import std.io
+import std.memory
+import std.memory.buffer
+import std.runtime
+import std.serialization
+import std.serialization.json
+import std.text.decimal
+import std.text.encoding
+import std.type_traits
+
+/** Override the header used for a record field. An empty name keeps the declared name. */
+annotation struct csv_field(val name: string)
+
+enum csv_error {
+    invalid_options, unexpected_quote, unclosed_quote, invalid_escape, trailing_text,
+    empty_row, duplicate_header, missing_column, wrong_width, invalid_value, overflow
+}
+
+/** Use ASCII syntax characters other than CR and LF. Quotes double by default.
+ * A separate escape prefixes itself and quotes inside quoted fields.
+ * Readers accept CR, LF and CRLF. Writers use CRLF unless crlf is false. */
+struct csv_options(val delimiter: char8 = ',', val quote: char8 = '"', val crlf: bool = true, val escape: char8? = null)
+
+private fun syntax_char(c: char8): bool = c as int <= '\x7F' && c != '\r' && c != '\n'
+
+private fun check_options(options: csv_options) {
+    val d = options.delimiter
+    val q = options.quote
+    val e = options.escape ?: q
+    if (d == q || d == e || !syntax_char(d) || !syntax_char(q) || !syntax_char(e)) throw csv_error.invalid_options
+}
+
+/** Reads one logical record at a time. Keep using this reader after a record
+ * because it can hold unread input. Returned fields own their UTF-8 bytes. */
+class csv_reader<Input> {
+    private val input: Input
+    private val options: csv_options
+    private val buffer: byte[]
+    private mut var offset: usize = 0
+    private mut var limit: usize = 0
+    private mut var ended: bool = false
+    private mut var after_cr: bool = false
+    private mut var field: byte[] = byte[](128)
+
+    csv_reader(input: Input, options: csv_options, buffer_size: usize) {
+        check_options(options)
+        if (buffer_size == 0) throw stream_error.invalid_size
+        this.input = input
+        this.options = options
+        constexpr val in_memory = typeof(Input) == typeof(string)
+        this.buffer = byte[](in_memory ? 0 : buffer_size)
+    }
+
+    private fun peek(): int {
+        if constexpr (typeof(Input) == typeof(string)) {
+            val text = string_view(this.input)
+            val i = this.offset
+            if (i >= text.size()) return -1
+            return text[i] as int
+        } else {
+            if (this.offset == this.limit) {
+                if (this.ended) return -1
+                this.limit = read(this.input, this.buffer)
+                this.offset = 0
+                if (this.limit == 0) {
+                    this.ended = true
+                    return -1
+                }
+            }
+            return this.buffer.bytes[this.offset] as int
+        }
+    }
+
+    private fun read_field(): string {
+        val quote = this.options.quote as int
+        val escape = (this.options.escape ?: this.options.quote) as int
+        val quoted = this.peek() == quote
+        if (quoted) this.offset += 1
+        var used: usize = 0
+        while (true) {
+            var c = this.peek()
+            if (c < 0) {
+                if (quoted) throw csv_error.unclosed_quote
+                break
+            }
+            if (c == quote) {
+                if (!quoted) throw csv_error.unexpected_quote
+                this.offset += 1
+                if (escape != quote || this.peek() != quote) break
+            } else if (quoted && c == escape) {
+                this.offset += 1
+                c = this.peek()
+                if (c != quote && c != escape) throw csv_error.invalid_escape
+            } else if (!quoted && (c == this.options.delimiter as int || c == '\r' || c == '\n')) break
+            if (used == this.field.size()) {
+                if (used > isize.max_value as usize / 2) throw csv_error.overflow
+                val larger = byte[](used * 2)
+                larger.put(0, this.field.bytes)
+                this.field = larger
+            }
+            this.field.writable[used] = c as byte
+            used += 1
+            this.offset += 1
+        }
+        return decode_utf8(this.field.bytes.subspan(0, used))
+    }
+
+    /** Iteration continues at the current record and never rewinds the input. */
+    fun iterator(): csv_reader<Input> = this
+    fun has_next(): bool {
+        // Defer CRLF lookahead so a lone CR can complete a record immediately.
+        if (this.after_cr && this.peek() == '\n') this.offset += 1
+        this.after_cr = false
+        return this.peek() >= 0
+    }
+    fun next(): vector<string> = this.read_row() ?: throw stream_error.truncated
+
+    /** Consume the next row as a header. Read subsequent records through
+     * the returned iterator, which shares this reader's position. */
+    fun records<T>(): csv_records<T, Input> {
+        val header = this.read_row() ?: vector<string>()
+        return csv_records<T, Input>(this, index_header(header))
+    }
+
+    /** Null marks EOF. A blank line has one empty field. Quoted line breaks
+     * are preserved. Discard the reader after a syntax, decoding or I/O error. */
+    fun read_row(): vector<string>? {
+        if (!this.has_next()) return null
+        val row = vector<string>()
+        while (true) {
+            val field = this.read_field()
+            row.push_back(field)
+            val c = this.peek()
+            if (c < 0) return row
+            this.offset += 1
+            if (c == this.options.delimiter as int) continue
+            if (c != '\r' && c != '\n') throw csv_error.trailing_text
+            this.after_cr = c == '\r'
+            return row
+        }
+    }
+}
+
+private fun index_header(header: vector<string>): hash_map<string, usize> {
+    val columns = hash_map<string, usize>()
+    for (var i: usize = 0; i < header.size(); i += 1) {
+        if (columns.contains(header[i])) throw csv_error.duplicate_header
+        columns[header[i]] = i
+    }
+    return columns
+}
+
+/** A single pass over records mapped by column name. Extra columns are ignored. */
+struct csv_records<T, Input>(private val input: csv_reader<Input>, private val columns: hash_map<string, usize>) {
+    fun iterator(): csv_records<T, Input> = this
+    fun has_next(): bool = input.has_next()
+    fun next(): T {
+        val row = input.next()
+        if (row.size() != columns.size()) throw csv_error.wrong_width
+        return record_reader<T, csv_field>().read(csv_fields(columns, row))
+    }
+}
+
+private fun parse_value<T>(text: string): T {
+    if constexpr (typeof(T) == typeof(string)) return text
+    else if constexpr (is_optional<T>()) {
+        if (text.empty()) return null
+        constexpr val element = typeof(T).element_type
+        return parse_value<element>(text)
+    } else if constexpr (typeof(T) == typeof(bool)) {
+        if (text == "true") return true
+        if (text == "false") return false
+        throw csv_error.invalid_value
+    } else if constexpr (typeof(T) == typeof(double) || typeof(T) == typeof(float)) {
+        var number = decimal_input()
+        for (var i: usize = 0; i < text.size(); i += 1) number.append(text[i] as int)
+        if (!number.valid()) throw csv_error.invalid_value
+        if constexpr (typeof(T) == typeof(double)) return number.to_double() ?: throw csv_error.overflow
+        else return number.to_float() ?: throw csv_error.overflow
+    } else if constexpr (is_integer<T>() && sizeof(T) <= 8) {
+        if (text.empty()) throw csv_error.invalid_value
+        val negative = text[0] == '-'
+        var i: usize = negative || text[0] == '+' ? 1 : 0
+        if (i == text.size()) throw csv_error.invalid_value
+        var n: bitint(128) = 0
+        while (i < text.size()) {
+            val c = text[i]
+            if (c < '0' || c > '9') throw csv_error.invalid_value
+            val digit = c as int - '0'
+            n = n * 10 + (negative ? -digit : digit)
+            if (n < T.min_value || n > T.max_value) throw csv_error.overflow
+            i += 1
+        }
+        return n as T
+    } else {
+        constexpr { assert(false, "Unsupported CSV field type.", zh: "不支持该 CSV 字段类型。") }
+        fastfail()
+    }
+}
+
+/** Resolve a single string row against a zero-based header index. */
+struct csv_fields(val columns: hash_map<string, usize>, val row: vector<string>) {
+    fun contains(key: string): bool = columns.contains(key)
+    fun get<T>(key: string): T {
+        val index = columns.get(key) ?: throw csv_error.missing_column
+        if (index >= row.size()) throw csv_error.wrong_width
+        return parse_value<T>(row[index])
+    }
+}
+
+private fun field_text<T>(value: T): string {
+    if constexpr (typeof(T) == typeof(string) || typeof(T) == typeof(string_view)) return string(value)
+    else if constexpr (is_optional<T>()) {
+        if (value == null) return ""
+        return field_text(value!!)
+    } else if constexpr (typeof(T) == typeof(bool)) return value ? "true" : "false"
+    else if constexpr (typeof(T) == typeof(double) || typeof(T) == typeof(float)) {
+        try { return json.encode(value) }
+        catch (json_error.overflow) { throw csv_error.overflow }
+    } else if constexpr (is_integer<T>() && sizeof(T) <= 8) return format(value)
+    else {
+        constexpr { assert(false, "Unsupported CSV field type.", zh: "不支持该 CSV 字段类型。") }
+        fastfail()
+    }
+}
+
+private fun append_field(out: string_buffer, text: string_view, options: csv_options, single: bool) {
+    // A bare line break can be interpreted as a record with no fields.
+    var quoted = single && text.empty()
+    for (var i: usize = 0; i < text.size(); i += 1) {
+        val c = text[i]
+        if (c == options.delimiter || c == options.quote || c == '\r' || c == '\n') {
+            quoted = true
+            break
+        }
+    }
+    if (!quoted) {
+        if (!out.print(text)) throw stream_error.write_failed
+        return
+    }
+    if (!out.print(options.quote)) throw stream_error.write_failed
+    val escape = options.escape ?: options.quote
+    var start: usize = 0
+    for (var i: usize = 0; i < text.size(); i += 1) {
+        if (text[i] != options.quote && text[i] != escape) continue
+        if (!out.print(text.slice(start, i), escape, text[i])) throw stream_error.write_failed
+        start = i + 1
+    }
+    if (!out.print(text.slice(start, text.size()), options.quote)) throw stream_error.write_failed
+}
+
+private fun row_buffer<Output>(output: Output): string_buffer {
+    if constexpr (typeof(Output) == typeof(string_buffer)) return output
+    else return string_buffer()
+}
+
+private fun emit_row<Output>(output: Output, out: string_buffer, row: vector<string>, options: csv_options) {
+    if (row.size() == 0) throw csv_error.empty_row
+    for (var i: usize = 0; i < row.size(); i += 1) {
+        if (i != 0 && !out.print(options.delimiter)) throw stream_error.write_failed
+        append_field(out, row[i], options, row.size() == 1)
+    }
+    if (!out.print(options.crlf ? "\r\n" : "\n")) throw stream_error.write_failed
+    if constexpr (typeof(Output) != typeof(string_buffer)) write(output, out.take())
+}
+
+struct csv {
+    /** Keep the header and allow rows of different widths. Empty input yields no rows. */
+    static fun parse(text: string_view, options: csv_options = csv_options()): vector<vector<string>> {
+        val input = csv.reader(string(text), options)
+        val rows = vector<vector<string>>()
+        for (row in input) rows.push_back(row)
+        return rows
+    }
+
+    /** Read from the input stream without closing it. Buffer size is in bytes. */
+    static fun reader<Input>(input: Input, options: csv_options = csv_options(), buffer_size: usize = 8192): csv_reader<Input> {
+        return csv_reader<Input>(input, options, buffer_size)
+    }
+
+    /** Match constructor fields by header name. Ignore extra columns and
+     * require each data record to have the same width as the header. */
+    static fun decode<T>(text: string_view, options: csv_options = csv_options()): vector<T> {
+        val input = csv.reader(string(text), options)
+        val rows = vector<T>()
+        for (item in input.records<T>()) rows.push_back(item)
+        return rows
+    }
+
+    /** Print one record including its terminator. Does not flush or close output. */
+    static fun write_row<Output>(output: Output, row: vector<string>, options: csv_options = csv_options()) {
+        check_options(options)
+        emit_row(output, row_buffer(output), row, options)
+    }
+
+    /** Write raw string rows or a header followed by public records. */
+    static fun write<Output, T>(output: Output, rows: vector<T>, options: csv_options = csv_options()) {
+        check_options(options)
+        val out = row_buffer(output)
+        if constexpr (typeof(T) == typeof(vector<string>)) {
+            for (row in rows) emit_row(output, out, row, options)
+        } else {
+            val row = vector<string>()
+            for constexpr (field in typeof(T).fields) {
+                var key = string(field.name)
+                if constexpr (field.annotations.has<csv_field>()) {
+                    constexpr val naming = field.annotations.get<csv_field>()
+                    if (!naming.name.empty()) key = naming.name
+                }
+                row.push_back(key)
+            }
+            discard index_header(row)
+            emit_row(output, out, row, options)
+            for (item in rows) {
+                row.clear()
+                for constexpr (field in typeof(T).fields) row.push_back(field_text(field.get(item)))
+                emit_row(output, out, row, options)
+            }
+        }
+    }
+
+    /** Encode a complete table, including the final record terminator. */
+    static fun encode<T>(rows: vector<T>, options: csv_options = csv_options()): string {
+        val output = string_buffer()
+        csv.write(output, rows, options)
+        return output.take()
+    }
+}
+
+/** Compatibility entry point for programs moving from the former csv package. */
+fun parse_csv(text: string_view): vector<vector<string>> = csv.parse(text)

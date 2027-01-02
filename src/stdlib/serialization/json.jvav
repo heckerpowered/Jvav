@@ -30,132 +30,6 @@ private fun json_decimal(digits: uint64, power: int, negative: bool): string {
     return format(sign, text.slice(0, point), ".", text.slice(point, text.size()))
 }
 
-// 5^27 is the largest power of five that fits in one word.
-private val five: uint64[28] = {
-    1, 5, 25, 125,
-    625, 3125, 15625, 78125,
-    390625, 1953125, 9765625, 48828125,
-    244140625, 1220703125, 6103515625, 30517578125,
-    152587890625, 762939453125, 3814697265625, 19073486328125,
-    95367431640625, 476837158203125, 2384185791015625, 11920928955078125,
-    59604644775390625, 298023223876953125, 1490116119384765625, 7450580596923828125
-}
-
-// With k chosen from the width of the rounding interval, scaling by
-// 10^-k leaves at least one and fewer than ten units between midpoints.
-// Thus at most one candidate can be divisible by ten.
-private fun shortest_decimal(first: uint64, last: uint64, nearest: uint64, exponent: int, negative: bool): string {
-    var digits = last
-    var scale = exponent
-    if (last / 10 * 10 >= first) {
-        digits /= 10
-        scale += 1
-        while (digits % 100 == 0) {
-            digits /= 100
-            scale += 2
-        }
-        if (digits % 10 == 0) {
-            digits /= 10
-            scale += 1
-        }
-    } else digits = nearest.coerce_in(first..last)
-
-    val digit_count = formatted_size(dec(digits as int64)) as int
-    return json_decimal(digits, scale + digit_count - 1, negative)
-}
-
-// The 67 fractional bits cover every residual right shift when 5^-k
-// fits in a word. Two more bits locate both rounding midpoints exactly.
-private fun short_decimal(m: uint64, shift: int, k: int, narrow: bool, negative: bool): string {
-    val unit = (1 as ubitint(128)) << 69
-    val index = (-k) as usize
-    if (index >= five.length) fastfail()
-    val factor = (five[index] as ubitint(128)) << (67 + shift - k)
-    val center = (m as ubitint(128) * 4) * factor
-    val lower = center - (narrow ? factor : factor * 2)
-    val upper = center + factor * 2
-    // Include endpoints only when the original significand is even.
-    val odd = (m & 1) as ubitint(128)
-    val first = (lower + unit - 1 + odd) >> 69
-    val last = (upper - odd) >> 69
-    val nearest = (center + (unit >> 1) - 1 + ((center >> 69) & 1)) >> 69
-    return shortest_decimal(first as uint64, last as uint64, nearest as uint64, k, negative)
-}
-
-// Table entry i is floor(5^h * 2^(127 - floor(log2(5^h)))),
-// h = 27*i - 297. The second factor 5^r fits in one word.
-private val five_blocks: ubitint(128)[24] = {
-    0xa76c582338ed2621af2af2b80af6f24e, 0x873e4f75e2224e685a7744a6e804a291,
-    0xda7f5bf590966848af39a475506a899e, 0xb080392cc4349decbd8d794d96aacfb3,
-    0x8e938662882af53e547eb47b7282ee9c, 0xe65829b3046b0afa0cb4a5a3112a5112,
-    0xba121a4650e4ddeb92f34d62616ce413, 0x964e858c91ba26553a6a07f8d510f86f,
-    0xf2d56790ab41c2a2fae27299423fb9c3, 0xc428d05aa4751e4caa97e14c3c26b886,
-    0x9e74d1b791e07e48775ea264cf55347d, 0x80000000000000000000000000000000,
-    0xcecb8f27f4200f3a0000000000000000, 0xa70c3c40a64e6c51999090b65f67d924,
-    0x86f0ac99b4e8dafd69a028bb3ded71a3, 0xda01ee641a708de9e80e6f4820cc9495,
-    0xb01ae745b101e9e45ec05dcff72e7f8f, 0x8e41ade9fbebc27d14588f13be847307,
-    0xe5d3ef282a242e818f1668c8a86da5fa, 0xb9a74a0637ce2ee16d953e2bd7173692,
-    0x95f83d0a1fb69cd94abdaf101564f98e, 0xf24a01a73cf2dccfbc633b39673c8cec,
-    0xc3b8358109e84f070a862f80ec4700c8, 0x9e19db92b4e31ba96c07a2c26a8346d1
-}
-
-// A bounded approximation can straddle an integer. Compare the original
-// ratio to that integer exactly before deciding which side to round to.
-// The largest product has at most 55 + ceil(324 * log2(5)) bits.
-private fun refine_boundary(value: uint64, integer: uint64, shift: int, k: int): uint64 {
-    var left = value as ubitint(832)
-    var right = integer as ubitint(832)
-    var count = (k < 0 ? -k : k) as usize
-    var power: ubitint(832) = 1
-    while (count >= 27) {
-        power *= five[27] as ubitint(832)
-        count -= 27
-    }
-    power *= five[count] as ubitint(832)
-    if (k < 0) {
-        left *= power
-        right <<= k - shift
-    } else {
-        left <<= shift - k
-        right *= power
-    }
-    // The same sticky-bit encoding as scaled_boundary, on either side.
-    if (left < right) return integer * 2 - 1
-    if (left > right) return integer * 2 + 1
-    return integer * 2
-}
-
-// Twice the integer part, with a sticky low bit for any fraction.
-private inline fun scaled_boundary(value: uint64, factor: ubitint(192), shift: int, k: int): uint64 {
-    val product = value as ubitint(192) * factor
-    val integer = (product >> 110) as uint64
-    val remainder = product & (((1 as ubitint(192)) << 110) - 1)
-    if (remainder > (value * 2) as ubitint(192)) return integer * 2 + 1
-    return refine_boundary(value, integer, shift, k)
-}
-
-private fun wide_decimal(m: uint64, shift: int, k: int, narrow: bool, negative: bool): string {
-    val block = ((297 - k) / 27) as usize
-    if (block >= five_blocks.length) fastfail()
-    val h = (block as int) * 27 - 297
-    val r = (-k - h) as usize
-    if (r >= five.length) fastfail()
-    val product = five_blocks[block] as ubitint(192) * five[r] as ubitint(192)
-    // 110 bits below the point. The 128-bit table loses less than
-    // one unit here and the shift truncates less than one more.
-    val scale = 127 - ((h * 2434718) >> 20) - 110 - (shift - k)
-    val factor = (product >> scale) + 2
-    val lower = scaled_boundary(m * 4 - (narrow ? 1 : 2), factor, shift, k)
-    val center = scaled_boundary(m * 4, factor, shift, k)
-    val upper = scaled_boundary(m * 4 + 2, factor, shift, k)
-    val first = (lower + 7 + (m & 1)) >> 3
-    val last = (upper - (m & 1)) >> 3
-    val nearest = (center + 3 + ((center >> 3) & 1)) >> 3
-    return shortest_decimal(first, last, nearest, k, negative)
-}
-
-// Emit the shortest decimal inside the input's rounding interval. The
-// predecessor is closer at exact powers of two above the first normal bin.
 private fun json_float_text(bits: uint64, fraction_bits: int, bias: int): string {
     val unit: uint64 = 1
     val hidden = unit << fraction_bits
@@ -167,10 +41,9 @@ private fun json_float_text(bits: uint64, fraction_bits: int, bias: int): string
     val narrow = fraction == 0 && exponent > 1
     val m = exponent == 0 ? fraction : fraction + hidden
     val shift = (exponent == 0 ? 1 : exponent) - bias - fraction_bits
-    // floor(log10(2^shift * (narrow ? 3/4 : 1))) for -1074..971.
-    val k = (shift * 315653 - (narrow ? 131008 : 0)) >> 20
-    if (k >= -27 && k <= 0) return short_decimal(m, shift, k, narrow, negative)
-    return wide_decimal(m, shift, k, narrow, negative)
+    val result = __shortest_native_decimal(m, shift, narrow)
+    val digit_count = formatted_size(dec(result.digits as int64)) as int
+    return json_decimal(result.digits, result.scale + digit_count - 1, negative)
 }
 
 // A block can pass straight through if it contains no control byte,
@@ -204,7 +77,7 @@ private fun quoted_size(view text: string): usize {
     var size = output_size(text.size(), 2)
     for (var i = plain_prefix(text.as_bytes()); i < text.size(); i += 1) {
         val c = text[i]
-        if (c < 32) size = output_size(size, 5)
+        if (c < ' ') size = output_size(size, 5)
         else if (c == '"' || c == '\\') size = output_size(size, 1)
     }
     return size
@@ -225,7 +98,7 @@ private fun write_quoted(out: span<byte>, pos: usize, view text: string): usize 
     if (prefix != 0) next = write_fragment(out, next, text.as_bytes().subspan(0, prefix))
     for (var i = prefix; i < text.size(); i += 1) {
         val c = text[i]
-        if (c < 32) {
+        if (c < ' ') {
             out[next] = '\\'
             out[next + 1] = 'u'
             out[next + 2] = '0'
@@ -414,8 +287,11 @@ class json_value {
         else if constexpr (typeof(T) == typeof(bool)) return this.expect(json_kind.boolean).text == "true"
         else if constexpr (typeof(T) == typeof(double) || typeof(T) == typeof(float)) {
             if (kind != json_kind.number) throw json_error.wrong_type
+            if (this.is_integer_value()) return this.integer as T
+            val text = this.text
+            var result = 0 as T
+            if (__scan_native_decimal(text.as_bytes(), 0, text.size(), result) == text.size()) return result
             var number = decimal_input()
-            val text = this.number_text()
             for (var i: usize = 0; i < text.size(); i += 1) number.append(text[i] as int)
             if (!number.valid()) throw json_error.invalid_syntax
             if constexpr (typeof(T) == typeof(double)) return number.to_double() ?: throw json_error.overflow
@@ -435,7 +311,7 @@ class json_value {
             while (i < digits.size()) {
                 val c = digits[i]
                 if (c < '0' || c > '9') throw json_error.wrong_type
-                val digit = c as int - 48
+                val digit = c as int - '0'
                 n = n * 10 + (negative ? -digit : digit)
                 if (n < T.min_value || n > T.max_value) throw json_error.overflow
                 i += 1
@@ -616,7 +492,7 @@ class json_reader(private val input: string, private val limits: decode_limits =
     private inline fun spaces() {
         while (true) {
             val c = this.peek()
-            if (c != 32 && c != 9 && c != 10 && c != 13) return
+            if (c != ' ' && c != '\t' && c != '\n' && c != '\r') return
             cursor += 1
         }
     }
@@ -625,9 +501,9 @@ class json_reader(private val input: string, private val limits: decode_limits =
         for (var i = 0; i < 4; i += 1) {
             val c = this.peek()
             code *= 16
-            if (c >= 48 && c <= 57) code += c - 48
-            else if (c >= 65 && c <= 70) code += c - 55
-            else if (c >= 97 && c <= 102) code += c - 87
+            if (c >= '0' && c <= '9') code += c - '0'
+            else if (c >= 'A' && c <= 'F') code += c - 'A' + 10
+            else if (c >= 'a' && c <= 'f') code += c - 'a' + 10
             else throw json_error.invalid_syntax
             cursor += 1
         }
@@ -636,14 +512,14 @@ class json_reader(private val input: string, private val limits: decode_limits =
     // Short object keys repeat frequently within a document. Check the
     // complete UTF-8 spelling before reusing a cached owning string.
     private var recent_keys: string[16] = {}
-    private fun quoted<Key: bool>(): string {
-        this.require_char(34)
+    private fun quoted<val Key: bool>(): string {
+        this.require_char('"')
         val text = string_view(input)
         val start = cursor
         var i = start
         while (i < text.size()) {
             val c = text[i]
-            if (c == 34) {
+            if (c == '"') {
                 cursor = i + 1
                 val bytes = text.slice(start, i)
                 if constexpr (Key) {
@@ -658,7 +534,7 @@ class json_reader(private val input: string, private val limits: decode_limits =
                 }
                 return string(bytes)
             }
-            if (c < 32 || c == 92) break
+            if (c < ' ' || c == '\\') break
             i += 1
         }
         cursor = i
@@ -670,25 +546,25 @@ class json_reader(private val input: string, private val limits: decode_limits =
         var begin = start
         while (true) {
             val c = this.peek()
-            if (c < 32) throw json_error.invalid_syntax
-            if (c == 34 || c == 92) {
+            if (c < ' ') throw json_error.invalid_syntax
+            if (c == '"' || c == '\\') {
                 if (cursor > begin) discard out.print(input.slice(begin, cursor))
                 cursor += 1
-                if (c == 34) return out.take()
+                if (c == '"') return out.take()
                 val esc = this.peek()
                 if (esc < 0) throw json_error.invalid_syntax
                 cursor += 1
-                if (esc == 34 || esc == 47 || esc == 92) discard out.print(esc as char8)
-                else if (esc == 98) discard out.print('\b')
-                else if (esc == 102) discard out.print('\f')
-                else if (esc == 110) discard out.print('\n')
-                else if (esc == 114) discard out.print('\r')
-                else if (esc == 116) discard out.print('\t')
-                else if (esc == 117) {
+                if (esc == '"' || esc == '/' || esc == '\\') discard out.print(esc as char8)
+                else if (esc == 'b') discard out.print('\b')
+                else if (esc == 'f') discard out.print('\f')
+                else if (esc == 'n') discard out.print('\n')
+                else if (esc == 'r') discard out.print('\r')
+                else if (esc == 't') discard out.print('\t')
+                else if (esc == 'u') {
                     var code = this.hex_unit()
                     if (code >= 0xd800 && code <= 0xdbff) {
-                        this.require_char(92)
-                        this.require_char(117)
+                        this.require_char('\\')
+                        this.require_char('u')
                         val low = this.hex_unit()
                         if (low < 0xdc00 || low > 0xdfff) throw json_error.invalid_syntax
                         code = 65536 + (code - 0xd800) * 1024 + low - 0xdc00
@@ -705,7 +581,7 @@ class json_reader(private val input: string, private val limits: decode_limits =
         var i = cursor
         while (i < bytes.size()) {
             val digit = bytes[i] as int
-            if (digit < 48 || digit > 57) break
+            if (digit < '0' || digit > '9') break
             i += 1
         }
         if (i == cursor) throw json_error.invalid_syntax
@@ -720,14 +596,14 @@ class json_reader(private val input: string, private val limits: decode_limits =
     private fun value(depth: int): json_value {
         val begin = cursor
         val c = this.peek()
-        if (c == 34) return json_value(json_kind.text, this.quoted<false>(), begin)
-        if (c == 116) return this.literal("true", json_kind.boolean)
-        if (c == 102) return this.literal("false", json_kind.boolean)
-        if (c == 110) return this.literal("null", json_kind.null_value)
-        if (c == 123 || c == 91) {
+        if (c == '"') return json_value(json_kind.text, this.quoted<false>(), begin)
+        if (c == 't') return this.literal("true", json_kind.boolean)
+        if (c == 'f') return this.literal("false", json_kind.boolean)
+        if (c == 'n') return this.literal("null", json_kind.null_value)
+        if (c == '{' || c == '[') {
             if (depth >= this.limits.max_depth) throw json_error.depth_limit
             cursor += 1
-            val named = c == 123
+            val named = c == '{'
             val end = named ? 125 : 93
             val result = json_value(named ? json_kind.object_value : json_kind.array_value, "", begin)
             this.spaces()
@@ -744,7 +620,7 @@ class json_reader(private val input: string, private val limits: decode_limits =
                         selected = true
                         if (!result.reserve_key(key)) throw json_error.duplicate_key
                         this.spaces()
-                        this.require_char(58)
+                        this.require_char(':')
                         this.spaces()
                     } else {
                         if (selected) index += 1
@@ -755,7 +631,7 @@ class json_reader(private val input: string, private val limits: decode_limits =
                     else result.append_child(move child)
                     this.spaces()
                     if (this.consume(end)) return result
-                    this.require_char(44)
+                    this.require_char(',')
                     this.spaces()
                 }
             } catch (error: json_error) {
@@ -768,16 +644,16 @@ class json_reader(private val input: string, private val limits: decode_limits =
                 throw error
             }
         }
-        val negative = this.consume(45)
+        val negative = this.consume('-')
         val start = cursor
         var number: int64 = 0
-        if (!this.consume(48)) {
+        if (!this.consume('0')) {
             val bytes = string_view(input)
             var i = start
             while (i < bytes.size()) {
                 val digit = bytes[i] as int
-                if (digit < 48 || digit > 57) break
-                if (i - start < 18) number = number * 10 + (digit - 48)
+                if (digit < '0' || digit > '9') break
+                if (i - start < 18) number = number * 10 + (digit - '0')
                 i += 1
             }
             if (i == start) throw json_error.invalid_syntax
@@ -786,11 +662,11 @@ class json_reader(private val input: string, private val limits: decode_limits =
         // All 18-digit magnitudes fit int64. Preserve the spelling of
         // negative zero, larger numbers, fractions and exponents.
         val tail = this.peek()
-        if (cursor - start <= 18 && !(negative && number == 0) && tail != 46 && tail != 69 && tail != 101)
+        if (cursor - start <= 18 && !(negative && number == 0) && tail != '.' && tail != 'E' && tail != 'e')
             return json_value(negative ? -number : number, begin)
-        if (this.consume(46)) this.digits()
-        if (this.consume(69) || this.consume(101)) {
-            if (!this.consume(43)) discard this.consume(45)
+        if (this.consume('.')) this.digits()
+        if (this.consume('E') || this.consume('e')) {
+            if (!this.consume('+')) discard this.consume('-')
             this.digits()
         }
         return json_value(json_kind.number, string(input.slice(begin, cursor)), begin)

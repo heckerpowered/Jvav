@@ -294,3 +294,19 @@ fun main(): int {
     return 0
 }
 """)
+
+    run(r"""
+import std.serialization.json
+import std.memory
+
+fun main(): int {
+    val values = json.parse("[16777217,16777219,9007199254740993,-9223372036854775808,-0.0,1.000000059604644775390626,5e-324,1e309]")
+    if (values.get<float>(0) != 16777216.0F || values.get<float>(1) != 16777220.0F) return 1
+    if (values.get<double>(2) != 9007199254740992.0 || values.get<double>(3) != -9223372036854775808.0) return 2
+    if (bit_cast<uint64>(values.get<double>(4)) != 0x8000000000000000 as uint64) return 3
+    if (bit_cast<uint32>(values.get<float>(5)) != 0x3f800001) return 4
+    if (bit_cast<uint64>(values.get<double>(6)) != 1) return 5
+    try { discard values.get<double>(7); return 6 } catch (json_error.overflow) {}
+    return 0
+}
+""")

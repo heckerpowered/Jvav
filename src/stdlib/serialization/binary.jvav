@@ -9,6 +9,9 @@ import std.serialization
 import std.text.encoding
 import std.type_traits
 
+private val uleb128_continuation: uint64 = 0x80
+private val uleb128_payload_mask: uint64 = 0x7F
+
 enum endian { little, big, inherit }
 
 /** A record sets the inherited order. A field can override its order or limit its UTF-8 byte count or vector length. */
@@ -37,7 +40,8 @@ private consteval fun fixed_size<T>(): usize {
     if constexpr (typeof(T).kind == "fixed_array") {
         constexpr val t = typeof(T)
         return fixed_size<t.element_type>() * t.extent
-    } else if constexpr (is_integer<T>() || is_floating_point<T>() || typeof(T) == typeof(bool)) return sizeof(T)
+    } else if constexpr (is_floating_point<T>()) return (typeof(T).bit_width + 7) / 8
+    else if constexpr (is_integer<T>() || typeof(T) == typeof(bool)) return sizeof(T)
     else {
         constexpr { assert(typeof(T).is_struct && !typeof(T).contains_reference && typeof(T) != typeof(variable_integer)) }
         var n: usize = 0
@@ -60,7 +64,7 @@ private consteval fun numeric_record_width<T>(): usize {
         for constexpr (ctor in t.constructors) {
             if constexpr (ctor.parameters.length != t.fields.length) numeric = false
             for constexpr (field in ctor.parameters) {
-                if constexpr (field.type.kind == "integer" || (field.type.kind == "float" && (field.type.size == 4 || field.type.size == 8))) n += field.type.size
+                if constexpr (field.type.kind == "integer" || field.type == typeof(float) || field.type == typeof(double)) n += field.type.size
                 else numeric = false
             }
         }
@@ -78,7 +82,7 @@ private consteval fun numeric_field_width<T>(): usize {
         var numeric = true
         for constexpr (field in t.fields) {
             if constexpr (!field.is_static) {
-                if constexpr (field.type.kind == "integer" || (field.type.kind == "float" && (field.type.size == 4 || field.type.size == 8))) width += field.type.size
+                if constexpr (field.type.kind == "integer" || field.type == typeof(float) || field.type == typeof(double)) width += field.type.size
                 else numeric = false
             }
         }
@@ -100,7 +104,7 @@ private inline fun encode_prefix(out: span<byte>, value: uint64) {
             out[i] = n as byte
             return
         }
-        out[i] = (n | 128) as byte
+        out[i] = (n | uleb128_continuation) as byte
         n >>= 7
     }
 }
@@ -130,12 +134,12 @@ struct binary_writer(val dst: span<byte>, val sizing: bool, var offset: usize) {
         }
     }
 
-    private inline mut fun prefix<Measuring: bool>(value: uint64) {
+    private inline mut fun prefix<val Measuring: bool>(value: uint64) {
         if constexpr (Measuring) this.advance(prefix_size(value))
         else {
             var n = value
-            while (n >= 128) {
-                this.byte(((n & 127) | 128) as byte)
+            while (n >= uleb128_continuation) {
+                this.byte(((n & uleb128_payload_mask) | uleb128_continuation) as byte)
                 n >>= 7
             }
             this.byte(n as byte)
@@ -148,7 +152,7 @@ struct binary_writer(val dst: span<byte>, val sizing: bool, var offset: usize) {
         else this.write<false>(value, order, maximum)
     }
 
-    friend(binary) private inline mut fun write<Measuring: bool, T>(view value: T, order: endian, maximum: usize = usize.max_value) {
+    friend(binary) private inline mut fun write<val Measuring: bool, T>(view value: T, order: endian, maximum: usize = usize.max_value) {
         if constexpr (typeof(T).kind == "fixed_array") {
             for (var i: usize = 0; i < value.length; i += 1) this.write<Measuring>(value[i], order)
         } else if constexpr (typeof(T) == typeof(variable_integer)) this.prefix<Measuring>(value.bits)
@@ -157,8 +161,16 @@ struct binary_writer(val dst: span<byte>, val sizing: bool, var offset: usize) {
             else this.byte(value ? 1 : 0)
         }
         else if constexpr (is_floating_point<T>()) {
-            if constexpr (sizeof(T) == 4) this.write<Measuring>(bit_cast<uint32>(value), order)
-            else this.write<Measuring>(bit_cast<uint64>(value), order)
+            if constexpr (typeof(T) == typeof(float)) this.write<Measuring>(bit_cast<uint32>(value), order)
+            else if constexpr (typeof(T) == typeof(double)) this.write<Measuring>(bit_cast<uint64>(value), order)
+            else {
+                constexpr val size = fixed_size<T>()
+                if constexpr (Measuring) this.advance(size)
+                else for (var i: usize = 0; i < size; i += 1) {
+                    val index = order == endian.little ? i : size - 1 - i
+                    this.byte((value.bits >> (index * 8)) as byte)
+                }
+            }
         } else if constexpr (is_integer<T>()) {
             constexpr { assert(sizeof(T) <= 8) }
             if constexpr (Measuring) this.advance(sizeof(T))
@@ -295,8 +307,8 @@ class decode_state {
         for (var shift = 0; shift <= 63; shift += 7) {
             val b = this.byte(data, limits)
             if (shift == 63 && b > 1) throw binary_error.invalid_value
-            n |= (b & 127) << shift
-            if (b < 128) {
+            n |= (b & uleb128_payload_mask) << shift
+            if (b < uleb128_continuation) {
                 if (shift != 0 && b == 0) throw binary_error.invalid_value
                 return n
             }
@@ -306,7 +318,7 @@ class decode_state {
 
     // Numeric is used only for a complete, pre-checked record. The same walk
     // applies field annotations and invokes the constructor on both paths.
-    friend(binary) private inline fun read_record<T, Numeric: bool, Input, Args...>(data: Input, view limits: decode_limits, order: endian, args: Args...): T {
+    friend(binary) private inline fun read_record<T, val Numeric: bool, Input, Args...>(data: Input, view limits: decode_limits, order: endian, args: Args...): T {
         if constexpr (Args.length == typeof(T).fields.length) return T(args...)
         else {
             if constexpr (!Numeric) {
@@ -369,8 +381,19 @@ class decode_state {
             }
             return this.read_integer<T>(data, limits, order)
         } else if constexpr (is_floating_point<T>()) {
-            if constexpr (sizeof(T) == 4) return bit_cast<T>(this.take<uint32>(data, limits, order))
-            else return bit_cast<T>(this.take<uint64>(data, limits, order))
+            if constexpr (typeof(T) == typeof(float)) return bit_cast<T>(this.take<uint32>(data, limits, order))
+            else if constexpr (typeof(T) == typeof(double)) return bit_cast<T>(this.take<uint64>(data, limits, order))
+            else {
+                constexpr val size = fixed_size<T>()
+                var bits = 0 as make_unsigned<T>
+                for (var i: usize = 0; i < size; i += 1) {
+                    val index = order == endian.little ? i : size - 1 - i
+                    val part = this.byte(data, limits)
+                    if (index == size - 1 && part >> (typeof(T).bit_width - index * 8) != 0) throw binary_error.invalid_value
+                    bits |= (part as make_unsigned<T>) << (index * 8)
+                }
+                return T(bits)
+            }
         } else if constexpr (typeof(T) == typeof(string)) {
             val n = this.prefix(data, limits)
             val offset = this.offset
@@ -434,7 +457,7 @@ struct binary_reader<Input>(val data: Input, val limits: decode_limits, val stat
 struct binary {
     // For these inputs no constructor can run before the last byte is read.
     friend(std.serialization.frames.message_reader) private static consteval fun primitive_input_width<T>(): usize {
-        if constexpr (is_integer<T>() || is_floating_point<T>() || typeof(T) == typeof(bool)) return sizeof(T)
+        if constexpr (is_integer<T>() || is_floating_point<T>() || typeof(T) == typeof(bool)) return fixed_size<T>()
         else return numeric_record_width<T>()
     }
 
@@ -562,7 +585,7 @@ struct binary {
         }
     }
 
-    private static inline fun write_small<Capacity: int, Output, T>(output: Output, view value: T, order: endian, size: usize) {
+    private static inline fun write_small<val Capacity: int, Output, T>(output: Output, view value: T, order: endian, size: usize) {
         var storage: byte[Capacity] = {}
         discard binary.encode_into(span<byte>(storage).subspan(0, size), value, order)
         binary.write_bytes(output, span<view byte>(storage).subspan(0, size))
@@ -573,15 +596,14 @@ struct binary {
             if (data.length == 0) return
             val used = output.size
             val bytes = output.bytes
-            if (data.length > bytes.length || used > bytes.length - data.length) {
-                discard output.write_some(data)
-                throw binary_error.write_failed
+            if (data.length <= bytes.length && used <= bytes.length - data.length) {
+                unsafe { move_bytes(&bytes[used], data.data, data.length) }
+                output.size = used + data.length
+                return
             }
-            unsafe { move_bytes(&bytes[used], data.data, data.length) }
-            output.size = used + data.length
-        } else {
-            binary.write_stream(output, data)
         }
+        // The owning stream can grow. Let it report the actual write result.
+        binary.write_stream(output, data)
     }
 
     private static fun write_stream<Output>(output: Output, data: span<view byte>) {

@@ -2,7 +2,8 @@ namespace std.io
 
 import std.serialization.json
 
-unsafe fun print_value_nolock<Output, json_value>(channel: value Output, item: json_value): bool
-    unsafe requires __exclusive(channel) {
-    return print_value_nolock(channel, item.to_string())
+extension json_value : formattable {
+    override view fun format_to<Output: output_buffer>(out: Output) {
+        out.print(this.to_string())
+    }
 }
