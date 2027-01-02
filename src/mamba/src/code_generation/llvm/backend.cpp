@@ -928,7 +928,8 @@ namespace mamba::codegen {
                     if (!trunc || !trunc->getType()->isIntegerTy() || !op.getDataLayout().isLegalInteger(trunc->getType()->getIntegerBitWidth())) continue;
                     llvm::Instruction* add;
                     llvm::Value* offset;
-                    if (!match(trunc->getOperand(0), m_Instruction(add, m_OneUse(m_c_Add(m_Specific(index), m_Value(offset))))) || !loop.isLoopInvariant(offset)) continue;
+                    auto sum = m_CombineAnd(m_Instruction(add), m_OneUse(m_c_Add(m_Specific(index), m_Value(offset))));
+                    if (!match(trunc->getOperand(0), sum) || !loop.isLoopInvariant(offset)) continue;
 
                     // Addition commutes with truncation modulo 2^width. Keep
                     // the wide index for addressing, and drop any nowrap flags.
@@ -1574,7 +1575,8 @@ namespace mamba::codegen {
             llvm::Value* right;
             llvm::Value* addend;
             llvm::IRBuilder<> b(&add);
-            if (match(&add, m_c_Add(m_Instruction(product, m_OneUse(m_Mul(m_Value(left), m_Value(right)))), m_Value(addend)))) {
+            auto multiply = m_CombineAnd(m_Instruction(product), m_OneUse(m_Mul(m_Value(left), m_Value(right))));
+            if (match(&add, m_c_Add(multiply, m_Value(addend)))) {
                 if (product->getParent() != add.getParent()) return;
                 if (auto* ext = llvm::dyn_cast<llvm::ZExtInst>(left)) left = ext->getOperand(0);
                 if (auto* ext = llvm::dyn_cast<llvm::ZExtInst>(right)) right = ext->getOperand(0);
@@ -1597,7 +1599,8 @@ namespace mamba::codegen {
             // so the two rows need not both be live. Leave shifted sums alone.
             if (type->getBitWidth() < 2048 || add.hasOneUse()) return;
             llvm::Instruction* rows;
-            if (!match(&add, m_Add(m_Instruction(rows, m_OneUse(m_Add(m_Value(left), m_Value(right)))), m_Value(addend)))) return;
+            auto sum = m_CombineAnd(m_Instruction(rows), m_OneUse(m_Add(m_Value(left), m_Value(right))));
+            if (!match(&add, m_Add(sum, m_Value(addend)))) return;
             if (rows->getParent() != add.getParent() || !match(left, m_Or(m_Value(), m_Value())) || !match(right, m_Or(m_Value(), m_Value()))) return;
             if (!has_zero_low_word(right, add.getModule()->getDataLayout())) return;
             add.replaceAllUsesWith(b.CreateAdd(b.CreateAdd(left, addend), right));
